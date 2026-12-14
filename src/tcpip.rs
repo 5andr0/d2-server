@@ -752,6 +752,7 @@ fn serve_profile(
                     forced_seed,
                     prebuilt,
                     prepared,
+                    true,
                     published,
                     created,
                     built,

@@ -24,6 +24,7 @@ use d2_gs::{
     d2r,
     d2gs::Position,
     d2gs_compression::Inbound,
+    d2gs_events::GameEvent,
     d2gs_messages::{ClientMessage, FrameLen, ServerMessage, c2s, s2c, s2c_frame_len},
     movement::{MoveCommand, ServerMotion},
     skill_casts::{CastCommand, CastHand, CastRepeat, CastTarget},
@@ -348,6 +349,22 @@ impl Client {
         self.create_with_type(game, name, class_id, 2);
     }
 
+    fn create_in_difficulty(&mut self, game: &str, name: &str, class_id: u8, difficulty: u8) {
+        self.send(ClientMessage::NewGame(c2s::NewGame {
+            game_name: game.as_bytes().to_vec(),
+            game_type: 2,
+            class_id,
+            template: 0,
+            difficulty: difficulty as i8,
+            client_name: name.as_bytes().to_vec(),
+            arena: 0,
+            game_flags: EXPANSION_CLIENT_UPDATE,
+            unused_2b: 0,
+            unused_2c: 0,
+            locale: 0,
+        }));
+    }
+
     fn create_with_type(&mut self, game: &str, name: &str, class_id: u8, game_type: u8) {
         self.send(ClientMessage::NewGame(c2s::NewGame {
             game_name: game.as_bytes().to_vec(),
@@ -375,6 +392,10 @@ impl Client {
     }
 
     fn expect_ready(&mut self, arena_flags: u32) {
+        self.expect_ready_in_difficulty(arena_flags, 0);
+    }
+
+    fn expect_ready_in_difficulty(&mut self, arena_flags: u32, difficulty: u8) {
         let flags = self.expect("0x01", SOCKET_TIMEOUT, |message| {
             matches!(message, ServerMessage::GameFlags(_))
         });
@@ -383,7 +404,7 @@ impl Client {
         };
         assert_eq!(flags.arena_flags, arena_flags, "{}: arena flags", self.label);
         assert_eq!(flags.expansion, 1, "{}: expansion", self.label);
-        assert_eq!(flags.difficulty, 0, "{}: difficulty", self.label);
+        assert_eq!(flags.difficulty, difficulty, "{}: difficulty", self.label);
         self.expect("0x00", SOCKET_TIMEOUT, |message| {
             matches!(message, ServerMessage::GameLoading(_))
         });
@@ -2392,4 +2413,176 @@ mod debug_commands {
         host.expect("host-ended", |event| event["event"] == "host-ended");
         host.finish();
     }
+}
+
+/// Selling a unique Stone of Jordan in a Hell TCP/IP game announces both the sale count
+/// (`0x5A` type `0x11`) and "Diablo Walks the Earth" (`0x5A` type `0x12`).
+#[test]
+#[ignore = "requires an installed Legacy Diablo II directory in D2_SERVER_TEST_DATA"]
+fn selling_a_stone_of_jordan_in_hell_tcpip_triggers_diablo_clone() {
+    const CLASS_AKARA: u16 = 0x94;
+    const HELL_DIFFICULTY: u8 = 2;
+    const EXPANSION_HELL_TITLE: u8 = 10;
+    const MENU_TRADE: u32 = 1;
+    const UNIT_MONSTER: u32 = 1;
+
+    let mut archives = LegacyArchives::open(&data_dir(), true).unwrap();
+    let unique_bin = archives
+        .read(r"data\global\excel\uniqueitems.bin")
+        .unwrap()
+        .unwrap()
+        .bytes;
+    let unique_count = u32::from_le_bytes(unique_bin[..4].try_into().unwrap()) as usize;
+    let soj_row = (0..unique_count)
+        .find(|&row| {
+            let record = &unique_bin[4 + row * 0x14c..4 + (row + 1) * 0x14c];
+            let text = &record[2..2 + 32];
+            &text[..text.iter().position(|&b| b == 0).unwrap_or(32)] == b"The Stone of Jordan"
+        })
+        .expect("The Stone of Jordan in UniqueItems.bin") as u32;
+
+    let tables = item_tables();
+    let soj = Item {
+        flags: F_IDENTIFIED | F_JUSTSAVED,
+        format: 101,
+        mode: MODE_STORED,
+        ground: None,
+        body_loc: 0,
+        x: 0,
+        y: 0,
+        page: 1,
+        ear: None,
+        code: *b"rin ",
+        gold: None,
+        quest_diff: None,
+        name: None,
+        realm: None,
+        ext: Some(Extended {
+            n_socketed: 0,
+            seed: 0x50d1_7e01,
+            ilvl: 60,
+            quality: Quality::Unique(soj_row),
+            gfx: Some(0),
+            auto_affix: None,
+            runeword: None,
+            defense: None,
+            max_dur: None,
+            cur_dur: None,
+            gold: None,
+            quantity: None,
+            sockets: None,
+            set_mask: None,
+            lists: vec![Vec::new()],
+        }),
+        socketed: Vec::new(),
+    };
+    let list = player_list(&[soj], &tables);
+    let mut save = character_save_with("CloneSeller", 0, &vitals(50, 0), &list);
+    save[37] = EXPANSION_HELL_TITLE;
+    save[0x2b] = 50;
+    save[SAVED_DIFFICULTY_OFFSET..SAVED_DIFFICULTY_OFFSET + 3].copy_from_slice(&[0, 0, 0x80]);
+    save[12..16].fill(0);
+    let sum = checksum(&save);
+    save[12..16].copy_from_slice(&sum.to_le_bytes());
+
+    let server = Server::start_with(None, 1, Some(CLOCK_SCALE), ROUTE_GAME_SEED);
+    let mut alpha = Client::connect("alpha", server.address);
+    alpha.create_in_difficulty("CloneGame", "CloneSeller", 0, HELL_DIFFICULTY);
+    alpha.expect_ready_in_difficulty(EXPANSION_CLIENT_UPDATE, HELL_DIFFICULTY);
+    alpha.upload(&save);
+    alpha.join_act();
+    let alpha_id = alpha.expect_player("CloneSeller");
+    let received: Vec<ServerMessage> = alpha.settle(Duration::from_secs(2)).iter().cloned().collect();
+    alpha.pending.clear();
+
+    let ring_id = received
+        .iter()
+        .filter_map(item_message)
+        .find(|&(_, _, code, _)| code == Some(*b"rin "))
+        .map(|(id, ..)| id)
+        .expect("loaded Stone of Jordan");
+
+    let mut akara = received.iter().find_map(|message| match message {
+        ServerMessage::AssignNpc(npc) if npc.class_id == CLASS_AKARA => Some((npc.unit_id, [i32::from(npc.x), i32::from(npc.y)])),
+        _ => None,
+    });
+    let mut at = received.iter().rev().find_map(|message| own_position(message, alpha_id));
+    if akara.is_none() {
+        let route: Vec<[i32; 2]> = LIVE_ROUTE[..7]
+            .iter()
+            .map(|point| point.map(i32::from))
+            .chain([[4532, 4612]])
+            .collect();
+        let (found, seen) = walk_until(&mut alpha, alpha_id, at, &route, None, Duration::from_secs(60), |message| match message {
+            ServerMessage::AssignNpc(npc) if npc.class_id == CLASS_AKARA => Some((npc.unit_id, [i32::from(npc.x), i32::from(npc.y)])),
+            _ => None,
+        });
+        if let Some(pos) = seen.iter().rev().find_map(|message| own_position(message, alpha_id)) {
+            at = Some(pos);
+        }
+        akara = Some(found);
+    }
+    let (akara_id, akara_pos) = akara.expect("Akara assigned");
+
+    // Walk along the open east town road into Akara's clearing, then up to her.
+    let to_akara: Vec<[i32; 2]> = LIVE_ROUTE[..7]
+        .iter()
+        .map(|point| point.map(i32::from))
+        .chain([[4532, 4612], akara_pos])
+        .collect();
+    if at.is_none_or(|p| (p[0] - akara_pos[0]).abs().max((p[1] - akara_pos[1]).abs()) > 4) {
+        let _ = walk_until(&mut alpha, alpha_id, at, &to_akara, None, Duration::from_secs(30), |message| {
+            own_position(message, alpha_id)
+                .filter(|&p| (p[0] - akara_pos[0]).abs().max((p[1] - akara_pos[1]).abs()) <= 4)
+        });
+    }
+    let greet_deadline = Instant::now() + SOCKET_TIMEOUT;
+    let mut greeted = false;
+    let mut last_interact: Option<Instant> = None;
+    while Instant::now() < greet_deadline && !greeted {
+        if last_interact.is_none_or(|t| t.elapsed() >= Duration::from_millis(200)) {
+            alpha.send(ClientMessage::Move(MoveCommand::RunToUnit { unit_type: UNIT_MONSTER, unit_id: akara_id }));
+            alpha.send(ClientMessage::Interact(c2s::Interact { unit_type: UNIT_MONSTER, unit_id: akara_id }));
+            last_interact = Some(Instant::now());
+        }
+        alpha.poll(Duration::from_millis(50));
+        if alpha.pending.drain(..).any(|m| matches!(m, ServerMessage::NpcInfo(info) if info.unit_id == akara_id)) {
+            greeted = true;
+        }
+    }
+    assert!(greeted, "Akara did not answer 0x13 Interact with 0x27 NpcInfo");
+    alpha.send(ClientMessage::NpcInit(c2s::NpcInit { unit_type: UNIT_MONSTER, unit_id: akara_id }));
+    alpha.send(ClientMessage::NpcTrade(c2s::NpcTrade { action: MENU_TRADE, npc_id: akara_id, item_id: 0 }));
+    alpha.expect("Akara trade stock", SOCKET_TIMEOUT, |message| matches!(message, ServerMessage::ItemWorld(_)));
+    alpha.settle(Duration::from_millis(300));
+    alpha.pending.clear();
+
+    alpha.send(ClientMessage::NpcSell(c2s::NpcSell {
+        npc_id: akara_id,
+        item_id: ring_id,
+        item_mode: 0,
+        zero_0b: 0,
+        cost: 0,
+    }));
+
+    let mut events = Vec::new();
+    let deadline = Instant::now() + SOCKET_TIMEOUT;
+    while Instant::now() < deadline && events.len() < 2 {
+        match alpha.events.recv_timeout(Duration::from_millis(200)) {
+            Ok(Event::Message(ServerMessage::GameEvent(event))) => {
+                if let GameEvent::Text { event_type: kind @ (0x11 | 0x12), color, param, .. } = GameEvent::parse(&event) {
+                    events.push((kind, color, param));
+                }
+            }
+            Ok(Event::Closed(reason)) => panic!("closed before Diablo Clone notices: {reason}"),
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => panic!("reader stopped before Diablo Clone notices"),
+        }
+    }
+    assert_eq!(events, [(0x11, 4, 1), (0x12, 4, 0)], "Hell TCP/IP SoJ sale must emit count and walk notices");
+
+    alpha.leave();
+    alpha.expect_save("the leave save", SOCKET_TIMEOUT);
+    alpha.expect_closed("the closed connection");
+    server.finished();
 }
