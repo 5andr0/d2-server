@@ -1,0 +1,150 @@
+# Source-derived literals.
+# case name start desired_x desired_y raw_cross search_room search_x search_y final_room
+# room id x y width height fill_hex_or_dash ordered_near_ids_or_dash
+# cell room_id x y flags_hex
+# tile x y
+# Room ID 0 means no match. Search XY retains the request on failure.
+case diagonals_and_ignored_bits 1 2 2 0000 1 2 2 1
+room 1 0 0 5 5 0000 -
+cell 1 2 2 e3f6
+cell 1 1 1 1c09
+cell 1 3 1 1c09
+cell 1 1 3 1c09
+cell 1 3 3 1c09
+end
+
+case center_wall 1 2 2 0001 1 1 1 1
+room 1 0 0 5 5 0000 -
+cell 1 2 2 0001
+end
+
+case west_no_player 1 2 2 0008 1 3 2 1
+room 1 0 0 5 5 0000 -
+cell 1 1 2 0008
+end
+
+case east_object 1 2 2 0400 1 1 2 1
+room 1 0 0 5 5 0000 -
+cell 1 3 2 0400
+end
+
+case north_no_path 1 2 2 1000 1 1 2 1
+room 1 0 0 5 5 0000 -
+cell 1 2 1 1000
+end
+
+case south_wall 1 2 2 0001 1 1 2 1
+room 1 0 0 5 5 0000 -
+cell 1 2 3 0001
+end
+
+case clear_seam 1 4 2 0000 1 4 2 1
+room 1 0 0 5 5 0000 12
+room 2 5 0 5 5 0000 21
+end
+
+case door_tie_at_seam 1 4 2 0800 1 3 2 1
+room 1 0 0 5 5 0000 12
+room 2 5 0 5 5 0000 21
+cell 2 5 2 0800
+end
+
+case ownership_transfers_at_seam 1 4 2 0001 2 5 2 2
+room 1 0 0 5 5 0001 12
+room 2 5 0 5 5 0000 21
+cell 1 4 2 0000
+end
+
+case room_not_in_near_list 1 4 2 0027 1 3 2 1
+room 1 0 0 5 5 0000 -
+room 2 5 0 5 5 0000 -
+end
+
+case missing_grid_across_seam 1 4 2 0027 1 3 2 1
+room 1 0 0 5 5 0000 12
+room 2 5 0 5 5 - 21
+end
+
+case present_center_room_without_grid 1 5 2 1c09 1 3 2 1
+room 1 0 0 5 5 0000 12
+room 2 5 0 5 5 - 21
+end
+
+case unresolvable_center 1 5 2 1c09 0 5 2 0
+room 1 0 0 5 5 0000 -
+end
+
+case missing_corner_arms 1 0 0 0027 1 1 1 1
+room 1 0 0 5 5 0000 -
+end
+
+case no_clear_cross 1 2 2 0001 0 2 2 0
+room 1 0 0 5 5 0001 -
+end
+
+case second_ring_strict_tie 1 4 4 0001 1 2 4 1
+room 1 0 0 9 9 0001 -
+cell 1 2 4 0000
+cell 1 1 4 0000
+cell 1 3 4 0000
+cell 1 2 3 0000
+cell 1 2 5 0000
+cell 1 4 2 0000
+cell 1 3 2 0000
+cell 1 5 2 0000
+cell 1 4 1 0000
+cell 1 4 3 0000
+end
+
+case first_nonempty_ring_wins 1 4 4 0001 1 2 2 1
+room 1 0 0 9 9 0001 -
+cell 1 2 2 0000
+cell 1 1 2 0000
+cell 1 3 2 0000
+cell 1 2 1 0000
+cell 1 2 3 0000
+cell 1 7 4 0000
+cell 1 6 4 0000
+cell 1 8 4 0000
+cell 1 7 3 0000
+cell 1 7 5 0000
+end
+
+case last_included_ring_49 1 2 2 0001 1 51 2 1
+room 1 0 0 105 5 0001 -
+cell 1 51 2 0000
+cell 1 50 2 0000
+cell 1 52 2 0000
+cell 1 51 1 0000
+cell 1 51 3 0000
+end
+
+case excluded_ring_50 1 2 2 0001 0 2 2 0
+room 1 0 0 105 5 0001 -
+cell 1 52 2 0000
+cell 1 51 2 0000
+cell 1 53 2 0000
+cell 1 52 1 0000
+cell 1 52 3 0000
+end
+
+case searched_room_outside_original_near_list 1 4 2 0001 3 11 2 0
+room 1 0 0 5 5 0001 12
+room 2 5 0 5 5 0001 213
+room 3 10 0 5 5 0001 32
+cell 3 11 2 0000
+cell 3 10 2 0000
+cell 3 12 2 0000
+cell 3 11 1 0000
+cell 3 11 3 0000
+end
+
+case positive_tile_origin_transform 1 13 8 0000 1 13 8 1
+room 1 10 5 5 5 0000 -
+tile 2 1
+end
+
+case negative_tile_origin_transform 1 -7 8 0000 1 -7 8 1
+room 1 -10 5 5 5 0000 -
+tile -2 1
+end

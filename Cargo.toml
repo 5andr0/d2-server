@@ -1,0 +1,99 @@
+[package]
+name = "d2-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+publish = false
+license = "AGPL-3.0-or-later"
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+publish = false
+license = "AGPL-3.0-or-later"
+
+# The shared protocol crates come from d2-proto by revision; inside the d2/ layout the committed
+# .cargo/config.toml points them at the sibling d2-proto checkout. d2-gs and d2-bnet build their
+# server direction only (server-to-client encoders, client-to-server decoders); the dev-dependencies
+# add the client direction for the tests, which also play the client.
+[workspace.dependencies]
+d2-bits = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }
+d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37", default-features = false, features = ["server"] }
+# The rules that fit a later build's files to a 1.14d host (the `d2r` data layout).
+d2-compat = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37", default-features = false, features = ["server"] }
+d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }
+d2-mpq = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }
+d2-realm = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }
+d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }
+d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }
+# The reader of a later build's installed storage; inside the d2/ layout the committed
+# .cargo/config.toml points it at the sibling casc-reader-rs checkout.
+casc-reader = { git = "https://github.com/5andr0/casc-reader-rs", rev = "a8a694f8b15a308418768e1fab620c038dc3fa04" }
+same-file = "=1.0.6"
+# Ctrl-C and Ctrl-Break of the TCP/IP host on Windows, which save every player before it exits.
+ctrlc = { version = "=3.5.2", features = ["termination"] }
+# SIGINT, SIGTERM and SIGHUP of the TCP/IP host on Unix, with the sender of each.
+nix = { version = "=0.31.3", default-features = false, features = ["signal"] }
+# The console close, logoff and shutdown handler of the TCP/IP host on Windows.
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
+stormlib-rs = "=0.0.3"
+# Deterministic draws for the native offline Terror Zone calendar.
+sha1 = "=0.10.7"
+# The command and event lines of serve-control.
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+# serve-control's own standard output for its event lines on Unix.
+rustix = { version = "=1.1.6", features = ["stdio"] }
+tempfile = "3"
+d2-server-data = { path = "crates/d2-server-data" }
+d2-server-drlg = { path = "crates/d2-server-drlg" }
+d2-server-game = { path = "crates/d2-server-game" }
+
+[dependencies]
+d2-bnet = { workspace = true }
+getrandom = "=0.4.3"
+d2-server-game = { workspace = true }
+d2-bits = { workspace = true }
+d2-compat = { workspace = true }
+d2-gs = { workspace = true }
+d2-items = { workspace = true }
+d2-realm = { workspace = true }
+d2-save = { workspace = true }
+d2-tables = { workspace = true }
+casc-reader = { workspace = true }
+same-file = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+stormlib-rs = { workspace = true }
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
+rustix = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+ctrlc = { workspace = true }
+windows-sys = { workspace = true }
+
+[dev-dependencies]
+d2-server-game = { workspace = true, features = ["test-support"] }
+d2-gs = { workspace = true, features = ["client", "server"] }
+# Integration tests inspect statstrings and run the in-process RESP2 store.
+d2-bnet = { workspace = true, features = ["client", "server"] }
+d2-mpq = { workspace = true }
+sha1 = { workspace = true }
+
+# Iteration builds: release code generation with incremental compilation and many codegen
+# units, so a one-file edit rebuilds in seconds. `release` stays the profile of the checks.
+[profile.fast]
+inherits = "release"
+incremental = true
+codegen-units = 256
+lto = false
+debug = 0

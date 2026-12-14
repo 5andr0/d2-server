@@ -1,0 +1,23 @@
+[package]
+name = "d2-server-drlg"
+description = "The game server's map generation, presets, room collision and paths."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+d2-server-data = { workspace = true }
+d2-gs = { workspace = true }
+stormlib-rs = { workspace = true }
+tempfile = { workspace = true }
+d2-save = { workspace = true, optional = true }
+
+[dev-dependencies]
+d2-gs = { workspace = true, features = ["client", "server"] }
+d2-save = { workspace = true }
+
+[features]
+# Fixtures and probes the game crate's tests share.
+test-support = ["dep:d2-save"]

@@ -1,0 +1,26 @@
+# Build output
+/target/
+/vendor/*/target/
+
+# Game data, saves, captures and binaries stay out of the repository: tests and tools
+# read them from a licensed installation (--data-dir, D2_SERVER_TEST_DATA) or local folders.
+*.mpq
+*.MPQ
+*.d2s
+*.d2x
+*.key
+*.ma[0-9]
+*.exe
+*.dll
+*.pdb
+*.pcap
+*.pcapng
+
+# Local tool state
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+
+# Local workspace
+.workspace/
