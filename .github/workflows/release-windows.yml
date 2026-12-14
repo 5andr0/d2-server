@@ -7,9 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to build and publish
-        required: true
+        description: Existing version tag to build (leave empty with publish=false to warm main caches)
+        required: false
+        default: ''
         type: string
+      publish:
+        description: Publish the GitHub release (requires a version tag)
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -45,9 +51,11 @@ jobs:
           persist-credentials: false
       - name: Identify the release source
         id: source
+        env:
+          SHOULD_PUBLISH: ${{ github.event_name == 'push' || inputs.publish == true }}
         run: |
           set -euo pipefail
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z._+-]*$ ]]; then
+          if [[ "$SHOULD_PUBLISH" == 'true' && ! "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z._+-]*$ ]]; then
             echo "Invalid version tag: $RELEASE_TAG" >&2
             exit 1
           fi
@@ -139,6 +147,7 @@ jobs:
           retention-days: 3
 
   publish:
+    if: github.event_name == 'push' || inputs.publish == true
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
