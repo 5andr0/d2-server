@@ -81,6 +81,7 @@ fn negotiated(address: SocketAddr, profile: d2r::Profile) -> Inbound<TcpStream> 
 fn reject_mismatches(address: SocketAddr, profile: d2r::Profile) {
     fixture::reject_profiles(profile, || {
         let socket = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT).unwrap();
+        socket.set_nodelay(true).unwrap();
         socket.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
         socket.set_write_timeout(Some(SOCKET_TIMEOUT)).unwrap();
         socket

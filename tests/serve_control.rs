@@ -30,6 +30,15 @@ use d2_save::{
 use serde_json::{Value, json};
 
 const PING_EVERY: Duration = Duration::from_millis(500);
+
+fn scaled_ping_every() -> Duration {
+    let scale = env::var("D2_SERVER_TIME_SCALE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1);
+    Duration::from_millis((PING_EVERY.as_millis() as u64 / scale).max(200))
+}
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 /// The data read, a world build and the first JoinAct.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -284,6 +293,7 @@ struct Client {
 impl Client {
     fn connect(label: &'static str, address: SocketAddr) -> Self {
         let socket = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT).unwrap();
+        socket.set_nodelay(true).unwrap();
         socket.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
         socket.set_write_timeout(Some(SOCKET_TIMEOUT)).unwrap();
         let writer = Arc::new(Mutex::new(socket.try_clone().unwrap()));
@@ -314,7 +324,7 @@ impl Client {
         thread::spawn(move || {
             let started = Instant::now();
             loop {
-                thread::sleep(PING_EVERY);
+                thread::sleep(scaled_ping_every());
                 if !active.load(Ordering::Acquire) {
                     if Arc::strong_count(&active) == 1 {
                         return;

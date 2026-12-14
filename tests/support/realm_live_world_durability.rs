@@ -144,6 +144,7 @@ fn worn_out_armour_breaks_under_monster_hits() {
     let (_host, address) = Host::spawn(command);
 
     let socket = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT).unwrap();
+    socket.set_nodelay(true).unwrap();
     socket.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     socket.set_write_timeout(Some(SOCKET_TIMEOUT)).unwrap();
     let mut wire = Inbound::new(socket);

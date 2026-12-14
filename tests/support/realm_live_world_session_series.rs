@@ -105,6 +105,7 @@ impl Session<'_> {
         let character = seat.character;
         let recorder = record_through(self.target);
         let socket = TcpStream::connect_timeout(&recorder.listen, SOCKET_TIMEOUT).unwrap();
+        socket.set_nodelay(true).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         socket.set_write_timeout(Some(SOCKET_TIMEOUT)).unwrap();
         let mut wire = Inbound::new(socket);
@@ -164,7 +165,12 @@ fn idle_for(seats: &mut [&mut Seat], wait: Duration, mut done: impl FnMut(&[&mut
             return true;
         }
         exchange(seats);
-        thread::sleep(FRAME);
+        let scale = env::var("D2_SERVER_TIME_SCALE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(1);
+        thread::sleep(Duration::from_micros((FRAME.as_micros() as u64 / scale).max(500)));
     }
     done(seats)
 }

@@ -403,8 +403,9 @@ pub fn run_connection(
     application: &mut dyn Application,
 ) -> io::Result<SessionEnd> {
     let started = Instant::now();
-    run_connection_with_clock(socket, compression, ticket, application, 0, || {
-        started.elapsed().as_millis() as u64
+    let scale = crate::tick::time_scale();
+    run_connection_with_clock(socket, compression, ticket, application, 0, move || {
+        crate::tick::scaled_elapsed_millis(started, scale)
     })
 }
 
@@ -481,7 +482,8 @@ pub fn run_realm_once_with_game_clock_and_catalogue(
     catalogue: Option<&RealmCatalogue>,
 ) -> io::Result<()> {
     let started = Instant::now();
-    let elapsed = || started.elapsed().as_millis() as u64;
+    let scale = crate::tick::time_scale();
+    let elapsed = move || crate::tick::scaled_elapsed_millis(started, scale);
     let mut frames = RealmSessionFrames::new(&elapsed, window);
     run_realm_once_with_frames(
         listener,
@@ -541,7 +543,7 @@ fn run_realm_once_with_frames(
                     frames.poll_pre_logon(stop);
                 }
                 if !handoffs.can_accept(workers.len()) {
-                    thread::sleep(SOCKET_POLL);
+                    thread::sleep(crate::tick::scaled_poll_sleep(SOCKET_POLL, crate::tick::time_scale()));
                     continue;
                 }
                 let Some(accepted) = stop.while_running(|| listener.accept()) else {
@@ -555,7 +557,7 @@ fn run_realm_once_with_frames(
                             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                         ) =>
                     {
-                        thread::sleep(SOCKET_POLL);
+                        thread::sleep(crate::tick::scaled_poll_sleep(SOCKET_POLL, crate::tick::time_scale()));
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -794,7 +796,9 @@ fn await_realm_logon(
         catalogue,
     ) {
         Ok(ClientMessage::JoinGame(request))
-            if connection.restore_session_timeouts(SOCKET_POLL).is_ok() =>
+            if connection
+                .restore_session_timeouts(crate::tick::scaled_poll_sleep(SOCKET_POLL, crate::tick::time_scale()))
+                .is_ok() =>
         {
             RealmPreLogon::Ready(ReadyRealmPeer {
                 connection,
@@ -854,7 +858,7 @@ pub(crate) fn greet_connection(
 ) -> Result<Connection<TcpStream>, SessionEnd> {
     let configure = || {
         socket.set_nodelay(true)?;
-        socket.set_read_timeout(Some(SOCKET_POLL))?;
+        socket.set_read_timeout(Some(crate::tick::scaled_poll_sleep(SOCKET_POLL, crate::tick::time_scale())))?;
         socket.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT))?;
         match deadline {
             Some(deadline) => Connection::greet_before(socket, compression, deadline),
@@ -894,12 +898,14 @@ fn run_admitted(
     catalogue: Option<&RealmCatalogue>,
 ) -> io::Result<SessionEnd> {
     let started = Instant::now();
+    let scale = crate::tick::time_scale();
+    let clock = move || crate::tick::scaled_elapsed_millis(started, scale);
     run_admitted_with_frames(
         connection,
         ticket,
         application,
         0,
-        SessionClock::monotonic(&|| started.elapsed().as_millis() as u64),
+        SessionClock::monotonic(&clock),
         &mut NormalDispatchGate::default(),
         Some(stop),
         frames,
@@ -1834,7 +1840,10 @@ pub(crate) fn pong() -> ServerMessage {
 }
 
 fn poll(connection: &mut Connection<TcpStream>, deadline: Option<Instant>) -> io::Result<Receive> {
-    let received = connection.poll_socket(deadline, SOCKET_POLL);
+    let received = connection.poll_socket(
+        deadline,
+        crate::tick::scaled_poll_sleep(SOCKET_POLL, crate::tick::time_scale()),
+    );
     match received {
         Err(error)
             if matches!(

@@ -67,9 +67,34 @@ mod throw_rejoin_tcpip;
 #[path = "support/stop_during_load_tcpip.rs"]
 mod stop_during_load_tcpip;
 
-/// Game milliseconds per real millisecond: the 40 ms frame runs about every 5 ms.
-const CLOCK_SCALE: u64 = 8;
+/// Default game milliseconds per real millisecond when `D2_SERVER_TIME_SCALE` is unset.
+const CLOCK_SCALE: u64 = 10;
 const PING_EVERY: Duration = Duration::from_millis(500);
+
+fn test_time_scale(default_scale: Option<u64>) -> Option<u64> {
+    if let Ok(raw) = env::var("D2_SERVER_TIME_SCALE")
+        && let Ok(n) = raw.trim().parse::<u64>()
+        && n >= 1
+    {
+        return Some(n.min(60));
+    }
+    default_scale
+}
+
+fn scaled_ping_every() -> Duration {
+    let scale = test_time_scale(Some(CLOCK_SCALE)).unwrap_or(1);
+    Duration::from_millis((PING_EVERY.as_millis() as u64 / scale).max(200))
+}
+
+fn scaled_walk_order_again() -> Duration {
+    let scale = test_time_scale(Some(CLOCK_SCALE)).unwrap_or(1);
+    Duration::from_millis((3_200 / scale).max(80))
+}
+
+fn scaled_walk_poll() -> Duration {
+    let scale = test_time_scale(Some(CLOCK_SCALE)).unwrap_or(1);
+    Duration::from_micros((10_000 / scale).max(500))
+}
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 /// The first JoinAct waits for the world build.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -183,8 +208,10 @@ impl Server {
                 game_seed: Some(game_seed),
                 hosted,
             };
+            let effective_scale = test_time_scale(clock_scale);
             let started = Instant::now();
-            let clock = move || started.elapsed().as_millis() as u64 * clock_scale.unwrap_or(1);
+            let scale_u128 = u128::from(effective_scale.unwrap_or(1));
+            let clock = move || ((started.elapsed().as_micros().saturating_mul(scale_u128)) / 1_000) as u64;
             tcpip::serve_on(
                 listener,
                 config,
@@ -193,7 +220,7 @@ impl Server {
                     let _ = ready.send(());
                     Ok(())
                 },
-                clock_scale.is_some().then_some(&clock as &(dyn Fn() -> u64 + Sync)),
+                effective_scale.is_some().then_some(&clock as &(dyn Fn() -> u64 + Sync)),
             )
         });
         listening
@@ -242,6 +269,7 @@ impl Client {
 
     fn socket(address: SocketAddr) -> TcpStream {
         let socket = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT).unwrap();
+        socket.set_nodelay(true).unwrap();
         socket.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
         socket.set_write_timeout(Some(SOCKET_TIMEOUT)).unwrap();
         socket
@@ -281,7 +309,7 @@ impl Client {
         thread::spawn(move || {
             let started = Instant::now();
             loop {
-                thread::sleep(PING_EVERY);
+                thread::sleep(scaled_ping_every());
                 if !active.load(Ordering::Acquire) {
                     // Pinging pauses before the logon and ends with the connection.
                     if Arc::strong_count(&active) == 1 {
@@ -1728,8 +1756,7 @@ fn walk_until<T>(
     budget: Duration,
     mut stop: impl FnMut(&ServerMessage) -> Option<T>,
 ) -> (T, Vec<ServerMessage>) {
-    /// A run order goes out again after this long without reaching its waypoint.
-    const ORDER_AGAIN: Duration = Duration::from_millis(400);
+    let order_again = scaled_walk_order_again();
     let (mut index, mut forward) = (0_usize, true);
     let mut order: Option<Instant> = None;
     let mut misses = 0_u32;
@@ -1737,7 +1764,7 @@ fn walk_until<T>(
     let deadline = Instant::now() + budget;
     loop {
         assert!(Instant::now() < deadline, "{}: nothing stopped the walk after {budget:?} at {at:?}, waypoint {index}", client.label);
-        client.poll(Duration::from_millis(10));
+        client.poll(scaled_walk_poll());
         if let Some(reason) = &client.closed {
             panic!("{}: closed ({reason}) on the walk", client.label);
         }
@@ -1769,7 +1796,7 @@ fn walk_until<T>(
             misses = 0;
             continue;
         }
-        if order.is_some_and(|sent| sent.elapsed() < ORDER_AGAIN) {
+        if order.is_some_and(|sent| sent.elapsed() < order_again) {
             continue;
         }
         // A hit or a blocked corner ends a run: order again, from a side step after misses.

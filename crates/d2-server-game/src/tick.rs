@@ -1,7 +1,46 @@
-use std::{collections::BTreeMap, io};
+use std::{
+    collections::BTreeMap,
+    env, io,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 /// Frame period for the dedicated host's 25 Hz scheduler.
 pub const FRAME_MILLIS: u32 = 40;
+
+const TIME_SCALE_ENV: &str = "D2_SERVER_TIME_SCALE";
+const MAX_TIME_SCALE: u32 = 60;
+const MIN_POLL_MICROS: u64 = 150;
+
+/// Configured virtual clock speed multiplier (`1` = real-time 25 Hz).
+pub fn time_scale() -> u32 {
+    static SCALE: OnceLock<u32> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        env::var(TIME_SCALE_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|n| n.clamp(1, MAX_TIME_SCALE))
+            .unwrap_or(1)
+    })
+}
+
+/// Elapsed virtual milliseconds from `started` at `scale`, using microsecond precision so
+/// scaled frames advance smoothly without 1 ms staircase jumps.
+pub fn scaled_elapsed_millis(started: Instant, scale: u32) -> u64 {
+    if scale <= 1 {
+        return started.elapsed().as_millis() as u64;
+    }
+    ((started.elapsed().as_micros().saturating_mul(u128::from(scale))) / 1_000) as u64
+}
+
+/// Poll sleep interval scaled for the virtual clock rate, floored to avoid busy-spinning.
+pub fn scaled_poll_sleep(base: Duration, scale: u32) -> Duration {
+    if scale <= 1 {
+        return base;
+    }
+    let micros = (base.as_micros() as u64 / u64::from(scale)).max(MIN_POLL_MICROS);
+    Duration::from_micros(micros)
+}
 
 const CLOCK_MASK: u32 = 0x7fff_ffff;
 
@@ -100,7 +139,20 @@ impl NormalDispatchGate {
 
 #[cfg(test)]
 mod tests {
-    use super::{CLOCK_MASK, FRAME_MILLIS, FrameEvents, NormalDispatchGate, TickGate};
+    use super::{
+        CLOCK_MASK, FRAME_MILLIS, FrameEvents, MIN_POLL_MICROS, NormalDispatchGate, TickGate,
+        scaled_poll_sleep,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn scaled_poll_sleep_divides_and_floors() {
+        let base = Duration::from_millis(4);
+        assert_eq!(scaled_poll_sleep(base, 1), base);
+        assert_eq!(scaled_poll_sleep(base, 4), Duration::from_millis(1));
+        assert_eq!(scaled_poll_sleep(base, 10), Duration::from_micros(400));
+        assert_eq!(scaled_poll_sleep(base, 60), Duration::from_micros(MIN_POLL_MICROS));
+    }
 
     #[test]
     fn delayed_events_keep_insertion_order_across_legacy_frame_wrap() {

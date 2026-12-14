@@ -486,6 +486,12 @@ all other hireling types). Unowned NPCs and classic sessions never emit `0xE7`.
 
 ## Test and debug
 
+Set `D2_SERVER_TIME_SCALE` (`1..=60`, default `1`) in automated tests to accelerate the virtual
+25 Hz game clock and host socket poll intervals without changing gameplay timing tables or real
+I/O deadlines (`STALL_REPORT_MILLIS`, admission and socket write timeouts stay on real time).
+With `D2_SERVER_TIME_SCALE=10`, the 40 ms frame runs every 4 ms (250 Hz virtual) and lockstep
+spacing scales proportionally. Leave the variable unset for real-time play.
+
 Set `D2_SERVER_LOCKSTEP_FRAMES` for scripted clients that step the game with Ping/Pong exchanges.
 If the three-node TCP/IP flush limit leaves a Pong queued, that client stays ready for the next
 frame at the usual 42 ms spacing. Once the Pong is dispatched, the clock waits for another Ping.

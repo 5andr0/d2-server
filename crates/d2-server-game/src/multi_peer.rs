@@ -672,6 +672,7 @@ pub fn run_with_options(
     options: HostOptions,
 ) -> io::Result<()> {
     let started = Instant::now();
+    let scale = crate::tick::time_scale();
     run_configured(
         Intake::Listener(listener),
         compression,
@@ -679,7 +680,7 @@ pub fn run_with_options(
         application,
         stop,
         options,
-        || started.elapsed().as_millis() as u64,
+        move || crate::tick::scaled_elapsed_millis(started, scale),
     )
 }
 
@@ -929,6 +930,7 @@ pub fn run_realm_routed(
         ));
     }
     let started = Instant::now();
+    let scale = crate::tick::time_scale();
     run_configured(
         Intake::Routed(logons),
         compression,
@@ -936,7 +938,7 @@ pub fn run_realm_routed(
         application,
         stop,
         HostOptions::default(),
-        || started.elapsed().as_millis() as u64,
+        move || crate::tick::scaled_elapsed_millis(started, scale),
     )
 }
 
@@ -951,8 +953,9 @@ pub fn run_open(
     stop: &StopHandle,
 ) -> io::Result<()> {
     let started = Instant::now();
+    let scale = crate::tick::time_scale();
     run_open_with_clock(listener, compression, identities, application, stop, move || {
-        started.elapsed().as_millis() as u64
+        crate::tick::scaled_elapsed_millis(started, scale)
     })
 }
 
@@ -1008,6 +1011,7 @@ fn run_realm_with_limit(
         ));
     }
     let started = Instant::now();
+    let scale = crate::tick::time_scale();
     run_configured(
         Intake::Listener(listener),
         compression,
@@ -1015,7 +1019,7 @@ fn run_realm_with_limit(
         application,
         stop,
         HostOptions::default(),
-        || started.elapsed().as_millis() as u64,
+        move || crate::tick::scaled_elapsed_millis(started, scale),
     )
 }
 
@@ -1403,7 +1407,10 @@ impl Lockstep {
     fn hold_at(&mut self, now: Instant, waiting: &[ConnectionId], ended: bool, active: impl Fn(ConnectionId) -> bool) -> bool {
         // The frame gate keeps one frame of backlog, and a backlog frame right after a held one
         // finds the output dispatch not yet due: its pongs would wait for a further frame.
-        if !self.stepping.is_empty() && now.duration_since(self.last_frame) < Self::SPACING {
+        let spacing = Duration::from_micros(
+            (Self::SPACING.as_micros() as u64 / u64::from(crate::tick::time_scale())).max(100),
+        );
+        if !self.stepping.is_empty() && now.duration_since(self.last_frame) < spacing {
             return true;
         }
         self.released.clear();
@@ -1537,18 +1544,19 @@ fn run_loop<'scope, 'env: 'scope>(
     // An open game ended with the departure of its creator: the host admits nobody and
     // returns once the remaining clients are gone.
     let mut game_over = false;
-    let mut last_pass = elapsed_millis();
+    let mut last_pass = Instant::now();
     let mut pass_work = 0_u64;
     let mut pass_cpu = None;
     let mut pass_sleep = None;
     let mut process_at_pass = crate::frame_pacing::process_cpu_millis();
+    let poll_sleep = crate::tick::scaled_poll_sleep(SOCKET_POLL, crate::tick::time_scale());
 
     loop {
         // A pass normally takes milliseconds. A long gap with a short pass means the process
         // itself was not running (descheduled or paging), not that a frame was skipped by the
         // gate; a long pass is work on the loop that held every client.
-        let pass = elapsed_millis();
-        let gap = pass.saturating_sub(last_pass);
+        let pass = Instant::now();
+        let gap = u64::try_from(pass.saturating_duration_since(last_pass).as_millis()).unwrap_or(u64::MAX);
         let process_now = crate::frame_pacing::process_cpu_millis();
         if gap >= STALL_REPORT_MILLIS {
             let waits = GapWaits {
@@ -1960,10 +1968,10 @@ fn run_loop<'scope, 'env: 'scope>(
         }
         // The profiled pass ends before the poll sleep, so an oversleep is not reported as work.
         drop(_pass);
-        pass_work = elapsed_millis().saturating_sub(pass);
+        pass_work = u64::try_from(pass.elapsed().as_millis()).unwrap_or(u64::MAX);
         pass_cpu = cpu_at_pass.zip(crate::frame_pacing::thread_cpu_millis()).map(|(start, end)| end.saturating_sub(start));
         let sleep_started = Instant::now();
-        thread::sleep(SOCKET_POLL);
+        thread::sleep(poll_sleep);
         pass_sleep = u64::try_from(sleep_started.elapsed().as_millis()).ok();
     }
     drain

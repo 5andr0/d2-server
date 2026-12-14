@@ -207,7 +207,12 @@ fn admit_tick_persist_disconnect_and_rejoin() {
 
     let mut rejoined = admitted(address, false, 2);
     assert_eq!(fs::read_to_string(&save).unwrap(), "d2r-counter-v1\n2\n");
-    thread::sleep(Duration::from_millis(160));
+    let scale = env::var("D2_SERVER_TIME_SCALE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1);
+    thread::sleep(Duration::from_millis((160 / scale).max(12)));
     rejoined.write_all(&command(b"status")).unwrap();
     assert!(counter_reply(&mut rejoined, 2) >= 2);
     finish_session(&mut rejoined, 3);
@@ -4760,6 +4765,7 @@ impl FixtureStore {
     fn connect_existing(address: SocketAddr) -> Self {
         assert!(address.ip().is_loopback(), "use a loopback test store");
         let stream = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT).unwrap();
+        stream.set_nodelay(true).unwrap();
         stream.set_read_timeout(Some(STORE_REPLY_HORIZON)).unwrap();
         stream.set_write_timeout(Some(SOCKET_TIMEOUT)).unwrap();
         Self {
@@ -11859,6 +11865,7 @@ fn connect_with_stream<S: Read>(
     wrap: impl FnOnce(TcpStream) -> S,
 ) -> Inbound<S> {
     let socket = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT).unwrap();
+    socket.set_nodelay(true).unwrap();
     socket.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
     socket.set_write_timeout(Some(SOCKET_TIMEOUT)).unwrap();
     let mut inbound = Inbound::new(wrap(socket));

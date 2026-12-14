@@ -916,6 +916,7 @@ fn drive(scenario: &Scenario, target: SocketAddr, data: &Path) -> (Vec<Chunk>, V
     // A failing step still yields the series recorded so far; the panic text becomes the last step.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let socket = TcpStream::connect_timeout(&recorder.listen, SOCKET_TIMEOUT).unwrap();
+        socket.set_nodelay(true).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         socket.set_write_timeout(Some(SOCKET_TIMEOUT)).unwrap();
         let mut wire = Inbound::new(socket);

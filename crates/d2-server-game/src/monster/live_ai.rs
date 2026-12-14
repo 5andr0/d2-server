@@ -308,7 +308,7 @@ impl AiExt {
             return tick;
         }
         static ORIGIN: LazyLock<(Instant, u32)> = LazyLock::new(|| (Instant::now(), HostClock.tick_count()));
-        ORIGIN.1.wrapping_add(ORIGIN.0.elapsed().as_millis() as u32)
+        ORIGIN.1.wrapping_add(crate::tick::scaled_elapsed_millis(ORIGIN.0, crate::tick::time_scale()) as u32)
     }
 
     /// Sample the post-step position, including the step that ends a path.

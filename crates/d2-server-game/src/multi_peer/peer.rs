@@ -816,7 +816,7 @@ fn run_io<const NONBLOCKING_READS: bool>(
         } else if std::mem::take(&mut idle) {
             // An empty nonblocking read did not wait for the next poll. Leave
             // the writer responsive to queued frames and shutdown in the meantime.
-            match writes.recv_timeout(SOCKET_POLL) {
+            match writes.recv_timeout(crate::tick::scaled_poll_sleep(SOCKET_POLL, crate::tick::time_scale())) {
                 Ok(job) => Some(job),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),

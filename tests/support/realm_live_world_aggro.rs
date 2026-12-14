@@ -86,6 +86,7 @@ fn blood_moor_monsters_attack_an_idle_walker() {
     let (_host, address) = Host::spawn(command);
 
     let socket = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT).unwrap();
+    socket.set_nodelay(true).unwrap();
     socket.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     socket.set_write_timeout(Some(SOCKET_TIMEOUT)).unwrap();
     let mut wire = Inbound::new(socket);

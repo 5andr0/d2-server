@@ -169,6 +169,7 @@ pub fn serve_with_stop(
     crate::frame_pacing::raise_priority();
     listener.set_nonblocking(true)?;
     let started = Instant::now();
+    let scale = crate::tick::time_scale();
     let mut dispatch = NormalDispatchGate::default();
     let state = HostState::default();
     let (admit, admitted) = mpsc::sync_channel(1);
@@ -199,7 +200,7 @@ pub fn serve_with_stop(
                     ticket,
                     application,
                     0,
-                    SessionClock::monotonic(&|| started.elapsed().as_millis() as u64),
+                    SessionClock::monotonic(&|| crate::tick::scaled_elapsed_millis(started, scale)),
                     &mut dispatch,
                     Some(stop),
                 );
@@ -347,7 +348,10 @@ fn handle_pending(
         Err(end) => return Err(end),
     }
     connection
-        .restore_session_timeouts(SOCKET_POLL)
+        .restore_session_timeouts(crate::tick::scaled_poll_sleep(
+            SOCKET_POLL,
+            crate::tick::time_scale(),
+        ))
         .map_err(SessionEnd::Transport)?;
     wait_for_slot(connection, state, &admit, deadline, stop)
 }

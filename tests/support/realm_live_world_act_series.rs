@@ -913,6 +913,7 @@ fn drive_act(scenario: &ActScenario, target: SocketAddr, data: &Path) -> (Vec<Ch
     let mut steps = Vec::new();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let socket = TcpStream::connect_timeout(&recorder.listen, SOCKET_TIMEOUT).unwrap();
+        socket.set_nodelay(true).unwrap();
         socket.set_read_timeout(Some(scenario.join_timeout.max(Duration::from_secs(20)))).unwrap();
         socket.set_write_timeout(Some(SOCKET_TIMEOUT)).unwrap();
         let mut wire = Inbound::new(socket);

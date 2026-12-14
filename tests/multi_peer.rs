@@ -1044,6 +1044,7 @@ fn hosted_catalogue_tracks_reserved_peers_and_an_accept_limit_drains_normally() 
         // TCP can queue another connection in the listener backlog. It must
         // receive no greeting when the host has used all its accepts.
         let mut excess = TcpStream::connect_timeout(&host.address, TIMEOUT).unwrap();
+        excess.set_nodelay(true).unwrap();
         excess.set_read_timeout(Some(TIMEOUT)).unwrap();
 
         for (peer, id) in [(&mut alpha, alpha_id), (&mut beta, beta_id)] {
@@ -1460,6 +1461,7 @@ fn logon(name: &str) -> Vec<u8> {
 
 fn connect(address: SocketAddr, compression: Compression) -> TcpStream {
     let mut peer = TcpStream::connect_timeout(&address, TIMEOUT).unwrap();
+    peer.set_nodelay(true).unwrap();
     peer.set_read_timeout(Some(TIMEOUT)).unwrap();
     peer.set_write_timeout(Some(TIMEOUT)).unwrap();
     expect_wire(

@@ -550,7 +550,10 @@ impl Connection<TcpStream> {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    thread::sleep(crate::session::SOCKET_POLL.min(remaining));
+                    thread::sleep(
+                        crate::tick::scaled_poll_sleep(crate::session::SOCKET_POLL, crate::tick::time_scale())
+                            .min(remaining),
+                    );
                 }
                 Err(error) => return Err(error),
             }

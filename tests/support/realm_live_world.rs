@@ -1260,7 +1260,12 @@ impl Seat {
                 Sample::Warp(at) => previous = Some((at, stamp)),
                 Sample::At(at) => {
                     if let Some((before, then)) = previous {
-                        let millis = stamp.received.saturating_duration_since(then.floor).as_millis();
+                        let scale = env::var("D2_SERVER_TIME_SCALE")
+                            .ok()
+                            .and_then(|v| v.trim().parse::<u128>().ok())
+                            .filter(|&n| n >= 1)
+                            .unwrap_or(1);
+                        let millis = stamp.received.saturating_duration_since(then.floor).as_millis().saturating_mul(scale);
                         assert!(
                             distance(before, at) <= max_step(millis),
                             "{} {phase}: position jumped from {before:?} to {at:?} within {millis} ms (report {index}): {:?}",
