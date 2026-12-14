@@ -53,20 +53,25 @@ def build_roots():
         ROOT.parent: "workspace",
         Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target")): "target",
     }
-    for var, name in (("RUSTUP_HOME", "rustup"), ("RUNNER_TEMP", "temp")):
+    for var, name in (("RUSTUP_HOME", "rustup"), ("RUNNER_TEMP", "temp"), ("XWIN_CACHE_DIR", "xwin")):
         if os.getenv(var):
             roots[Path(os.environ[var])] = name
     resolved = {path.resolve(): name for path, name in roots.items()}
     return {path: name for path, name in resolved.items() if path.parent != path}
 
 
-def write_remap_config(path, roots):
+def remap_flags(roots):
     # rustc takes the last matching prefix. Keep dependency names in diagnostics
     # even when the checkout and registry both live under the builder's profile.
     flags = []
     for root, name in sorted(roots.items(), key=lambda pair: len(str(pair[0]))):
         for prefix in sorted({str(root), root.as_posix()}):
             flags.append(f"--remap-path-prefix={prefix}={name}")
+    return flags
+
+
+def write_remap_config(path, roots):
+    flags = remap_flags(roots)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"target.{TARGET}.rustflags = {json.dumps(flags, ensure_ascii=False)}\n", encoding="utf-8")
 
@@ -112,11 +117,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pins", action="store_true", help="print checkout revisions for GitHub Actions")
     parser.add_argument("--remap-config", type=Path, help="write the local Cargo path mappings for a release build")
+    parser.add_argument("--remap-flags", action="store_true", help="print Cargo RUSTFLAGS path mappings for a release build")
     parser.add_argument("--revision")
     parser.add_argument("--output", type=Path, default=ROOT / "target/dist")
     args = parser.parse_args()
     if args.remap_config:
         write_remap_config(args.remap_config, build_roots())
+        return
+    if args.remap_flags:
+        print(" ".join(remap_flags(build_roots())))
         return
     deps = pins(tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8")))
     if args.pins:
