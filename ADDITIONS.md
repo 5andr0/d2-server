@@ -477,10 +477,12 @@ break immunity. Classic sessions, including `--data d2r`, keep the original mess
 
 For owned hirelings in negotiated `--d2r` games (`CAP_HIRELING_SPEEDS`), the server keeps the
 regular monster assignment packet (`0xAC`) unchanged and sends `HirelingSpeeds` (`0xE7`) right
-after assignment and whenever the hireling's base speed stats change. Each 11-byte frame carries
-the unit ID plus three signed 16-bit values derived from base stats and equipped gear only
-(excluding temporary buffs and debuffs): `attack_rate` (stat 68, typically `100 - WSM`), `ias`
-(stat 93), and `fcr` (stat 105). Unowned NPCs and classic sessions never emit `0xE7`.
+after assignment and whenever the hireling's base speed changes (only to players that still see
+the hireling). Each seven-byte frame carries the unit ID plus two unsigned 8-bit values derived
+from base stats and equipped gear only (excluding temporary buffs and debuffs): `attack_speed`
+(`100 - WSM + diminished(gear IAS)`, clamped to `u8`) and `cast_speed` (`100 + diminished(gear
+FCR)`, clamped to `100..=175`, calculated only for Act III Iron Wolf hirelings and always `0` for
+all other hireling types). Unowned NPCs and classic sessions never emit `0xE7`.
 
 ## Test and debug
 

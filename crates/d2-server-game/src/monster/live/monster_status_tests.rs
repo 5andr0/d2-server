@@ -195,7 +195,7 @@ fn hireling_speeds_follow_assignment_and_gear_without_buffs() {
         std::mem::take(&mut game.clients[client].queue);
     }
 
-    // Spawn sends MonsterStatus + HirelingSpeeds(100, 0, 0) to both owner and observer.
+    // Spawn sends MonsterStatus + HirelingSpeeds(100, 0) to both owner and observer.
     area.sync_monster_statuses(&mut game).unwrap();
     for client in &mut game.clients {
         let added = std::mem::take(&mut client.queue).chain().concat();
@@ -203,7 +203,7 @@ fn hireling_speeds_follow_assignment_and_gear_without_buffs() {
             decode_native_events(&added),
             vec![
                 NativeEvent::MonsterStatus { unit_id: SPAWN.guid, level: 1, immunities: 0 },
-                NativeEvent::HirelingSpeeds { unit_id: SPAWN.guid, attack_rate: 100, ias: 0, fcr: 0 },
+                NativeEvent::HirelingSpeeds { unit_id: SPAWN.guid, attack_speed: 100, cast_speed: 0 },
             ]
         );
     }
@@ -228,17 +228,24 @@ fn hireling_speeds_follow_assignment_and_gear_without_buffs() {
         assert!(std::mem::take(&mut client.queue).chain().is_empty());
     }
 
-    // Equipping a weapon with -10 WSM (+10 ATTACKRATE) and +45 IAS, plus +35 FCR gear broadcasts
-    // the updated base speeds to every observer (still excluding the active buff).
+    // Equipping FCR-only gear on a non-Act III hireling (Act II Guard) never calculates FCR:
+    // cast_speed stays 0 and NO update is broadcast.
+    area.st.units[0].item_stats.insert(STAT_ITEM_FASTERCASTRATE << 16, 35);
+    area.sync_monster_statuses(&mut game).unwrap();
+    for client in &mut game.clients {
+        assert!(std::mem::take(&mut client.queue).chain().is_empty());
+    }
+
+    // Equipping a weapon with -10 WSM (+10 ATTACKRATE) and +45 IAS (diminished(45) = 32)
+    // broadcasts attack_speed = 110 + 32 = 142 and cast_speed = 0 to every visible observer.
     area.st.units[0].item_stats.insert(stat::ATTACKRATE << 16, 10);
     area.st.units[0].item_stats.insert(STAT_ITEM_FASTERATTACKRATE << 16, 45);
-    area.st.units[0].item_stats.insert(STAT_ITEM_FASTERCASTRATE << 16, 35);
     area.sync_monster_statuses(&mut game).unwrap();
     for client in &mut game.clients {
         let added = std::mem::take(&mut client.queue).chain().concat();
         assert_eq!(
             decode_native_events(&added),
-            vec![NativeEvent::HirelingSpeeds { unit_id: SPAWN.guid, attack_rate: 110, ias: 45, fcr: 35 }]
+            vec![NativeEvent::HirelingSpeeds { unit_id: SPAWN.guid, attack_speed: 142, cast_speed: 0 }]
         );
     }
 
@@ -249,10 +256,19 @@ fn hireling_speeds_follow_assignment_and_gear_without_buffs() {
         assert!(std::mem::take(&mut client.queue).chain().is_empty());
     }
 
-    // Re-reveal for observer 1 resends both status and current base speeds only to observer 1.
+    // Once observer 1 loses sight of the hireling, a gear change broadcasts ONLY to observer 0.
     area.remove_monster_for(&mut game, 1, 0);
-    area.sync_monster_statuses(&mut game).unwrap();
     std::mem::take(&mut game.clients[1].queue);
+    area.st.units[0].item_stats.insert(STAT_ITEM_FASTERATTACKRATE << 16, 20);
+    area.sync_monster_statuses(&mut game).unwrap();
+    let added0 = std::mem::take(&mut game.clients[0].queue).chain().concat();
+    assert_eq!(
+        decode_native_events(&added0),
+        vec![NativeEvent::HirelingSpeeds { unit_id: SPAWN.guid, attack_speed: 127, cast_speed: 0 }]
+    );
+    assert!(std::mem::take(&mut game.clients[1].queue).chain().is_empty());
+
+    // Re-reveal for observer 1 resends both status and current base speeds only to observer 1.
     area.reveal_room(&mut game, 1, 0);
     std::mem::take(&mut game.clients[1].queue);
     area.sync_monster_statuses(&mut game).unwrap();
@@ -262,9 +278,39 @@ fn hireling_speeds_follow_assignment_and_gear_without_buffs() {
         decode_native_events(&added1),
         vec![
             NativeEvent::MonsterStatus { unit_id: SPAWN.guid, level: 1, immunities: 0 },
-            NativeEvent::HirelingSpeeds { unit_id: SPAWN.guid, attack_rate: 110, ias: 45, fcr: 35 },
+            NativeEvent::HirelingSpeeds { unit_id: SPAWN.guid, attack_speed: 127, cast_speed: 0 },
         ]
     );
+
+    // Act III Iron Wolf (class 359) calculates cast_speed = (100 + diminished(fcr)).min(175).
+    area.st.units[0].class_id = crate::item::hireling::merc_class::IRON_WOLF;
+    area.st.units[0].item_stats.clear();
+    area.sync_monster_statuses(&mut game).unwrap();
+    for client in &mut game.clients {
+        let added = std::mem::take(&mut client.queue).chain().concat();
+        assert_eq!(
+            decode_native_events(&added),
+            vec![NativeEvent::HirelingSpeeds { unit_id: SPAWN.guid, attack_speed: 100, cast_speed: 100 }]
+        );
+    }
+    area.st.units[0].item_stats.insert(STAT_ITEM_FASTERCASTRATE << 16, 35);
+    area.sync_monster_statuses(&mut game).unwrap();
+    for client in &mut game.clients {
+        let added = std::mem::take(&mut client.queue).chain().concat();
+        assert_eq!(
+            decode_native_events(&added),
+            vec![NativeEvent::HirelingSpeeds { unit_id: SPAWN.guid, attack_speed: 100, cast_speed: 127 }]
+        );
+    }
+    area.st.units[0].item_stats.insert(STAT_ITEM_FASTERCASTRATE << 16, 250);
+    area.sync_monster_statuses(&mut game).unwrap();
+    for client in &mut game.clients {
+        let added = std::mem::take(&mut client.queue).chain().concat();
+        assert_eq!(
+            decode_native_events(&added),
+            vec![NativeEvent::HirelingSpeeds { unit_id: SPAWN.guid, attack_speed: 100, cast_speed: 175 }]
+        );
+    }
 }
 
 #[test]

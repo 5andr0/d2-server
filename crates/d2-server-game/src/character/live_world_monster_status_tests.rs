@@ -24,7 +24,7 @@ const CONVICTION: u16 = 123;
 enum Update {
     Assign,
     Status(u8, u8),
-    HirelingSpeeds(i16, i16, i16),
+    HirelingSpeeds(u8, u8),
     Remove,
 }
 
@@ -44,8 +44,8 @@ fn updates(world: &mut LiveWorld, peer: Peer, guid: u32) -> Vec<Update> {
                     Event::MonsterStatus { unit_id, level, immunities } if unit_id == guid => {
                         out.push(Update::Status(level, immunities));
                     }
-                    Event::HirelingSpeeds { unit_id, attack_rate, ias, fcr } if unit_id == guid => {
-                        out.push(Update::HirelingSpeeds(attack_rate, ias, fcr));
+                    Event::HirelingSpeeds { unit_id, attack_speed, cast_speed } if unit_id == guid => {
+                        out.push(Update::HirelingSpeeds(attack_speed, cast_speed));
                     }
                     _ => {}
                 }
@@ -255,13 +255,13 @@ fn native_d2r_hireling_speeds_broadcast_on_spawn_and_merc_equip_only() {
             let assign_pos = got.iter().position(|u| matches!(u, Update::Assign)).expect("0xAC assign");
             let speeds_pos = got
                 .iter()
-                .position(|u| matches!(u, Update::HirelingSpeeds(100, 0, 0)))
+                .position(|u| matches!(u, Update::HirelingSpeeds(100, 100)))
                 .unwrap_or_else(|| panic!("peer {index} missing initial HirelingSpeeds: {got:?}"));
             assert!(speeds_pos > assign_pos, "HirelingSpeeds must follow 0xAC: {got:?}");
         }
 
-        // Put a sword (Crystal Sword) with +20 IAS and +35 FCR onto client 0's cursor,
-        // then equip it onto the hireling via ClientMessage::DropPickupMercItem (0x61).
+        // Put a sword (Crystal Sword) with +20 IAS (diminished = 17) and +35 FCR (diminished = 27)
+        // onto client 0's cursor, then equip it onto the hireling via ClientMessage::DropPickupMercItem (0x61).
         let sword_speed = {
             let loot = world.area.st.loot.as_mut().unwrap();
             let guid = loot.create_item_unit().0;
@@ -272,7 +272,7 @@ fn native_d2r_hireling_speeds_broadcast_on_spawn_and_merc_equip_only() {
             loot.inventory(0).items.push(sword);
             wsm
         };
-        let expected_rate = (100 + sword_speed) as i16;
+        let expected_attack = (100 + sword_speed + 17) as u8;
         let equip = ClientMessage::DropPickupMercItem(c2s::DropPickupMercItem { body_loc: 0 }).encode();
         world.apply(peers[0], &equip);
         world.frame(2, Default::default()).unwrap();
@@ -280,7 +280,7 @@ fn native_d2r_hireling_speeds_broadcast_on_spawn_and_merc_equip_only() {
             let got = updates(&mut world, peer, merc_guid);
             assert_eq!(
                 got,
-                vec![Update::HirelingSpeeds(expected_rate, 20, 35)],
+                vec![Update::HirelingSpeeds(expected_attack, 127)],
                 "peer {index} should receive updated base speeds on merc equip"
             );
         }
@@ -299,7 +299,7 @@ fn native_d2r_hireling_speeds_broadcast_on_spawn_and_merc_equip_only() {
             assert!(got.is_empty(), "peer {index} should not get speeds on unchanged gear: {got:?}");
         }
 
-        // Unequipping the sword (0x61 with empty cursor, body_loc 4 = RIGHT_ARM) restores (100, 0, 0)
+        // Unequipping the sword (0x61 with empty cursor, body_loc 4 = RIGHT_ARM) restores (100, 100)
         // and broadcasts to both owner and watcher.
         let unequip = ClientMessage::DropPickupMercItem(c2s::DropPickupMercItem { body_loc: 4 }).encode();
         world.apply(peers[0], &unequip);
@@ -308,7 +308,7 @@ fn native_d2r_hireling_speeds_broadcast_on_spawn_and_merc_equip_only() {
             let got = updates(&mut world, peer, merc_guid);
             assert_eq!(
                 got,
-                vec![Update::HirelingSpeeds(100, 0, 0)],
+                vec![Update::HirelingSpeeds(100, 100)],
                 "peer {index} should receive restored base speeds on merc unequip"
             );
         }

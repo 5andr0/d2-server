@@ -17,7 +17,7 @@ pub(super) struct View {
 struct Assignment {
     slot: usize,
     sent: Option<(u8, u8)>,
-    sent_speeds: Option<(i16, i16, i16)>,
+    sent_speeds: Option<(u8, u8)>,
 }
 
 fn base_plus_item_stat(unit: &Unit, id: u32) -> i32 {
@@ -26,18 +26,28 @@ fn base_plus_item_stat(unit: &Unit, id: u32) -> i32 {
     base.wrapping_add(item)
 }
 
-fn clamp_i16(value: i32) -> i16 {
-    value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+fn diminished_positive(index: usize, value: i32) -> i32 {
+    if value > 0 { anim::diminished(index, value) } else { 0 }
 }
 
-/// Base hireling speed stats (base + equipped items, excluding temporary buffs/debuffs):
-/// `(attack_rate, ias, fcr)`.
-pub(super) fn hireling_base_speeds(unit: &Unit) -> (i16, i16, i16) {
-    (
-        clamp_i16(base_plus_item_stat(unit, stat::ATTACKRATE)),
-        clamp_i16(base_plus_item_stat(unit, STAT_ITEM_FASTERATTACKRATE)),
-        clamp_i16(base_plus_item_stat(unit, STAT_ITEM_FASTERCASTRATE)),
-    )
+/// Base hireling animation speeds (base + equipped items, excluding temporary buffs/debuffs):
+/// `(attack_speed, cast_speed)`. `cast_speed` is calculated only for Act III Iron Wolf hirelings
+/// (`100 + diminished(fcr)`, clamped to `100..=175`) and is always `0` for all other hireling types.
+pub(super) fn hireling_base_speeds(unit: &Unit) -> (u8, u8) {
+    let attack_rate = base_plus_item_stat(unit, stat::ATTACKRATE);
+    let ias = base_plus_item_stat(unit, STAT_ITEM_FASTERATTACKRATE);
+    let attack_speed = attack_rate
+        .wrapping_add(diminished_positive(0, ias))
+        .clamp(0, 255) as u8;
+    let cast_speed = if unit.class_id == crate::item::hireling::merc_class::IRON_WOLF {
+        let fcr = base_plus_item_stat(unit, STAT_ITEM_FASTERCASTRATE);
+        100i32
+            .wrapping_add(diminished_positive(2, fcr))
+            .clamp(100, 175) as u8
+    } else {
+        0
+    };
+    (attack_speed, cast_speed)
 }
 
 fn is_owned_hireling(ctx: &Ctx<'_>, unit: &Unit) -> bool {
@@ -93,9 +103,9 @@ impl View {
                 assignment.sent = Some((level, immunities));
             }
             if is_owned_hireling(ctx, unit) {
-                let speeds @ (attack_rate, ias, fcr) = hireling_base_speeds(unit);
+                let speeds @ (attack_speed, cast_speed) = hireling_base_speeds(unit);
                 if assignment.sent_speeds != Some(speeds) {
-                    let packet = NativeEvent::HirelingSpeeds { unit_id, attack_rate, ias, fcr }.encode()?;
+                    let packet = NativeEvent::HirelingSpeeds { unit_id, attack_speed, cast_speed }.encode()?;
                     client.queue_packet(&packet);
                     assignment.sent_speeds = Some(speeds);
                 }
