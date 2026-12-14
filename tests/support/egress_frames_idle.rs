@@ -87,7 +87,8 @@ pub(super) fn join_node() -> Vec<u8> {
     node.extend_from_slice(&guid);
     node.push(CHARACTER.class_id);
     node.extend_from_slice(&name(CHARACTER.name));
-    node.extend_from_slice(&[1, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // 0x5B carries the restored level stat (12), which is zero when absent from the saved stats.
+    node.extend_from_slice(&[0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]);
     node.push(0x65);
     node.extend_from_slice(&guid);
     node.extend_from_slice(&[0, 0]);
