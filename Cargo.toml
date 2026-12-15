@@ -22,17 +22,17 @@ license = "AGPL-3.0-or-later"
 # server direction only (server-to-client encoders, client-to-server decoders); the dev-dependencies
 # add the client direction for the tests, which also play the client.
 [workspace.dependencies]
-d2-bits = { git = "https://github.com/5andr0/d2-proto", rev = "8ee3c7341ae7eacfd913ce88c812b04ed3c918db" }
-d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "8ee3c7341ae7eacfd913ce88c812b04ed3c918db", default-features = false, features = ["server"] }
+d2-bits = { git = "https://github.com/5andr0/d2-proto", rev = "1702fa23e9a39c6c2d8bc35a8d20100062d899de" }
+d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "1702fa23e9a39c6c2d8bc35a8d20100062d899de", default-features = false, features = ["server"] }
 # The rules that fit a later build's files to a 1.14d host (the `d2r` data layout).
-d2-compat = { git = "https://github.com/5andr0/d2-proto", rev = "8ee3c7341ae7eacfd913ce88c812b04ed3c918db" }
-d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "8ee3c7341ae7eacfd913ce88c812b04ed3c918db", default-features = false, features = ["server"] }
-d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "8ee3c7341ae7eacfd913ce88c812b04ed3c918db" }
-d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "8ee3c7341ae7eacfd913ce88c812b04ed3c918db" }
-d2-mpq = { git = "https://github.com/5andr0/d2-proto", rev = "8ee3c7341ae7eacfd913ce88c812b04ed3c918db" }
-d2-realm = { git = "https://github.com/5andr0/d2-proto", rev = "8ee3c7341ae7eacfd913ce88c812b04ed3c918db" }
-d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "8ee3c7341ae7eacfd913ce88c812b04ed3c918db" }
-d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "8ee3c7341ae7eacfd913ce88c812b04ed3c918db" }
+d2-compat = { git = "https://github.com/5andr0/d2-proto", rev = "1702fa23e9a39c6c2d8bc35a8d20100062d899de" }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "1702fa23e9a39c6c2d8bc35a8d20100062d899de", default-features = false, features = ["server"] }
+d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "1702fa23e9a39c6c2d8bc35a8d20100062d899de" }
+d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "1702fa23e9a39c6c2d8bc35a8d20100062d899de" }
+d2-mpq = { git = "https://github.com/5andr0/d2-proto", rev = "1702fa23e9a39c6c2d8bc35a8d20100062d899de" }
+d2-realm = { git = "https://github.com/5andr0/d2-proto", rev = "1702fa23e9a39c6c2d8bc35a8d20100062d899de" }
+d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "1702fa23e9a39c6c2d8bc35a8d20100062d899de" }
+d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "1702fa23e9a39c6c2d8bc35a8d20100062d899de" }
 # The reader of a later build's installed storage; inside the d2/ layout the committed
 # .cargo/config.toml points it at the sibling casc-reader-rs checkout.
 casc-reader = { git = "https://github.com/5andr0/casc-reader-rs", rev = "a8a694f8b15a308418768e1fab620c038dc3fa04" }

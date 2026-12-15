@@ -68,6 +68,9 @@ pub(super) enum Frame {
     D2rSave(Vec<s2c::SavePart>),
     /// A result and/or a paired checkpoint, kept together across socket writes.
     Stash(Vec<Vec<u8>>),
+    /// Outbound `0xEC` mod-channel frames (may exceed 512 bytes and are chunked cleanly over
+    /// consecutive Huffman frames without interleaving).
+    ModMessage(Vec<Vec<u8>>),
 }
 
 impl Frame {
@@ -81,6 +84,14 @@ impl Frame {
                 !batch.is_empty() && batch.len() <= 8192
                     && batch.iter().all(|bytes| {
                         matches!(stash::frame_len(bytes), Ok(Some(n)) if n == bytes.len())
+                    })
+            }
+            Self::ModMessage(batch) => {
+                !batch.is_empty()
+                    && batch.len() <= 256
+                    && batch.iter().all(|bytes| {
+                        bytes.first() == Some(&d2_gs::d2r::MOD_MESSAGE)
+                            && matches!(d2_gs::d2r::frame_len(bytes), Ok(Some(n)) if n == bytes.len())
                     })
             }
             Self::D2rSave(parts) => {
@@ -182,8 +193,10 @@ impl Drop for WriterFinished<'_> {
 pub(super) struct PeerIo<'scope> {
     pub(super) native_d2r: bool,
     pub(super) shared_stash: bool,
+    pub(super) mod_protocol: bool,
     pub(super) pending_stash: Option<Request>,
     pub(super) pending_difficulty_scaling: Option<Option<u8>>,
+    pub(super) pending_mod_messages: Vec<(u16, Vec<u8>)>,
     inputs: Receiver<Input>,
     writer: Option<Sender<Job>>,
     state: Arc<WriterState>,
@@ -223,6 +236,7 @@ pub(super) enum Input {
     Packet(Packet),
     Stash(u64, Request),
     DifficultyScaling(u64, Option<u8>),
+    ModMessage(u64, u16, Vec<u8>),
     /// A sized in-game frame rejected by the typed codec. Preserve its ID so the client and
     /// game activity stamps still advance for a status-only handler.
     Stamp(u64, u8),
@@ -264,6 +278,7 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
         return Err(io::Error::other("could not queue peer admission frames"));
     }
     let shared_stash = connection.shared_stash;
+    let mod_protocol = connection.mod_protocol;
     let handler = thread::Builder::new()
         .name("d2r-multi-peer".into())
         .spawn_scoped(scope, move || {
@@ -301,8 +316,10 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
     Ok(PeerIo {
         native_d2r: catalogue.open_d2r_profile.is_some(),
         shared_stash,
+        mod_protocol,
         pending_stash: None,
         pending_difficulty_scaling: None,
+        pending_mod_messages: Vec::new(),
         inputs,
         writer: Some(write),
         state,
@@ -335,6 +352,7 @@ impl Job {
                     .map(|part| ServerMessage::SavePart(part.clone()).encode().len())
                     .sum(),
                 Frame::Stash(batch) => batch.iter().map(Vec::len).sum(),
+                Frame::ModMessage(batch) => batch.iter().map(Vec::len).sum(),
                 Frame::Group(_) => 0,
             })
             .sum()
@@ -412,6 +430,14 @@ impl PeerIo<'_> {
     pub(super) fn send_stash(&self, batch: Vec<Vec<u8>>) -> bool {
         self.shared_stash && (batch.is_empty() || self.queue(Job {
             frames: vec![Frame::Stash(batch)],
+            completion: Completion::Ordinary,
+            flushed: false,
+        }))
+    }
+
+    pub(super) fn send_mod_messages(&self, batch: Vec<Vec<u8>>) -> bool {
+        self.mod_protocol && (batch.is_empty() || self.queue(Job {
+            frames: vec![Frame::ModMessage(batch)],
             completion: Completion::Ordinary,
             flushed: false,
         }))
@@ -896,6 +922,17 @@ fn run_io<const NONBLOCKING_READS: bool>(
                         }
                         true
                     }
+                    Frame::ModMessage(batch) => {
+                        for bytes in batch {
+                            for chunk in bytes.chunks(QUEUED_PACKET_BYTES) {
+                                if state.closed.load(Ordering::Relaxed) {
+                                    return Ok(());
+                                }
+                                connection.send_queued_group(chunk.to_vec(), deadline)?;
+                            }
+                        }
+                        true
+                    }
                     Frame::D2rSave(parts) => {
                         for part in parts {
                             if state.closed.load(Ordering::Relaxed) {
@@ -1009,6 +1046,21 @@ fn run_io<const NONBLOCKING_READS: bool>(
                     .map_err(PeerError::Read)?;
                 inputs
                     .try_send(Input::DifficultyScaling(elapsed_millis(), custom))
+                    .map_err(|error| PeerError::Read(io::Error::other(error)))?;
+                Ok(Receive::Pending)
+            }
+            Ok(PeerReceive::ModMessage) => {
+                let frame = connection.received_frame();
+                if !matches!(join, JoinStage::Active) {
+                    return Err(PeerError::Read(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "mod message before active phase",
+                    )));
+                }
+                let (channel_id, payload) =
+                    d2_gs::d2r::decode_mod_message(frame).map_err(PeerError::Read)?;
+                inputs
+                    .try_send(Input::ModMessage(elapsed_millis(), channel_id, payload))
                     .map_err(|error| PeerError::Read(io::Error::other(error)))?;
                 Ok(Receive::Pending)
             }

@@ -184,6 +184,24 @@ impl MultiPeerApplication for LiveCharacters {
         Ok(())
     }
 
+    fn mod_message_request(
+        &mut self,
+        peer: Peer,
+        channel_id: u16,
+        payload: Vec<u8>,
+    ) -> io::Result<()> {
+        if let Some(world) = self.world.as_mut() {
+            world.handle_mod_message(peer, channel_id, &payload);
+        }
+        Ok(())
+    }
+
+    fn take_mod_messages(&mut self, peer: Peer) -> Vec<Vec<u8>> {
+        self.world
+            .as_mut()
+            .map_or_else(Vec::new, |world| world.take_mod_messages(peer))
+    }
+
     fn advance(&mut self, _: u32, inputs: &[PeerInput]) -> io::Result<Vec<PeerReply>> {
         for input in inputs {
             self.seat_mut(input.peer)?.apply_command(&input.message);

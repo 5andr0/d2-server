@@ -1346,6 +1346,24 @@ impl MultiPeerApplication for TcpIpApplication<'_> {
         Ok(())
     }
 
+    fn mod_message_request(
+        &mut self,
+        peer: Peer,
+        channel_id: u16,
+        payload: Vec<u8>,
+    ) -> io::Result<()> {
+        if let Some(world) = self.live.installed() {
+            world.handle_mod_message(peer, channel_id, &payload);
+        }
+        Ok(())
+    }
+
+    fn take_mod_messages(&mut self, peer: Peer) -> Vec<Vec<u8>> {
+        self.live
+            .installed()
+            .map_or_else(Vec::new, |world| world.take_mod_messages(peer))
+    }
+
     fn stash_request(&mut self, peer: Peer, request: d2_gs::stash::Request) -> io::Result<()> {
         let seat = self.seats.iter_mut().find(|s| s.peer == peer && s.loaded && !s.native_save_failed)
             .ok_or_else(unknown_peer)?;

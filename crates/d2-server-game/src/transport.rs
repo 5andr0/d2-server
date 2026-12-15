@@ -139,6 +139,7 @@ pub(crate) enum PeerReceive {
     Game(Receive),
     Stash,
     DifficultyScaling,
+    ModMessage,
 }
 
 pub enum Receive {
@@ -156,6 +157,7 @@ pub struct Connection<S> {
     // Follows the negotiated socket through a realm router handoff.
     pub(crate) shared_stash: bool,
     pub(crate) difficulty_scaling: bool,
+    pub(crate) mod_protocol: bool,
     // Prefix received before the writer completed the load, including partial frames.
     before_load: usize,
     input: Vec<u8>,
@@ -176,6 +178,7 @@ impl<S: Read + Write> Connection<S> {
             stream,
             shared_stash: false,
             difficulty_scaling: false,
+            mod_protocol: false,
             before_load: 0,
             input: Vec::new(),
             codebook: (compression == Compression::Huffman).then(Codebook::default),
@@ -205,6 +208,9 @@ impl<S: Read + Write> Connection<S> {
             PeerReceive::DifficultyScaling => {
                 Err(io::Error::new(io::ErrorKind::InvalidData, "difficulty scaling before admission"))
             }
+            PeerReceive::ModMessage => {
+                Err(io::Error::new(io::ErrorKind::InvalidData, "mod message before admission"))
+            }
         }
     }
 
@@ -218,8 +224,15 @@ impl<S: Read + Write> Connection<S> {
         if let Some(received) = self.decode_buffered()? {
             return Ok(received);
         }
-        let mut chunk = [0; 1024];
-        let capacity = chunk.len().min(CLIENT_RECEIVE_BUFFER - self.input.len());
+        let max_receive = if self.mod_protocol
+            && self.input.first() == Some(&d2_gs::d2r::MOD_MESSAGE)
+        {
+            5 + d2_gs::d2r::MAX_MOD_MESSAGE_PAYLOAD
+        } else {
+            CLIENT_RECEIVE_BUFFER
+        };
+        let mut chunk = [0; 4096];
+        let capacity = chunk.len().min(max_receive.saturating_sub(self.input.len()));
         if capacity == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -339,6 +352,15 @@ impl<S: Read + Write> Connection<S> {
             }
             Some(d2_gs::d2r::DIFFICULTY_SCALING) => return Err(io::Error::new(
                 io::ErrorKind::InvalidData, "unnegotiated difficulty scaling",
+            )),
+            Some(d2_gs::d2r::MOD_MESSAGE) if self.mod_protocol => {
+                let Some(size) = d2_gs::d2r::frame_len(&self.input)? else { return Ok(None) };
+                self.frame.clear();
+                self.frame.extend(self.input.drain(..size));
+                return Ok(Some(PeerReceive::ModMessage));
+            }
+            Some(d2_gs::d2r::MOD_MESSAGE) => return Err(io::Error::new(
+                io::ErrorKind::InvalidData, "unnegotiated mod message",
             )),
             _ => {}
         }

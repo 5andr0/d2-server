@@ -2127,6 +2127,10 @@ pub struct LiveWorld {
     clone_trigger: live_world_clone::CloneTrigger,
     /// Travels waiting for their act's build, in park order (`live_world_act`).
     pending_travel: Vec<live_world_act::PendingTravel>,
+    /// Outbound mod-channel messages emitted during the current frame before peer fanout.
+    mod_outbox: Vec<d2_mod::OutboundModMessage>,
+    /// Encoded outbound `0xEC` mod-channel frames waiting per peer.
+    peer_mod_outbox: BTreeMap<Peer, Vec<Vec<u8>>>,
 }
 
 impl LiveWorld {
@@ -2256,6 +2260,8 @@ impl LiveWorld {
             act_builds: live_world_act::ActBuilds::default(),
             pending_travel: Vec::new(),
             clone_trigger: live_world_clone::CloneTrigger::default(),
+            mod_outbox: Vec::new(),
+            peer_mod_outbox: BTreeMap::new(),
         })
     }
 
@@ -3079,6 +3085,79 @@ impl LiveWorld {
         }
     }
 
+    /// Route an inbound C2S `0xEC` mod-channel message from `peer` to the active server mod
+    /// assigned `channel_id`, collecting any outbound replies/broadcasts into this world's outbox.
+    pub fn handle_mod_message(&mut self, peer: Peer, channel_id: u16, payload: &[u8]) {
+        let Some(index) = self.index(peer) else {
+            return;
+        };
+        if self.disconnects.iter().any(|&(pending, _)| pending == peer)
+            || self.game.clients[index].connection_state != STATE_IN_GAME
+        {
+            return;
+        }
+        let sender_id = self.game.clients[index].guid;
+        let mut outbox = std::mem::take(&mut self.mod_outbox);
+        let result = crate::mods::with_mod_outbox(&mut outbox, || {
+            crate::mods::dispatch_mod_net_message(sender_id, channel_id, payload)
+        });
+        self.mod_outbox = outbox;
+        if let Err(error) = result {
+            eprintln!("live world: mod message error on channel {channel_id}: {error}");
+        }
+        self.flush_mod_outbox();
+    }
+
+    /// Fan out queued `OutboundModMessage`s into per-peer encoded `0xEC` frames.
+    fn flush_mod_outbox(&mut self) {
+        if self.mod_outbox.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.mod_outbox);
+        for msg in pending {
+            let Ok(encoded) = d2_gs::d2r::encode_mod_message(msg.channel_id, &msg.payload) else {
+                continue;
+            };
+            match msg.target {
+                d2_mod::ModNetTarget::Player(unit_id) => {
+                    for (index, slot) in self.slots.iter().enumerate() {
+                        if let Some(slot) = slot
+                            && slot.native_items
+                            && self.game.clients[index].connection_state == STATE_IN_GAME
+                            && self.game.clients[index].guid == unit_id
+                        {
+                            self.peer_mod_outbox
+                                .entry(slot.peer)
+                                .or_default()
+                                .push(encoded.clone());
+                            break;
+                        }
+                    }
+                }
+                d2_mod::ModNetTarget::Broadcast => {
+                    for (index, slot) in self.slots.iter().enumerate() {
+                        if let Some(slot) = slot
+                            && slot.native_items
+                            && self.game.clients[index].connection_state == STATE_IN_GAME
+                        {
+                            self.peer_mod_outbox
+                                .entry(slot.peer)
+                                .or_default()
+                                .push(encoded.clone());
+                        }
+                    }
+                }
+                d2_mod::ModNetTarget::Server => {}
+            }
+        }
+    }
+
+    /// Drain outbound encoded `0xEC` mod-channel frames queued for `peer`.
+    pub fn take_mod_messages(&mut self, peer: Peer) -> Vec<Vec<u8>> {
+        self.flush_mod_outbox();
+        self.peer_mod_outbox.remove(&peer).unwrap_or_default()
+    }
+
     /// Server disconnects announce the account before cleanup. Dropped connections send event 0
     /// without an account before cleanup. Voluntary leaves announce the account afterward.
     pub fn depart(&mut self, peer: Peer, departure: LiveDeparture) {
@@ -3221,6 +3300,7 @@ impl LiveWorld {
         self.game.update_list.retain(|&unit| unit != index);
         self.game.clients[index] = Client { client_no: index as i32 + 1, party_id: crate::egress::frame::NO_PARTY, ..Client::default() };
         self.slots[index] = None;
+        self.peer_mod_outbox.remove(&peer);
         self.notify_difficulty_scaling_on_leave();
         if let Err(error) = self.apply_quest_requests(leave_requests) {
             eprintln!("live world: leave quest requests failed: {error}");
@@ -3482,7 +3562,14 @@ impl LiveWorld {
         }
         let prev_act = self.area.st.map.active_act;
         self.area.st.map.active_act = Some(self.client_act(index));
-        self.apply_in_act(index, packet);
+        if d2_mod::has_global_hooks() {
+            let mut outbox = std::mem::take(&mut self.mod_outbox);
+            crate::mods::with_mod_outbox(&mut outbox, || self.apply_in_act(index, packet));
+            self.mod_outbox = outbox;
+            self.flush_mod_outbox();
+        } else {
+            self.apply_in_act(index, packet);
+        }
         self.area.st.map.active_act = prev_act;
     }
 
@@ -4017,6 +4104,20 @@ impl LiveWorld {
 
     /// Run one frame and process death requests. Return peers that entered connection state 4.
     pub fn frame(&mut self, game_frame: u32, room_output: BTreeMap<Peer, Vec<ServerMessage>>) -> io::Result<Vec<Peer>> {
+        if d2_mod::has_global_hooks() {
+            let mut outbox = std::mem::take(&mut self.mod_outbox);
+            let result = crate::mods::with_mod_outbox(&mut outbox, || {
+                self.frame_inner(game_frame, room_output)
+            });
+            self.mod_outbox = outbox;
+            self.flush_mod_outbox();
+            result
+        } else {
+            self.frame_inner(game_frame, room_output)
+        }
+    }
+
+    fn frame_inner(&mut self, game_frame: u32, room_output: BTreeMap<Peer, Vec<ServerMessage>>) -> io::Result<Vec<Peer>> {
         crate::mod_hooks::dispatch_frame_tick(u64::from(game_frame));
         self.refresh_terror_zone(None)?;
         // Room output queues before the frame. Resume travel first to approximate the timing of
@@ -4547,6 +4648,7 @@ impl LiveWorld {
     /// Release the terminal snapshot whether the host takes it before or after departure.
     pub fn forget(&mut self, peer: Peer) {
         self.finish_realm_sale(peer, false);
+        self.peer_mod_outbox.remove(&peer);
         if let Some(slot) = self.slots.iter_mut().flatten().find(|slot| slot.peer == peer) {
             slot.terminal_save_taken = true;
         }

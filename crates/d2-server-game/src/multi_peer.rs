@@ -299,6 +299,21 @@ pub trait MultiPeerApplication {
         Ok(())
     }
 
+    /// Route an inbound `0xEC` mod-channel message from `peer`.
+    fn mod_message_request(
+        &mut self,
+        _peer: Peer,
+        _channel_id: u16,
+        _payload: Vec<u8>,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Drain outbound `0xEC` mod-channel frames queued for `peer` during this frame.
+    fn take_mod_messages(&mut self, _peer: Peer) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
     /// Only this connection receives the batch. A final checkpoint is mandatory.
     fn stash_output(&mut self, peer: Peer, final_save: bool) -> io::Result<Vec<Vec<u8>>> {
         let _ = (peer, final_save);
@@ -2048,6 +2063,8 @@ fn admit(
     connection.shared_stash = profile.is_some_and(d2_gs::d2r::Profile::shared_stash);
     connection.difficulty_scaling =
         profile.is_some_and(|p| p.supports(d2_gs::d2r::CAP_DIFFICULTY_SCALING));
+    connection.mod_protocol =
+        profile.is_some_and(|p| p.supports(d2_gs::d2r::CAP_MOD_PROTOCOL));
     while Instant::now() < deadline {
         if stop.is_requested() {
             return Admission::Stopped(connection);
@@ -2597,7 +2614,11 @@ impl Session<'_> {
                 }
                 Input::Stamp(received_at, _) => self.idle.refresh(received_at),
                 Input::Pending => break,
-                Input::Closed | Input::Packet(_) | Input::Stash(..) | Input::DifficultyScaling(..) => {
+                Input::Closed
+                | Input::Packet(_)
+                | Input::Stash(..)
+                | Input::DifficultyScaling(..)
+                | Input::ModMessage(..) => {
                     self.close(false);
                     break;
                 }
@@ -2909,6 +2930,7 @@ impl Session<'_> {
         }
         let mut stash = None;
         let mut difficulty_scaling = None;
+        let mut mod_messages = Vec::new();
         let departure = drain_active_inputs(
             policy,
             &mut self.deferred_inputs,
@@ -2918,10 +2940,12 @@ impl Session<'_> {
             undecoded,
             &mut stash,
             &mut difficulty_scaling,
+            &mut mod_messages,
             dispatch,
         );
         self.io.pending_stash = stash;
         self.io.pending_difficulty_scaling = difficulty_scaling;
+        self.io.pending_mod_messages = mod_messages;
         #[cfg(feature = "test-support")]
         if matches!(departure, Some(Departure::Leave))
             && let Some((start, report)) = batch
@@ -2952,6 +2976,7 @@ fn drain_active_inputs(
     undecoded: &mut Vec<u8>,
     stash: &mut Option<d2_gs::stash::Request>,
     difficulty_scaling: &mut Option<Option<u8>>,
+    mod_messages: &mut Vec<(u16, Vec<u8>)>,
     mut dispatch: impl FnMut(peer::Packet),
 ) -> Option<Departure> {
     for _ in 0..FRAME_INPUTS {
@@ -2990,6 +3015,7 @@ fn drain_active_inputs(
             Input::Stamp(received_at, _)
             | Input::Stash(received_at, _)
             | Input::DifficultyScaling(received_at, _)
+            | Input::ModMessage(received_at, ..)
                 if fresh =>
             {
                 idle.refresh(*received_at);
@@ -3010,6 +3036,10 @@ fn drain_active_inputs(
         }
         if let Input::DifficultyScaling(_, custom) = input {
             *difficulty_scaling = Some(custom);
+            continue;
+        }
+        if let Input::ModMessage(_, channel_id, payload) = input {
+            mod_messages.push((channel_id, payload));
             continue;
         }
         if let Input::Stamp(_, id) = input {
@@ -3411,6 +3441,9 @@ fn advance_frame_with(
         if let Some(custom) = session.io.pending_difficulty_scaling.take() {
             application.difficulty_scaling_request(session.peer, custom)?;
         }
+        for (channel_id, payload) in session.io.pending_mod_messages.drain(..) {
+            application.mod_message_request(session.peer, channel_id, payload)?;
+        }
     }
     let replies = application.advance_with_clock(frame, &inputs, elapsed_millis)?;
     drop(advance);
@@ -3750,6 +3783,12 @@ fn advance_frame_with(
                     session.flush_egress(game, application);
                 }
             }
+        }
+    }
+    for session in sessions.values_mut().filter(|s| s.active() && s.loaded && s.io.mod_protocol) {
+        let batch = application.take_mod_messages(session.peer);
+        if !batch.is_empty() && !session.io.send_mod_messages(batch) {
+            session.close(false);
         }
     }
     Ok(dispatched)
@@ -8576,6 +8615,7 @@ mod tests {
                 Input::Stamp(..) => false,
                 Input::Stash(..) => panic!("unexpected stash request"),
                 Input::DifficultyScaling(..) => panic!("unexpected difficulty scaling request"),
+                Input::ModMessage(..) => panic!("unexpected mod message"),
             });
         }
         assert!(io.bootstrap(ApplicationLoad::Ready(Vec::new()), queue_active_pongs));

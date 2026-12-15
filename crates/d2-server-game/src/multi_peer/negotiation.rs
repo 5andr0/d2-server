@@ -7,7 +7,7 @@ use std::{
     time::Instant,
 };
 
-use d2_gs::d2r::{Profile, negotiate_server};
+use d2_gs::d2r::{Profile, negotiate_server_with_mods};
 
 use crate::{host::StopHandle, session::SOCKET_POLL};
 
@@ -25,7 +25,8 @@ pub(super) fn negotiate(
         stop,
         deadline,
     };
-    negotiate_server(&mut stream, profile)
+    let manifest = crate::mods::active_mod_manifest();
+    negotiate_server_with_mods(&mut stream, profile, &manifest).map(|_| ())
 }
 
 struct AdmissionSocket<'a> {

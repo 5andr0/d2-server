@@ -2309,6 +2309,25 @@ impl MultiPeerApplication for RealmApplication<'_> {
         Ok(())
     }
 
+    fn mod_message_request(
+        &mut self,
+        peer: Peer,
+        channel_id: u16,
+        payload: Vec<u8>,
+    ) -> io::Result<()> {
+        if let Some(world) = self.live.as_mut().and_then(LiveRealm::installed) {
+            world.handle_mod_message(peer, channel_id, &payload);
+        }
+        Ok(())
+    }
+
+    fn take_mod_messages(&mut self, peer: Peer) -> Vec<Vec<u8>> {
+        self.live
+            .as_mut()
+            .and_then(LiveRealm::installed)
+            .map_or_else(Vec::new, |world| world.take_mod_messages(peer))
+    }
+
     fn stash_request(&mut self, peer: Peer, request: d2_gs::stash::Request) -> io::Result<()> {
         let hero = self.attached[seat_index(peer.identity)?].as_mut()
             .filter(|c| c.peer == peer && c.saves.is_some() && c.sale.is_none())

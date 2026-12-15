@@ -30,6 +30,7 @@ impl Client {
     ) -> Option<Departure> {
         let mut arrivals = arrivals.into_iter();
         let mut difficulty_scaling = None;
+        let mut mod_messages = Vec::new();
         drain_active_inputs(
             policy,
             &mut self.deferred,
@@ -39,6 +40,7 @@ impl Client {
             &mut self.undecoded,
             &mut self.stash,
             &mut difficulty_scaling,
+            &mut mod_messages,
             |packet| self.commands.push(packet.frame),
         )
     }

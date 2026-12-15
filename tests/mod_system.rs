@@ -205,26 +205,30 @@ value = "77"
 
     let shutdown_count = Arc::new(AtomicUsize::new(0));
     {
-        let mut server_mods = init_server_mods(Some(dir.path()), false, None)
+        let server_mods = init_server_mods(Some(dir.path()), false, None)
             .unwrap()
             .expect("mods loaded");
         let shutdown_ref = Arc::clone(&shutdown_count);
-        let shutdown_handle = server_mods
-            .manager()
-            .hooks()
-            .register::<LifecycleShutdown, _>(PluginId::from("test-observer"), Phase::After, 0, move |_| {
-                shutdown_ref.fetch_add(1, Ordering::SeqCst);
-                HookFlow::Continue
-            });
+        let shutdown_handle = server_mods.with_manager(|m| {
+            m.hooks().register::<LifecycleShutdown, _>(
+                PluginId::from("test-observer"),
+                Phase::After,
+                0,
+                move |_| {
+                    shutdown_ref.fetch_add(1, Ordering::SeqCst);
+                    HookFlow::Continue
+                },
+            )
+        });
 
-        server_mods
-            .manager_mut()
-            .register_plugin(Box::new(RustMinDamPlugin {
+        server_mods.with_manager_mut(|m| {
+            m.register_plugin(Box::new(RustMinDamPlugin {
                 meta: PluginMetadata::new("rust-mindam", "Rust MinDam", "1.0.0"),
                 handles: Vec::new(),
             }))
             .unwrap();
-        server_mods.manager_mut().enable_mod("rust-mindam").unwrap();
+            m.enable_mod("rust-mindam").unwrap();
+        });
 
         let base_tsv = b"name\tcode\tmindam\tmaxdam\r\nHand Axe\thax\t3\t6\r\n".to_vec();
         let (patched, modified) = apply_table_and_asset_hooks(r"data\global\excel\weapons.txt", base_tsv, true);
@@ -233,7 +237,7 @@ value = "77"
         assert!(text.contains("Hand Axe\thax\t15\t77"), "merged both data patch (77) and Rust plugin (15): {text:?}");
 
         // Deregister observer after verifying Drop triggers LifecycleShutdown.
-        let hooks = Arc::clone(server_mods.manager().hooks());
+        let hooks = server_mods.with_manager(|m| Arc::clone(m.hooks()));
         drop(server_mods);
         assert_eq!(shutdown_count.load(Ordering::SeqCst), 1, "Drop fires lifecycle.shutdown");
         hooks.deregister(shutdown_handle);
@@ -442,4 +446,337 @@ value = "77"
 
     assert!(!d2_mod::has_global_hooks());
     assert_eq!(read_hax_maxdam(), stock_maxdam, "unmodded reload restores stock weapons.bin");
+}
+
+#[test]
+fn server_mods_skips_client_only_mods_negotiates_and_routes_mod_messages_over_tcp() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    use d2_gs::d2gs_compression::Inbound;
+    use d2_gs::d2gs_messages::{c2s, s2c, ClientMessage, ServerMessage};
+    use d2_gs::d2r::{
+        self, ClientModEntry, Event, ModNegotiationError, ModRejectReason, Profile,
+        ALL_CAPABILITIES,
+    };
+    use d2_mod::{ModManager, ModNetTarget, ModPlugin, PluginMetadata};
+    use d2_server::host::StopHandle;
+    use d2_server::mods::{
+        active_mod_manifest, channel_for_mod, dispatch_mod_net_message, mod_for_channel,
+        with_mod_outbox, ServerMods,
+    };
+    use d2_server::multi_peer::{
+        self, AuthorizedPeer, ConnectionId, MultiPeerApplication, OpenClaim, OpenLogon, Peer,
+        PeerIdentity, PeerInput, PeerReply,
+    };
+    use d2_server::session::{ApplicationLoad, JoinTicket};
+    use d2_server::transport::Compression;
+
+    // 1. Shared mods directory with client-only ragdoll-physics + shader mod + server table mod.
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("ragdoll-physics")).unwrap();
+    fs::write(
+        dir.path().join("ragdoll-physics/mod.toml"),
+        r#"
+id = "ragdoll-physics"
+name = "Ragdoll Physics"
+version = "1.0.0"
+builtin_plugin = "ragdoll-physics"
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("ui-theme")).unwrap();
+    fs::write(
+        dir.path().join("ui-theme/mod.toml"),
+        r#"
+id = "ui-theme"
+name = "UI Theme"
+version = "0.5.0"
+
+[[shader_overrides]]
+slot = "hud_pass"
+wgsl = "// custom"
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("balance-mod")).unwrap();
+    fs::write(
+        dir.path().join("balance-mod/mod.toml"),
+        r#"
+id = "balance-mod"
+name = "Balance Mod"
+version = "2.1.0"
+min_version = "2.0.0"
+required = true
+
+[[data_patches.tables]]
+table = "weapons"
+row_key = "hax"
+column = "maxdam"
+op = "add"
+number = 1
+"#,
+    )
+    .unwrap();
+
+    {
+        let server_mods = init_server_mods(Some(dir.path()), false, None)
+            .unwrap()
+            .expect("mods loaded");
+        let manifest = active_mod_manifest();
+        assert_eq!(manifest.mods.len(), 1, "client-only mods skipped: {manifest:?}");
+        assert_eq!(manifest.mods[0].mod_id, "balance-mod");
+        assert_eq!(manifest.mods[0].min_version, "2.0.0");
+        assert!(manifest.mods[0].required);
+        assert_eq!(manifest.mods[0].channel_id, 1);
+        assert_eq!(channel_for_mod("balance-mod"), Some(1));
+        assert_eq!(mod_for_channel(1).as_deref(), Some("balance-mod"));
+        drop(server_mods);
+    }
+    assert!(active_mod_manifest().mods.is_empty(), "Drop clears active mod manifest");
+
+    // 2. End-to-end TCP + Huffman test: negotiation accept/reject + multi-chunk (>1 KiB) 0xEC echo.
+    struct EchoNetMod {
+        meta: PluginMetadata,
+    }
+    impl ModPlugin for EchoNetMod {
+        fn metadata(&self) -> PluginMetadata {
+            self.meta.clone()
+        }
+        fn on_enable(&mut self, _ctx: &mut ModContext) -> d2_mod::ModResult<()> {
+            Ok(())
+        }
+        fn on_net_message(
+            &mut self,
+            ctx: &mut ModContext,
+            sender_id: u32,
+            channel_id: u16,
+            payload: &[u8],
+        ) -> d2_mod::ModResult<()> {
+            assert_eq!(ctx.channel_id(), Some(channel_id));
+            let mut out = b"echo:".to_vec();
+            out.extend_from_slice(payload);
+            ctx.send_mod_message(ModNetTarget::Player(sender_id), &out)
+        }
+    }
+
+    let hooks = Arc::clone(d2_mod::global_hooks());
+    let mut manager = ModManager::new(hooks);
+    let mut meta = PluginMetadata::new("echo-net", "Echo Net", "1.5.0");
+    meta.min_version = "1.2.0".into();
+    meta.required = true;
+    manager
+        .register_plugin(Box::new(EchoNetMod { meta }))
+        .unwrap();
+    manager.enable_all().unwrap();
+    let _guard = ServerMods::from_enabled_manager(manager).unwrap();
+
+    struct ModNetApp {
+        profile: Profile,
+        outbox: Vec<d2_mod::OutboundModMessage>,
+        per_peer: std::collections::BTreeMap<Peer, Vec<Vec<u8>>>,
+    }
+    impl MultiPeerApplication for ModNetApp {
+        fn open_d2r_profile(&self) -> Option<Profile> {
+            Some(self.profile)
+        }
+        fn game_flags(&self, _peer: Peer) -> s2c::GameFlags {
+            s2c::GameFlags::default()
+        }
+        fn save(&mut self, _peer: Peer) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn claim_open(
+            &mut self,
+            _connection: ConnectionId,
+            _logon: &OpenLogon,
+            available: &[PeerIdentity],
+        ) -> std::io::Result<OpenClaim> {
+            let ticket = JoinTicket::new(0, 1, "ModTester")?;
+            Ok(OpenClaim::Accepted(AuthorizedPeer {
+                identity: available[0],
+                ticket,
+            }))
+        }
+        fn receive_d2r_upload(&mut self, _peer: Peer, _save: &[u8]) -> std::io::Result<bool> {
+            Ok(true)
+        }
+        fn load(&mut self, _peer: Peer) -> std::io::Result<ApplicationLoad> {
+            Ok(ApplicationLoad::Ready(vec![ServerMessage::LoadComplete(
+                s2c::LoadComplete {},
+            )]))
+        }
+        fn mod_message_request(
+            &mut self,
+            peer: Peer,
+            channel_id: u16,
+            payload: Vec<u8>,
+        ) -> std::io::Result<()> {
+            let mut out = std::mem::take(&mut self.outbox);
+            let handled = with_mod_outbox(&mut out, || {
+                dispatch_mod_net_message(1, channel_id, &payload)
+            })?;
+            assert!(handled);
+            for msg in out {
+                let encoded = d2r::encode_mod_message(msg.channel_id, &msg.payload)?;
+                self.per_peer.entry(peer).or_default().push(encoded);
+            }
+            Ok(())
+        }
+        fn take_mod_messages(&mut self, peer: Peer) -> Vec<Vec<u8>> {
+            self.per_peer.remove(&peer).unwrap_or_default()
+        }
+        fn advance(&mut self, _frame: u32, _inputs: &[PeerInput]) -> std::io::Result<Vec<PeerReply>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let profile = Profile::new(95032, ALL_CAPABILITIES);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = StopHandle::default();
+    let server_stop = stop.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        let mut app = ModNetApp {
+            profile,
+            outbox: Vec::new(),
+            per_peer: std::collections::BTreeMap::new(),
+        };
+        multi_peer::run_open(
+            listener,
+            Compression::Huffman,
+            &[PeerIdentity(1)],
+            &mut app,
+            &server_stop,
+        )
+    });
+
+    // 2a. Client with outdated mod version is rejected with structured 0xEB ModReject.
+    {
+        let mut bad = TcpStream::connect(addr).unwrap();
+        bad.set_nodelay(true).unwrap();
+        bad.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        bad.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let err = d2r::negotiate_client_with_mods(
+            &mut bad,
+            profile,
+            &[ClientModEntry {
+                mod_id: "echo-net".into(),
+                version: "1.0.0".into(),
+            }],
+        )
+        .unwrap_err();
+        match err {
+            ModNegotiationError::Rejected(reject) => {
+                assert!(!reject.accepted);
+                assert_eq!(reject.issues.len(), 1);
+                assert_eq!(reject.issues[0].reason, ModRejectReason::Outdated);
+                assert_eq!(reject.issues[0].mod_id, "echo-net");
+                assert_eq!(reject.issues[0].min_version, "1.2.0");
+                assert_eq!(reject.issues[0].client_version, "1.0.0");
+            }
+            other => panic!("expected ModReject, got {other:?}"),
+        }
+    }
+
+    // 2b. Client with valid mod version negotiates dynamic channel_id and exchanges a 2.5 KiB 0xEC payload over Huffman.
+    {
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let manifest = d2r::negotiate_client_with_mods(
+            &mut tcp,
+            profile,
+            &[ClientModEntry {
+                mod_id: "echo-net".into(),
+                version: "1.5.0".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(manifest.mods.len(), 1);
+        let ch = manifest.mods[0].channel_id;
+        assert_eq!(manifest.mods[0].mod_id, "echo-net");
+        assert_ne!(ch, 0);
+
+        let mut stream = Inbound::new(tcp);
+        let mut greeting = [0u8; 2];
+        stream.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [0xAF, 1]);
+        stream.apply_compression_info(&greeting, &mut Vec::new());
+
+        // Minimal open join + 1-part upload + JoinAct to reach Active state.
+        let join = c2s::JoinGame {
+            token: 0,
+            game_id: 1,
+            client_name: b"ModTester\0\0\0\0\0\0\0".to_vec(),
+            ..Default::default()
+        };
+        stream.write_all(&ClientMessage::JoinGame(join).encode()).unwrap();
+        // Read readiness packets until 0x02 LoadSuccessful.
+        let read_next_s2c = |s: &mut Inbound<TcpStream>| -> Vec<u8> {
+            let mut buf = Vec::new();
+            loop {
+                let mut b = [0u8; 1];
+                s.read_exact(&mut b).unwrap();
+                buf.push(b[0]);
+                if matches!(
+                    d2_gs::d2gs_messages::s2c_frame_len(&buf),
+                    d2_gs::d2gs_messages::FrameLen::Complete(n) if n == buf.len()
+                ) {
+                    return buf;
+                }
+            }
+        };
+        loop {
+            let pkt = read_next_s2c(&mut stream);
+            if pkt[0] == 0x02 {
+                break;
+            }
+        }
+
+        let upload = c2s::SaveUpload {
+            save_size: 4,
+            data: vec![1, 2, 3, 4],
+            pad_trailer: 0,
+        };
+        stream.write_all(&ClientMessage::SaveUpload(upload).encode()).unwrap();
+        stream.write_all(&ClientMessage::JoinAct(c2s::JoinAct {}).encode()).unwrap();
+        stream.flush().unwrap();
+
+        // Wait for 0x04 LoadComplete.
+        loop {
+            let pkt = read_next_s2c(&mut stream);
+            if pkt[0] == 0x04 {
+                break;
+            }
+        }
+
+        // Send a 2500-byte C2S 0xEC payload (exceeds 512-byte Huffman chunk size and 1460-byte default C2S buffer!).
+        let large_payload: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+        let req = d2r::encode_mod_message(ch, &large_payload).unwrap();
+        stream.write_all(&req).unwrap();
+        stream.flush().unwrap();
+
+        // Read S2C 0xEC echo back through Huffman Inbound!
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[0], d2r::MOD_MESSAGE);
+        let reply_len = u16::from_le_bytes([hdr[3], hdr[4]]) as usize;
+        let mut full = hdr.to_vec();
+        full.resize(5 + reply_len, 0);
+        stream.read_exact(&mut full[5..]).unwrap();
+        let Event::ModMessage { channel_id, payload } = Event::decode(&full).unwrap() else {
+            panic!("expected ModMessage");
+        };
+        assert_eq!(channel_id, ch);
+        let mut expected = b"echo:".to_vec();
+        expected.extend_from_slice(&large_payload);
+        assert_eq!(payload, expected);
+    }
+
+    stop.request_stop();
+    server_thread.join().unwrap().unwrap();
 }
