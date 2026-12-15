@@ -107,7 +107,7 @@ fn successes_share_serial_and_use_original_target_even_after_free() {
     let target = area.st.units[2].guid;
     let success = |owner_id, skill_id, serial, target_id| NativeEvent::WarlockSkillSuccess { owner_id, skill_id, serial, target_id };
     area.with_ctx(|ctx| {
-        ctx.warlock_success(0, 380, None);
+        ctx.warlock_success(0, 375, None);
         ctx.free_unit(2);
         ctx.warlock_success(0, 379, Some(2));
     });
@@ -116,11 +116,16 @@ fn successes_share_serial_and_use_original_target_even_after_free() {
     assert!(events(&mut game.clients[1]).is_empty());
     game.clients[1].adjacent_rooms.push(1);
     area.with_ctx(|ctx| {
+        ctx.warlock_success(0, 380, Some(2));
         ctx.warlock_success(0, 381, None);
         ctx.warlock_success(1, 382, Some(2));
     });
     flush_direct(&mut area.st, &mut game);
-    let expected = [success(first, 381, 2, u32::MAX), success(second, 382, 3, target)];
+    let expected = [
+        success(first, 380, 2, target),
+        success(first, 381, 3, u32::MAX),
+        success(second, 382, 4, target),
+    ];
     for client in &mut game.clients {
         assert_eq!(events(client), expected);
     }

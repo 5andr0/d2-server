@@ -287,6 +287,7 @@ impl Ctx<'_> {
             }
             self.um(pet).set(stat::HITPOINTS, hp - loss);
             self.send_pet_ally_info(caster, pet);
+            self.warlock_success(caster, BLOOD_BOIL, Some(pet));
             applied = true;
             let mut damage = Damage { result_flags: 1, ..Damage::default() };
             self.add_random_skill_damage(caster, &mut damage, BLOOD_BOIL, level);

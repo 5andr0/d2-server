@@ -356,25 +356,26 @@ fn mastery_and_replacement(mut area: Area) {
     }));
 }
 
-fn check_successes(area: &mut Area, skill_id: u16, targets: &[u32]) {
+fn check_successes(area: &mut Area, expected_events: &[(u16, u32)]) {
     let mut client = placed_archer();
     client.connection_state = crate::egress::frame::STATE_IN_GAME;
     let owner_id = client.guid;
     let mut game = Game { clients: vec![client], ..Default::default() };
     area.st.combat.warlock.flush_successes(&mut game);
-    let expected: Vec<u8> = targets.iter().enumerate().flat_map(|(index, &target_id)| {
+    let expected: Vec<u8> = expected_events.iter().enumerate().flat_map(|(index, &(skill_id, target_id))| {
         d2_gs::d2r::Event::WarlockSkillSuccess { owner_id, skill_id, serial: index as u32 + 1, target_id }.encode().unwrap()
     }).collect();
     assert_eq!(game.clients[0].queue.chain().concat(), expected);
 }
 
 fn commands(mut area: Area) {
-    area.with_ctx(|ctx| {
+    let goat_guid = area.with_ctx(|ctx| {
         let mana = ctx.u(OWNER).stat(cstat::MANA);
         assert!(!cast(ctx, 380, None));
         assert!(!cast(ctx, 381, Some(ENEMY)));
         assert_eq!(ctx.u(OWNER).stat(cstat::MANA), mana);
         let goat = summon(ctx, 373, 103);
+        let goat_guid = ctx.u(goat).guid;
         assert!(!cast(ctx, 381, Some(ENEMY)));
         assert!(!cast(ctx, 379, Some(ENEMY)));
         assert!(!cast(ctx, 375, Some(goat)));
@@ -390,14 +391,20 @@ fn commands(mut area: Area) {
         assert!(cast(ctx, 380, None));
         assert_eq!(ctx.u(goat).stat(stat::HITPOINTS), max - apply_percent(max, 15, 100));
         assert!(ctx.u(ENEMY).stat(stat::HITPOINTS) < 500 << 8);
+        // Below the life-cost threshold, Blood Boil neither detonates nor emits a success event.
+        ctx.um(goat).set(stat::HITPOINTS, 256);
+        assert!(!cast(ctx, 380, None));
+        assert_eq!(ctx.u(goat).stat(stat::HITPOINTS), 256);
+        ctx.um(goat).set(stat::HITPOINTS, max - apply_percent(max, 15, 100));
         ctx.kill_monster_by(ENEMY, Some(OWNER), false);
         ctx.um(ENEMY).mode = mode::DEAD;
         assert!(cast(ctx, 379, Some(ENEMY)));
         assert!(ctx.u(goat).state(211));
         assert_eq!(ctx.u(goat).stat(stat::HITPOINTS), max);
         assert!(!cast(ctx, 379, Some(ENEMY)));
+        goat_guid
     });
-    check_successes(&mut area, 379, &[ZOMBIE_GUID]);
+    check_successes(&mut area, &[(380, goat_guid), (379, ZOMBIE_GUID)]);
 }
 
 fn consume_refresh(mut area: Area) {
@@ -444,7 +451,8 @@ fn consume_refresh(mut area: Area) {
         assert!(!ctx.dispatch_srvdofunc(OWNER, 381, 1, 159));
         assert!(!ctx.u(OWNER).state(208));
     });
-    check_successes(&mut area, 381, &targets);
+    let expected: Vec<_> = targets.into_iter().map(|guid| (381, guid)).collect();
+    check_successes(&mut area, &expected);
 }
 
 #[test]

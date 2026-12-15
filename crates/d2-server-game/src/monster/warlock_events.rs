@@ -13,7 +13,7 @@ pub(super) struct WarlockEvents {
     summons: BTreeMap<u32, (UnitId, i32, i32)>,
     sent: BTreeMap<u32, Vec<WarlockMinion>>,
     serial: u32,
-    successes: Vec<(u32, Option<u32>, Vec<u8>)>,
+    successes: Vec<(u32, [Option<u32>; 2], Vec<u8>)>,
 }
 
 impl Ctx<'_> {
@@ -26,7 +26,7 @@ impl Ctx<'_> {
     }
 
     pub(crate) fn warlock_success(&mut self, caster: UnitId, skill: i32, target: Option<UnitId>) {
-        if !self.st.rules.native_d2r || !matches!(skill, 379 | 381 | 382) || self.u(caster).kind != UNIT_PLAYER {
+        if !self.st.rules.native_d2r || !matches!(skill, 379 | 380 | 381 | 382) || self.u(caster).kind != UNIT_PLAYER {
             return;
         }
         let Some(serial) = self.st.combat.warlock.serial.checked_add(1) else {
@@ -34,23 +34,24 @@ impl Ctx<'_> {
             return;
         };
         let owner_id = self.u(caster).guid;
-        let room = self.u(caster).room;
+        let rooms = [self.u(caster).room, target.and_then(|id| self.u(id).room)];
         // Consumed and replaced monsters retain their original arena slot after removal.
         let target_id = target.map(|id| self.u(id)).filter(|u| u.kind == UNIT_MONSTER).map_or(u32::MAX, |u| u.guid);
         let event = NativeEvent::WarlockSkillSuccess { owner_id, skill_id: skill as u16, serial, target_id };
         let packet = event.encode().expect("supported Warlock skill with a nonzero serial");
         self.st.combat.warlock.serial = serial;
-        self.st.combat.warlock.successes.push((owner_id, room, packet));
+        self.st.combat.warlock.successes.push((owner_id, rooms, packet));
     }
 }
 
 impl WarlockEvents {
     /// Drain alongside direct combat messages, before joining clients enter the game.
     pub(super) fn flush_successes(&mut self, game: &mut Game) {
-        for (owner, room, packet) in self.successes.drain(..) {
+        for (owner, rooms, packet) in self.successes.drain(..) {
             for client in &mut game.clients {
                 if client.connection_state == STATE_IN_GAME
-                    && (client.guid == owner || room.is_some_and(|r| client.room == Some(r) || client.adjacent_rooms.contains(&r)))
+                    && (client.guid == owner
+                        || rooms.into_iter().flatten().any(|r| client.room == Some(r) || client.adjacent_rooms.contains(&r)))
                 {
                     client.queue_packet(&packet);
                 }
