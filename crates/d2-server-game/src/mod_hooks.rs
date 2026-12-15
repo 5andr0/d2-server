@@ -231,3 +231,90 @@ pub(crate) fn dispatch_frame_tick(frame_index: u64) {
     let report = hooks.dispatch::<LifecycleFrameTick>(&mut payload);
     log_errors(&report);
 }
+
+/// Host `.txt` / compiled `.bin` table adapter backing `d2_gs::mod_packets::ModPacketTables`
+/// for live S2C `0x9C`/`0x9D`, `0xAC`, `0xA8`, and `0xAA` bitstream decoding and re-encoding.
+pub(crate) struct ServerModPacketTables {
+    loot: std::sync::Arc<crate::item::ground::LootData>,
+    component_counts: std::collections::HashMap<u16, [u8; 16]>,
+}
+
+impl ServerModPacketTables {
+    pub(crate) fn new(
+        loot: std::sync::Arc<crate::item::ground::LootData>,
+        component_counts: std::collections::HashMap<u16, [u8; 16]>,
+    ) -> Self {
+        Self {
+            loot,
+            component_counts,
+        }
+    }
+}
+
+impl d2_tables::SaveTables for ServerModPacketTables {
+    fn base(&self, code: [u8; 4]) -> Option<d2_tables::BaseColumns> {
+        use crate::item::tables::item_type;
+        let tables = &self.loot.tables;
+        let class = tables.class_from_code(u32::from_le_bytes(code))?;
+        let row = tables.item(class)?;
+        Some(d2_tables::BaseColumns {
+            armor: tables.class_is(class, item_type::ANY_ARMOR),
+            weapon: tables.class_is(class, item_type::WEAPON),
+            gold: tables.class_is(class, item_type::GOLD),
+            stackable: row.stackable(),
+            quest: row.quest(),
+            quest_diff_check: row.quest_diff_check(),
+            charm: tables.class_is(class, item_type::CHARM),
+            body_part: tables.class_is(class, item_type::BODY_PART)
+                && !tables.class_is(class, item_type::PLAYER_BODY_PART),
+            scroll_or_book: tables.class_is(class, item_type::SCROLL)
+                || tables.class_is(class, item_type::BOOK),
+            advanced_stash_stackable: false,
+        })
+    }
+
+    fn stat(&self, id: u16) -> Option<d2_tables::StatColumns> {
+        let s = self.loot.tables.stat_save.get(usize::from(id))?;
+        Some(d2_tables::StatColumns {
+            save_bits: u32::from(s.save_bits),
+            save_add: i64::from(s.save_add),
+            save_param_bits: u32::try_from(s.save_param_bits).unwrap_or(0),
+            csv_bits: 0,
+            csv_param: 0,
+            val_shift: u32::from(s.val_shift),
+        })
+    }
+}
+
+impl d2_gs::monsters::AssignTables for ServerModPacketTables {
+    fn comp_info(&self, class: d2_gs::monsters::MonsterClassId, component: usize) -> Option<u32> {
+        self.component_counts
+            .get(&class.0)
+            .and_then(|counts| counts.get(component))
+            .map(|&v| u32::from(v))
+    }
+
+    fn stat_send_bits(&self, stat: u16) -> Option<(u8, u8)> {
+        let s = self.loot.tables.stat_save.get(usize::from(stat))?;
+        Some((s.send_param_bits, s.send_bits))
+    }
+}
+
+impl d2_gs::mod_packets::ModPacketTables for ServerModPacketTables {
+    fn item_tables(&self) -> Option<&dyn d2_tables::SaveTables> {
+        Some(self)
+    }
+
+    fn assign_tables(&self) -> Option<&dyn d2_gs::monsters::AssignTables> {
+        Some(self)
+    }
+
+    fn state_stat_width(&self, stat: u16) -> Option<d2_gs::unit_states::SendWidth> {
+        let s = self.loot.tables.stat_save.get(usize::from(stat))?;
+        Some(d2_gs::unit_states::SendWidth {
+            bits: s.send_bits,
+            param_bits: s.send_param_bits,
+            signed: s.flags & 2 != 0,
+        })
+    }
+}

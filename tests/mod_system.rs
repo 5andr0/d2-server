@@ -1121,3 +1121,252 @@ fn on_demand_decoded_packet_hooks_block_mutate_and_inject_over_tcp() {
         "mutated C2S 0x01 Walk not observed: {seen:?}"
     );
 }
+
+#[test]
+fn bitstream_packet_hooks_decode_and_reencode_items_npc_and_states() {
+    use d2_gs::d2gs_messages::{s2c, ServerMessage};
+    use d2_gs::mod_packets::{
+        self, DecodedItem, DecodedItemPosition, DecodedItemStat, DecodedQualityData,
+        ModPacketTables,
+    };
+    use d2_gs::monsters::{
+        AssignBits, AssignStop, AssignTables, MonsterClassId, SentStat, UniqueInfo,
+    };
+    use d2_gs::unit_states::{SendWidth, StateMessage, StateStat};
+    use d2_mod::{ModManager, ModPlugin, OpcodeMask, PacketDirection, PacketVerdict, PluginMetadata};
+    use d2_server::mods::{
+        intercept_s2c_frame, set_mod_packet_tables, InterceptedPacket, ServerMods,
+    };
+    use d2_tables::{BaseColumns, SaveTables, StatColumns};
+
+    struct MockPacketTables;
+    impl SaveTables for MockPacketTables {
+        fn base(&self, code: [u8; 4]) -> Option<BaseColumns> {
+            match &code {
+                b"cap " => Some(BaseColumns {
+                    armor: true,
+                    ..BaseColumns::default()
+                }),
+                _ => None,
+            }
+        }
+        fn stat(&self, id: u16) -> Option<StatColumns> {
+            Some(match id {
+                0 => StatColumns {
+                    save_bits: 8,
+                    save_add: 32,
+                    ..StatColumns::default()
+                },
+                31 => StatColumns {
+                    save_bits: 11,
+                    save_add: 10,
+                    ..StatColumns::default()
+                },
+                72 | 73 => StatColumns {
+                    save_bits: 8,
+                    ..StatColumns::default()
+                },
+                194 => StatColumns {
+                    save_bits: 4,
+                    ..StatColumns::default()
+                },
+                _ => return None,
+            })
+        }
+    }
+    impl AssignTables for MockPacketTables {
+        fn comp_info(&self, _class: MonsterClassId, _component: usize) -> Option<u32> {
+            Some(4)
+        }
+        fn stat_send_bits(&self, stat: u16) -> Option<(u8, u8)> {
+            (stat == 67).then_some((0, 7))
+        }
+    }
+    impl ModPacketTables for MockPacketTables {
+        fn item_tables(&self) -> Option<&dyn SaveTables> {
+            Some(self)
+        }
+        fn assign_tables(&self) -> Option<&dyn AssignTables> {
+            Some(self)
+        }
+        fn state_stat_width(&self, stat: u16) -> Option<SendWidth> {
+            (stat == 39).then_some(SendWidth {
+                bits: 8,
+                param_bits: 0,
+                signed: true,
+            })
+        }
+    }
+
+    struct BitstreamMutator(PluginMetadata);
+    impl ModPlugin for BitstreamMutator {
+        fn metadata(&self) -> PluginMetadata {
+            self.0.clone()
+        }
+        fn on_enable(&mut self, _ctx: &mut ModContext) -> d2_mod::ModResult<()> {
+            Ok(())
+        }
+        fn subscribed_s2c_opcodes(&self) -> OpcodeMask {
+            OpcodeMask::from_opcodes(&[0x9C, 0xAC, 0xA8])
+        }
+        fn on_packet(
+            &mut self,
+            _ctx: &mut ModContext,
+            dir: PacketDirection,
+            _peer_id: u32,
+            opcode: u8,
+            packet: &mut serde_json::Value,
+        ) -> d2_mod::ModResult<PacketVerdict> {
+            if dir != PacketDirection::S2C {
+                return Ok(PacketVerdict::Allow);
+            }
+            match opcode {
+                0x9C => {
+                    assert_eq!(packet["ItemWorld"]["decoded"]["code"], "cap");
+                    assert_eq!(packet["ItemWorld"]["decoded"]["defense"], 15);
+                    packet["ItemWorld"]["decoded"]["defense"] = serde_json::json!(77);
+                    packet["ItemWorld"]["decoded"]["stats"][0]["value"] = serde_json::json!(25);
+                    Ok(PacketVerdict::Modify)
+                }
+                0xAC => {
+                    assert_eq!(
+                        packet["AssignNpc"]["decoded"]["unique"]["umods"],
+                        serde_json::json!([5])
+                    );
+                    packet["AssignNpc"]["decoded"]["unique"]["umods"] =
+                        serde_json::json!([5, 17]);
+                    Ok(PacketVerdict::Modify)
+                }
+                0xA8 => {
+                    assert_eq!(packet["SetState"]["decoded_stats"][0]["value"], -10);
+                    packet["SetState"]["decoded_stats"][0]["value"] = serde_json::json!(50);
+                    Ok(PacketVerdict::Modify)
+                }
+                _ => Ok(PacketVerdict::Allow),
+            }
+        }
+    }
+
+    let hooks = Arc::clone(d2_mod::global_hooks());
+    let mut manager = ModManager::new(hooks);
+    let meta = PluginMetadata::new("bitstream-mutator", "Bitstream Mutator", "1.0.0");
+    manager
+        .register_plugin(Box::new(BitstreamMutator(meta)))
+        .unwrap();
+    manager.enable_all().unwrap();
+    let _guard = ServerMods::from_enabled_manager(manager).unwrap();
+    let tables = Arc::new(MockPacketTables);
+    set_mod_packet_tables(Some(Arc::clone(&tables) as Arc<dyn ModPacketTables>));
+
+    // 1. 0x9C ItemWorld
+    let item = DecodedItem {
+        id: 1001,
+        action: 0,
+        code: Some("cap".into()),
+        flags: 0x10 | 0x800,
+        format: 101,
+        mode: 3,
+        position: DecodedItemPosition::Ground { x: 5010, y: 5020 },
+        n_socketed: Some(0),
+        ilvl: Some(42),
+        quality: Some(4),
+        gfx: None,
+        auto_affix: None,
+        quality_data: Some(DecodedQualityData::Magic {
+            prefix: Some(10),
+            suffix: Some(20),
+        }),
+        runeword: None,
+        ear: None,
+        personal_name: None,
+        defense: Some(15),
+        durability: Some(12),
+        max_durability: Some(12),
+        quantity: None,
+        gold: None,
+        quest_difficulty: None,
+        sockets: Some(2),
+        set_mask: None,
+        stats: vec![DecodedItemStat {
+            id: 0,
+            param: 0,
+            value: 5,
+        }],
+        set_stats: Vec::new(),
+        runeword_stats: Vec::new(),
+    };
+    let raw_9c = ServerMessage::ItemWorld(s2c::ItemWorld {
+        action: 0,
+        component: 1,
+        item_id: 1001,
+        bits: mod_packets::encode_item_bits(&item, tables.as_ref()).unwrap(),
+    })
+    .encode();
+    let InterceptedPacket::Modify(mod_9c) = intercept_s2c_frame(1, &raw_9c) else {
+        panic!("expected Modify for 0x9C");
+    };
+    let (_, out_9c) =
+        mod_packets::decode_s2c_frame_to_json_with_tables(&mod_9c, Some(tables.as_ref())).unwrap();
+    assert_eq!(out_9c["ItemWorld"]["decoded"]["defense"], 77);
+    assert_eq!(out_9c["ItemWorld"]["decoded"]["stats"][0]["value"], 25);
+
+    // 2. 0xAC AssignNpc
+    let assign = AssignBits {
+        mode: 1,
+        components: Some([1; 16]),
+        unique: Some(UniqueInfo {
+            unique: true,
+            umods: vec![5],
+            name_seed: 99,
+            ..UniqueInfo::default()
+        }),
+        stored_owner: None,
+        stats: vec![SentStat {
+            stat: 67,
+            param: 0,
+            value: 10,
+        }],
+        padding_bits: 0,
+        stop: AssignStop::Complete,
+    };
+    let raw_ac = ServerMessage::AssignNpc(s2c::AssignNpc {
+        unit_id: 88,
+        class_id: 1,
+        x: 5000,
+        y: 5000,
+        life: 128,
+        bits: d2_gs::monsters::encode_assign_bits(MonsterClassId(1), &assign, Some(tables.as_ref()))
+            .unwrap(),
+    })
+    .encode();
+    let InterceptedPacket::Modify(mod_ac) = intercept_s2c_frame(1, &raw_ac) else {
+        panic!("expected Modify for 0xAC");
+    };
+    let (_, out_ac) =
+        mod_packets::decode_s2c_frame_to_json_with_tables(&mod_ac, Some(tables.as_ref())).unwrap();
+    assert_eq!(
+        out_ac["AssignNpc"]["decoded"]["unique"]["umods"],
+        serde_json::json!([5, 17])
+    );
+
+    // 3. 0xA8 SetState
+    let raw_a8 = StateMessage::Set {
+        unit_type: 0,
+        unit_id: 1,
+        state: 10,
+        stats: vec![StateStat {
+            stat: 39,
+            param: 0,
+            value: -10,
+        }],
+    }
+    .to_server_message(|id| tables.state_stat_width(id))
+    .unwrap()
+    .encode();
+    let InterceptedPacket::Modify(mod_a8) = intercept_s2c_frame(1, &raw_a8) else {
+        panic!("expected Modify for 0xA8");
+    };
+    let (_, out_a8) =
+        mod_packets::decode_s2c_frame_to_json_with_tables(&mod_a8, Some(tables.as_ref())).unwrap();
+    assert_eq!(out_a8["SetState"]["decoded_stats"][0]["value"], 50);
+}

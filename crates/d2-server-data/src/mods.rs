@@ -38,6 +38,26 @@ pub enum InterceptedPacket {
 /// Process-wide lock-free 256-bit masks for ~1 ns on-demand packet hook checks.
 static C2S_PACKET_MASK: AtomicOpcodeMask = AtomicOpcodeMask::new();
 static S2C_PACKET_MASK: AtomicOpcodeMask = AtomicOpcodeMask::new();
+static ACTIVE_PACKET_TABLES: OnceLock<RwLock<Option<Arc<dyn mod_packets::ModPacketTables>>>> =
+    OnceLock::new();
+
+fn packet_tables_slot() -> &'static RwLock<Option<Arc<dyn mod_packets::ModPacketTables>>> {
+    ACTIVE_PACKET_TABLES.get_or_init(|| RwLock::new(None))
+}
+
+/// Bind host `.txt` table lookups for decoding and re-encoding bit-packed S2C packets
+/// (`0x9C`/`0x9D`, `0xAC`, `0xA8`, `0xAA`) when a mod subscribes to those opcodes.
+pub fn set_mod_packet_tables(tables: Option<Arc<dyn mod_packets::ModPacketTables>>) {
+    let mut slot = packet_tables_slot().write().unwrap_or_else(|e| e.into_inner());
+    *slot = tables;
+}
+
+fn active_packet_tables() -> Option<Arc<dyn mod_packets::ModPacketTables>> {
+    packet_tables_slot()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 
 #[inline]
 pub fn has_c2s_packet_hook(opcode: u8) -> bool {
@@ -191,7 +211,9 @@ pub fn enqueue_active_mod_message(
 /// Encode a validated S2C packet injection JSON payload back into raw D2GS wire bytes.
 pub fn encode_s2c_injection_bytes(packet_json: &[u8]) -> Option<Vec<u8>> {
     let value: serde_json::Value = serde_json::from_slice(packet_json).ok()?;
-    let (_, encoded) = mod_packets::encode_s2c_bytes_from_json(&value).ok()?;
+    let tables = active_packet_tables();
+    let (_, encoded) =
+        mod_packets::encode_s2c_bytes_from_json_with_tables(&value, tables.as_deref()).ok()?;
     Some(encoded)
 }
 
@@ -210,9 +232,10 @@ pub fn enqueue_active_packet_injection(
     let value: serde_json::Value =
         serde_json::from_slice(packet_json).map_err(|e| format!("invalid packet JSON: {e}"))?;
     // Validate and verify opcode against d2-gs's official typed codec immediately.
+    let tables = active_packet_tables();
     let (decoded_op, _) = match target {
         ModNetTarget::Player(_) | ModNetTarget::Broadcast => {
-            mod_packets::encode_s2c_bytes_from_json(&value)?
+            mod_packets::encode_s2c_bytes_from_json_with_tables(&value, tables.as_deref())?
         }
         ModNetTarget::Server => mod_packets::encode_c2s_bytes_from_json(&value)?,
     };
@@ -423,6 +446,7 @@ impl Drop for ServerMods {
                 *slot = None;
                 C2S_PACKET_MASK.store(OpcodeMask::EMPTY);
                 S2C_PACKET_MASK.store(OpcodeMask::EMPTY);
+                set_mod_packet_tables(None);
             }
         }
         let mut manager = self.runtime.manager.lock().unwrap_or_else(|e| e.into_inner());
@@ -530,7 +554,10 @@ fn intercept_s2c_frame_slow(peer_id: u32, opcode: u8, frame: &[u8]) -> Intercept
     let Some(runtime) = current_runtime() else {
         return InterceptedPacket::Allow;
     };
-    let Ok((decoded_op, mut json)) = mod_packets::decode_s2c_frame_to_json(frame) else {
+    let tables = active_packet_tables();
+    let Ok((decoded_op, mut json)) =
+        mod_packets::decode_s2c_frame_to_json_with_tables(frame, tables.as_deref())
+    else {
         return InterceptedPacket::Allow;
     };
     debug_assert_eq!(decoded_op, opcode);
@@ -541,13 +568,17 @@ fn intercept_s2c_frame_slow(peer_id: u32, opcode: u8, frame: &[u8]) -> Intercept
     match verdict {
         PacketVerdict::Allow => InterceptedPacket::Allow,
         PacketVerdict::Block => InterceptedPacket::Block,
-        PacketVerdict::Modify => match mod_packets::encode_s2c_bytes_from_json(&json) {
-            Ok((_, bytes)) => InterceptedPacket::Modify(bytes),
-            Err(err) => {
-                eprintln!("d2-mod: invalid modified S2C 0x{opcode:02X} JSON ({err}); keeping original");
-                InterceptedPacket::Allow
+        PacketVerdict::Modify => {
+            match mod_packets::encode_s2c_bytes_from_json_with_tables(&json, tables.as_deref()) {
+                Ok((_, bytes)) => InterceptedPacket::Modify(bytes),
+                Err(err) => {
+                    eprintln!(
+                        "d2-mod: invalid modified S2C 0x{opcode:02X} JSON ({err}); keeping original"
+                    );
+                    InterceptedPacket::Allow
+                }
             }
-        },
+        }
     }
 }
 

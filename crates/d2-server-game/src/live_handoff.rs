@@ -202,4 +202,20 @@ impl ClassTables {
             .collect();
         Ok((table, rows))
     }
+
+    /// Component counts for every monster class (`monstats2` offset `0x15..0x25`), used by host-side
+    /// `0xAC` `AssignNpc` bitstream decoding and re-encoding for subscribed mods.
+    pub(crate) fn component_counts(&self) -> io::Result<std::collections::HashMap<u16, [u8; 16]>> {
+        let table = MonStatsTable::parse(&self.monstats, &self.monstats2)?;
+        let classes = MonClassTable::parse(&self.monstats, &self.monstats2, &self.anim)?;
+        let mut out = std::collections::HashMap::with_capacity(table.len());
+        for id in 0..table.len() as i32 {
+            if let Some(k) = classes.class(id)
+                && let Ok(cid) = u16::try_from(id)
+            {
+                out.insert(cid, k.components.counts);
+            }
+        }
+        Ok(out)
+    }
 }

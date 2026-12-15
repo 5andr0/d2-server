@@ -2197,7 +2197,14 @@ impl LiveWorld {
         let mut area = Area::with_map(rules, classes, &game, &[], &[], world.region(), map);
         area.set_level_regions(world.level_regions());
         let (monstats_table, spawn_rows) = source.classes.spawn_tables()?;
+        let component_counts = source.classes.component_counts()?;
         area.set_monstats(monstats_table, spawn_rows);
+        d2_server_drlg::mods::set_mod_packet_tables(Some(std::sync::Arc::new(
+            crate::mod_hooks::ServerModPacketTables::new(
+                std::sync::Arc::clone(&loot),
+                component_counts,
+            ),
+        )));
         area.st.ladder = ladder;
         area.st.resist_penalty = world.resist_penalty;
         area.st.combat.rules = Some((*world.combat).clone());
