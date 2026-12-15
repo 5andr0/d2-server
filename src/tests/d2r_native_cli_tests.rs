@@ -273,8 +273,20 @@ fn shared_stash_rejects_missing_native_mode_duplicates_and_conflicts() {
         let error = parse_realm_options(realm_args(&args)).err().unwrap().to_string();
         assert!(error.contains(conflict), "{options}: {error}");
     }
-    let args = tcpip_args("--d2r --shared-stash --game-name Game --classic");
-    assert!(parse_tcpip_config(args).err().unwrap().to_string().contains("--classic"));
+    for (extra, expected_edition, expected_expansion) in [
+        ("--classic", 1u8, false),
+        ("--edition 1", 1, false),
+        ("--edition 2", 2, true),
+        ("--edition 3", 3, true),
+    ] {
+        let line = format!("--d2r --shared-stash --game-name Game {extra}");
+        let args = tcpip_args(&line);
+        let (config, _, shared_stash) = parse_tcpip_config(args).unwrap();
+        assert!(shared_stash);
+        let hosted = config.hosted.unwrap();
+        assert_eq!(hosted.edition, expected_edition);
+        assert_eq!(hosted.expansion, expected_expansion);
+    }
     for (flags, conflict) in [
         ("", "--write-saves"),
         ("--write-saves --write-saves", "--write-saves"),

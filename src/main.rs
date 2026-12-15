@@ -1522,9 +1522,6 @@ fn parse_tcpip_config(
     } else {
         3
     };
-    if data.shared_stash && resolved_edition == 1 {
-        return Err("--shared-stash cannot be combined with --classic or --edition 1".into());
-    }
     let expansion = if data.native { resolved_edition != 1 } else { !classic };
     let hosted = match game_name {
         Some(name) => Some(tcpip::HostedGame {

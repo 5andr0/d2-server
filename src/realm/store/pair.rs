@@ -3,6 +3,7 @@
 use std::io::{self, BufRead};
 
 use d2_bnet::mcp_client::char_flags;
+use d2_save::d2r::game_version;
 
 use super::{
     BulkReply, NATIVE_CHARACTER_LENGTH, SojSale, SojScope, Store, character_keys, decimal,
@@ -25,22 +26,38 @@ pub(in crate::realm) enum PairSaveOutcome {
     Stale,
 }
 
+/// Fixed header length and `ladder_v104.game_version` byte offset in a v105 `.d2s` save.
+const V105_HEADER_LEN: usize = 403;
+const V105_GAME_VERSION_OFFSET: usize = 0xF8;
+
 fn mode(image: &[u8]) -> io::Result<&'static [u8]> {
-    if !NATIVE_CHARACTER_LENGTH.contains(&image.len()) || image[4..8] != 105u32.to_le_bytes() {
+    if !NATIVE_CHARACTER_LENGTH.contains(&image.len())
+        || image.len() < V105_HEADER_LEN
+        || image[4..8] != 105u32.to_le_bytes()
+    {
         return Err(invalid_input("invalid native pair character"));
     }
+    let edition = image[V105_GAME_VERSION_OFFSET];
     let status = u16::from(image[0x14]);
-    Ok(
-        match (
-            status & char_flags::HARDCORE != 0,
-            status & char_flags::LADDER != 0,
-        ) {
-            (false, false) => b"sc",
-            (true, false) => b"hc",
-            (false, true) => b"scl",
-            (true, true) => b"hcl",
-        },
-    )
+    Ok(match (
+        edition,
+        status & char_flags::HARDCORE != 0,
+        status & char_flags::LADDER != 0,
+    ) {
+        (game_version::CLASSIC, false, false) => b"e1:sc",
+        (game_version::CLASSIC, true, false) => b"e1:hc",
+        (game_version::CLASSIC, false, true) => b"e1:scl",
+        (game_version::CLASSIC, true, true) => b"e1:hcl",
+        (game_version::EXPANSION, false, false) => b"e2:sc",
+        (game_version::EXPANSION, true, false) => b"e2:hc",
+        (game_version::EXPANSION, false, true) => b"e2:scl",
+        (game_version::EXPANSION, true, true) => b"e2:hcl",
+        (game_version::WARLOCK, false, false) => b"sc",
+        (game_version::WARLOCK, true, false) => b"hc",
+        (game_version::WARLOCK, false, true) => b"scl",
+        (game_version::WARLOCK, true, true) => b"hcl",
+        _ => return Err(invalid_input("invalid native pair character")),
+    })
 }
 
 fn stash_keys(account: &[u8], mode: &[u8]) -> [Vec<u8>; 2] {

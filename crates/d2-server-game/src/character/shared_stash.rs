@@ -61,9 +61,8 @@ fn place(r: &mut Record, tab: Tab, x: u8, y: u8) -> io::Result<()> {
 struct Grid([u16; 10]);
 
 impl Grid {
-    fn reserve(&mut self, (x, y): (u8, u8), (w, h): (u8, u8), tab: Tab) -> bool {
-        let height = if tab == Tab::Backpack { 4 } else { 10 };
-        if x.saturating_add(w) > 10 || y.saturating_add(h) > height {
+    fn reserve(&mut self, (x, y): (u8, u8), (w, h): (u8, u8), (width, height): (u8, u8)) -> bool {
+        if width > 10 || height > 10 || x.saturating_add(w) > width || y.saturating_add(h) > height {
             return false;
         }
         let mask = ((1u16 << w) - 1) << x;
@@ -77,24 +76,34 @@ impl Grid {
         true
     }
 
-    fn first(&mut self, size: (u8, u8), tab: Tab) -> Option<(u8, u8)> {
-        (0..10).flat_map(|y| (0..10).map(move |x| (x, y))).find(|&at| self.reserve(at, size, tab))
+    fn first(&mut self, size: (u8, u8), bounds: (u8, u8)) -> Option<(u8, u8)> {
+        (0..bounds.1).flat_map(|y| (0..bounds.0).map(move |x| (x, y))).find(|&at| self.reserve(at, size, bounds))
     }
 
-    fn load(tables: &ItemTables, items: &[Record], tab: Tab) -> io::Result<Self> {
+    fn load(tables: &ItemTables, items: &[Record], tab: Tab, bounds: (u8, u8)) -> io::Result<Self> {
         let mut grid = Self::default();
         for r in items {
             let page = if tab == Tab::Backpack { 1 } else { 5 };
             if r.item.mode != 0
                 || r.item.stored.as_ref().is_none_or(|p| p.page != page)
                 || stack_count(&r.item)?.unwrap_or(0) != 0
-                || !grid.reserve(position(r)?, shape(tables, r)?, tab)
+                || !grid.reserve(position(r)?, shape(tables, r)?, bounds)
             {
                 return Err(invalid("invalid stash grid placement"));
             }
         }
         Ok(grid)
     }
+}
+
+fn shared_grid_bounds() -> (u8, u8) {
+    (10, 10)
+}
+
+fn local_grid_bounds(tables: &ItemTables, inv: &Inventory, class: u8) -> ((u8, u8), (u8, u8)) {
+    let backpack = inv.page_grid(tables, i32::from(class), 0).unwrap_or((10, 4));
+    let personal = inv.page_grid(tables, i32::from(class), 4).unwrap_or(if inv.expansion { (10, 10) } else { (6, 4) });
+    (backpack, personal)
 }
 
 fn material(tables: &ItemTables, r: &Record) -> io::Result<Option<u16>> {
@@ -124,7 +133,7 @@ fn validate(tables: &ItemTables, save: &TxtSaveTables, stash: &Stash) -> io::Res
         }
     }
     for (i, tab) in stash.pages.iter().enumerate() {
-        Grid::load(tables, &tab.items, Tab::Shared(i as u8))?;
+        Grid::load(tables, &tab.items, Tab::Shared(i as u8), shared_grid_bounds())?;
     }
     for r in &stash.materials.items {
         let id = material(tables, r)?.ok_or_else(|| invalid("ineligible material"))?;
@@ -139,12 +148,23 @@ fn validate(tables: &ItemTables, save: &TxtSaveTables, stash: &Stash) -> io::Res
 struct Draft {
     backpack: Vec<Record>,
     personal: Vec<Record>,
+    backpack_bounds: (u8, u8),
+    personal_bounds: (u8, u8),
     stash: Stash,
     // Preserve the source of each local move even when identical items trade cells in a sort.
     local_moves: Vec<(Slot, Slot)>,
 }
 
 impl Draft {
+    fn tab_bounds(&self, tab: Tab) -> (u8, u8) {
+        match tab {
+            Tab::Backpack => self.backpack_bounds,
+            Tab::Personal => self.personal_bounds,
+            Tab::Shared(_) => shared_grid_bounds(),
+            Tab::Materials => (0, 0),
+        }
+    }
+
     fn items(&mut self, tab: Tab) -> Option<&mut Vec<Record>> {
         match tab {
             Tab::Backpack => Some(&mut self.backpack),
@@ -195,6 +215,7 @@ impl Draft {
         if !self.writable(to.tab) {
             return Ok(false);
         }
+        let dest_bounds = self.tab_bounds(to.tab);
         let Some(dest) = self.items(to.tab) else { return Ok(false) };
         if let Some(key) = to.material_class() {
             if Some(key) != id || from.tab == Tab::Materials {
@@ -218,16 +239,16 @@ impl Draft {
                 dest.push(r);
             }
         } else {
-            let mut grid = Grid::load(tables, dest, to.tab)?;
+            let mut grid = Grid::load(tables, dest, to.tab, dest_bounds)?;
             let size = shape(tables, &r)?;
-            if !grid.reserve((to.x, to.y), size, to.tab) {
+            if !grid.reserve((to.x, to.y), size, dest_bounds) {
                 return Ok(false);
             }
             // Ordinary grids store individual units. Anchor the first at the requested cell.
             place(&mut r, to.tab, to.x, to.y)?;
             dest.push(r.clone());
             for _ in 1..take {
-                let Some((x, y)) = grid.first(size, to.tab) else { return Ok(false) };
+                let Some((x, y)) = grid.first(size, dest_bounds) else { return Ok(false) };
                 place(&mut r, to.tab, x, y)?;
                 dest.push(r.clone());
             }
@@ -265,6 +286,7 @@ impl Draft {
                 if !self.writable(tab) {
                     return Ok(false);
                 }
+                let tab_bounds = self.tab_bounds(tab);
                 let Some(items) = self.items(tab) else { return Ok(false) };
                 let mut order = Vec::new();
                 for r in items.drain(..) {
@@ -277,7 +299,7 @@ impl Draft {
                 let mut moves = Vec::new();
                 for (_, _, size, mut r) in order {
                     if tab != Tab::Materials {
-                        let Some((x, y)) = grid.first(size, tab) else { return Ok(false) };
+                        let Some((x, y)) = grid.first(size, tab_bounds) else { return Ok(false) };
                         let (old_x, old_y) = position(&r)?;
                         if matches!(tab, Tab::Backpack | Tab::Personal) && (old_x, old_y) != (x, y) {
                             moves.push((Slot { tab, x: old_x, y: old_y }, Slot { tab, x, y }));
@@ -365,7 +387,7 @@ impl LiveWorld {
             .as_ref()
             .and_then(|loot| loot.inventories.iter().find(|inv| inv.client == index))
             .ok_or_else(|| invalid("missing stash inventory"))?;
-        if !self.expansion || !slot.native_items || !slot.items_live || !inv.native || inv.trade.native_restore_failed {
+        if !slot.native_items || !slot.items_live || !inv.native || inv.trade.native_restore_failed {
             return Err(invalid("invalid native stash owner"));
         }
         Ok((index, inv, &source.tables))
@@ -373,12 +395,14 @@ impl LiveWorld {
 
     /// Check account storage on admission, before the player approaches the stash.
     pub fn validate_shared_stash(&self, peer: Peer, stash: &Stash) -> io::Result<()> {
-        let (_, inv, save) = self.stash_owner(peer)?;
+        let (index, inv, save) = self.stash_owner(peer)?;
         let loot = self.area.st.loot.as_ref().expect("checked stash inventory");
+        let (backpack_bounds, personal_bounds) =
+            local_grid_bounds(&loot.data.tables, inv, self.game.clients[index].class);
         let (backpack, personal): (Vec<_>, Vec<_>) =
             local_items(inv, &loot.data.tables, save)?.into_iter().map(|(_, r)| r).partition(|r| r.item.stored.as_ref().is_some_and(|p| p.page == 1));
-        Grid::load(&loot.data.tables, &backpack, Tab::Backpack)?;
-        Grid::load(&loot.data.tables, &personal, Tab::Personal)?;
+        Grid::load(&loot.data.tables, &backpack, Tab::Backpack, backpack_bounds)?;
+        Grid::load(&loot.data.tables, &personal, Tab::Personal, personal_bounds)?;
         validate(&loot.data.tables, save, stash)
     }
 
@@ -472,11 +496,20 @@ impl LiveWorld {
             return Ok(true);
         }
 
+        let (backpack_bounds, personal_bounds) =
+            local_grid_bounds(tables, inv, self.game.clients[index].class);
         let old = local_items(inv, tables, save)?;
         let (backpack, personal_items) = old.iter().map(|(_, r)| r.clone()).partition(|r| r.item.stored.as_ref().is_some_and(|p| p.page == 1));
-        let mut draft = Draft { backpack, personal: personal_items, stash: stash.clone(), local_moves: Vec::new() };
-        Grid::load(tables, &draft.backpack, Tab::Backpack)?;
-        Grid::load(tables, &draft.personal, Tab::Personal)?;
+        let mut draft = Draft {
+            backpack,
+            personal: personal_items,
+            backpack_bounds,
+            personal_bounds,
+            stash: stash.clone(),
+            local_moves: Vec::new(),
+        };
+        Grid::load(tables, &draft.backpack, Tab::Backpack, backpack_bounds)?;
+        Grid::load(tables, &draft.personal, Tab::Personal, personal_bounds)?;
         if !draft.edit(tables, action)? {
             return Ok(false);
         }
@@ -589,12 +622,17 @@ mod tests {
     #[test]
     fn stash_grid_checks_every_cell_and_keeps_failed_reservations_empty() {
         let mut grid = Grid::default();
-        assert!(grid.reserve((8, 8), (2, 2), Tab::Personal));
-        assert!(!grid.reserve((7, 7), (2, 2), Tab::Personal));
-        assert!(grid.reserve((7, 7), (2, 1), Tab::Personal));
-        assert!(!grid.reserve((9, 0), (2, 1), Tab::Shared(4)));
-        assert!(!grid.reserve((0, 3), (2, 2), Tab::Backpack));
-        assert!(grid.reserve((0, 2), (2, 2), Tab::Backpack));
+        assert!(grid.reserve((8, 8), (2, 2), (10, 10)));
+        assert!(!grid.reserve((7, 7), (2, 2), (10, 10)));
+        assert!(grid.reserve((7, 7), (2, 1), (10, 10)));
+        assert!(!grid.reserve((9, 0), (2, 1), (10, 10)));
+        assert!(!grid.reserve((0, 3), (2, 2), (10, 4)));
+        assert!(grid.reserve((0, 2), (2, 2), (10, 4)));
+        // Classic personal stash is 6x4.
+        let mut classic = Grid::default();
+        assert!(!classic.reserve((5, 0), (2, 1), (6, 4)));
+        assert!(!classic.reserve((0, 3), (1, 2), (6, 4)));
+        assert!(classic.reserve((4, 2), (2, 2), (6, 4)));
     }
 
     fn fixtures() -> ItemTables {
@@ -639,6 +677,8 @@ mod tests {
         let mut draft = Draft {
             backpack: vec![stored(b"r01 ", 1, 0), stored(b"r01 ", 1, 1), stored(b"cap ", 1, 2)],
             personal: vec![stored(b"r01 ", 5, 0)],
+            backpack_bounds: (10, 4),
+            personal_bounds: (10, 10),
             stash: Stash::empty(),
             local_moves: Vec::new(),
         };
@@ -675,7 +715,14 @@ mod tests {
             bytes.extend_from_slice(part);
         }
         let stash = Stash::parse_native(&bytes, &TxtSaveTables::default()).unwrap();
-        let mut draft = Draft { backpack: vec![], personal: vec![], stash, local_moves: Vec::new() };
+        let mut draft = Draft {
+            backpack: vec![],
+            personal: vec![],
+            backpack_bounds: (10, 4),
+            personal_bounds: (10, 10),
+            stash,
+            local_moves: Vec::new(),
+        };
         let tab = Tab::Shared(0);
         assert!(!draft.writable(tab));
         assert!(!draft.edit(&tables, Action::Sort { tab }).unwrap());
@@ -822,7 +869,14 @@ mod tests {
             inv.hands.right = Hand { skill: 219, owner: u32::MAX };
             inv.items.push(scroll);
             let across = Slot { x: 8, ..pack };
-            let mut moved = Draft { backpack: vec![], personal: vec![], stash: Stash::empty(), local_moves: vec![(pack, across)] };
+            let mut moved = Draft {
+                backpack: vec![],
+                personal: vec![],
+                backpack_bounds: (10, 4),
+                personal_bounds: (10, 10),
+                stash: Stash::empty(),
+                local_moves: vec![(pack, across)],
+            };
             moved.reposition(&mut inv, &data).unwrap();
             assert_eq!(inv.skills, [(219, 1)]);
             assert_eq!(inv.hands.right.skill, 219);
@@ -884,6 +938,99 @@ mod tests {
             assert_eq!([keys[0].item_guid, keys[1].item_guid], [items[1].guid, items[0].guid]);
             assert_eq!((items[0].page, items[0].pos, items[0].init_seed), (0, (1, 0), 0x1234_5678 ^ 300));
             assert_eq!((items[1].page, items[1].pos, items[1].init_seed), (4, (1, 0), 0x1234_5678 ^ 301));
+        }
+    }
+
+    #[test]
+    fn stash_supports_classic_and_expansion_editions_with_edition_grid_bounds() {
+        use crate::{
+            character::native_load::{
+                NativeAdmission, NativeTables,
+                tests::{initialized_warlock, native_paths},
+            },
+            data_source::DataRoot,
+            item::item_save_replenish_tests::make_item,
+            multi_peer::{ConnectionId, PeerIdentity},
+            save_transfer::UploadGameSpec,
+            session::{ApplicationLoad, egress_frames::queue_load_into},
+        };
+        use d2_save::layout::d2r_head::HeaderLadder;
+        use std::num::NonZeroU32;
+        for path in native_paths() {
+            let probe = DataRoot::native_d2r(path.clone());
+            if !probe.open(true).is_ok_and(|mut s| s.data_build().ok().flatten() == Some(95032)) {
+                continue;
+            }
+            for (edition, expansion) in [(1u8, false), (2, true)] {
+                let root = DataRoot::native_d2r(path.clone()).for_native_edition(edition);
+                root.share_reads();
+                let mut source = root.open(expansion).unwrap();
+                let tables = NativeTables::read(&mut source).unwrap();
+                let mut save = initialized_warlock();
+                save.head.header.class = 0; // Amazon (valid in Classic and Expansion)
+                if let HeaderLadder::LadderV104(ladder) = &mut save.head.header.ladder {
+                    ladder.game_version = edition;
+                }
+                if !expansion {
+                    save.head.header.status &= !0x20;
+                    save.items.tail = None;
+                } else if let Some(tail) = &mut save.items.tail {
+                    tail.demon = None;
+                }
+                let name = save.name();
+                let game = UploadGameSpec {
+                    char_name: &name,
+                    expansion,
+                    hardcore: true,
+                    difficulty: 0,
+                    ladder: false,
+                    is_bnet: false,
+                };
+                let bytes = save.encode_native(tables.save_tables()).unwrap();
+                let mut admission = NativeAdmission::from_network_save(&bytes, &game, edition, &tables).unwrap().unwrap();
+                admission.enable_shared_stash(&tables).unwrap();
+                let ApplicationLoad::ReadyGrouped(load) = admission.load_for_peer(NonZeroU32::MIN).unwrap() else {
+                    panic!("native load")
+                };
+                let player = admission.live_player(NonZeroU32::MIN).unwrap();
+                let mut world = LiveWorld::create(&root, &player, 1).unwrap();
+                let peer = Peer { identity: PeerIdentity(1), connection: ConnectionId(1) };
+                world.admit(peer, player.client.clone(), &player, &load, admission.load_priming_at(), &queue_load_into).unwrap();
+                world.game.clients[0].connection_state = super::super::STATE_IN_GAME;
+                world.frame(1, Default::default()).unwrap();
+                let act = &mut world.act_slot_mut(0).world;
+                let object = act.objects.iter().find(|o| o.class == 0x10b).expect("town stash");
+                let (guid, pos) = (object.guid, object.position);
+                act.interact.resize(1, None);
+                act.interact[0] = Some(guid);
+                world.area.st.units.iter_mut().find(|u| u.client == Some(0)).unwrap().pos = (pos[0], pos[1]);
+
+                let data = Arc::clone(&world.area.st.loot.as_ref().unwrap().data);
+                let ring = make_item(&data.tables, 200, b"rin ", mode::CONTAINER, 4, 0);
+                let mut rec = record(&native::snapshot(&data.tables, &ring).unwrap(), tables.save_tables()).unwrap();
+                place(&mut rec, Tab::Shared(0), 9, 9).unwrap();
+                let mut stash = Stash::empty();
+                stash.pages[0].items.push(rec);
+                world.validate_shared_stash(peer, &stash).unwrap();
+
+                let shared_corner = Slot { tab: Tab::Shared(0), x: 9, y: 9 };
+                let big_corner = Slot { tab: Tab::Personal, x: 9, y: 9 };
+                let classic_corner = Slot { tab: Tab::Personal, x: 5, y: 3 };
+                if !expansion {
+                    // Classic personal stash is 6x4: (9, 9) must be rejected while (5, 3) succeeds.
+                    assert!(!world.apply_shared_stash(peer, &mut stash, Action::Move { from: shared_corner, to: big_corner, count: 0 }).unwrap());
+                    assert!(world.apply_shared_stash(peer, &mut stash, Action::Move { from: shared_corner, to: classic_corner, count: 0 }).unwrap());
+                } else {
+                    // Expansion personal stash is 10x10: (9, 9) succeeds.
+                    assert!(world.apply_shared_stash(peer, &mut stash, Action::Move { from: shared_corner, to: big_corner, count: 0 }).unwrap());
+                }
+                // Shared stash gold transfer works in both Classic and Expansion.
+                assert!(world.apply_shared_stash(peer, &mut stash, Action::Gold { tab: Tab::Personal, amount: -100 }).unwrap());
+                assert!(world.apply_shared_stash(peer, &mut stash, Action::Gold { tab: Tab::Shared(0), amount: 100 }).unwrap());
+                assert_eq!(stash.pages[0].gold, 100);
+                // Base tables have no AdvancedStashStackable items, so DepositAll is refused.
+                assert!(!world.apply_shared_stash(peer, &mut stash, Action::DepositAll).unwrap());
+            }
         }
     }
 }
