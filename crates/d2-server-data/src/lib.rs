@@ -9,6 +9,7 @@ pub mod dt1_record;
 pub mod mods;
 pub mod object_timers;
 pub mod properties;
+pub mod ragdoll_mod;
 pub mod seed;
 pub mod terror_zone;
 pub mod unit_guids;

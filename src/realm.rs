@@ -498,6 +498,10 @@ impl LiveRealm {
         self.world.as_mut()
     }
 
+    pub(crate) fn installed_ref(&self) -> Option<&LiveWorld> {
+        self.world.as_ref()
+    }
+
     pub(crate) fn pong_pending(&self, peer: Peer) -> bool {
         self.world.as_ref().is_some_and(|world| world.pong_pending(peer))
     }
@@ -2326,6 +2330,20 @@ impl MultiPeerApplication for RealmApplication<'_> {
             .as_mut()
             .and_then(LiveRealm::installed)
             .map_or_else(Vec::new, |world| world.take_mod_messages(peer))
+    }
+
+    fn take_injected_packets(&mut self, peer: Peer) -> Vec<Vec<u8>> {
+        self.live
+            .as_mut()
+            .and_then(LiveRealm::installed)
+            .map_or_else(Vec::new, |world| world.take_injected_packets(peer))
+    }
+
+    fn peer_unit_id(&self, peer: Peer) -> u32 {
+        self.live
+            .as_ref()
+            .and_then(LiveRealm::installed_ref)
+            .map_or(u32::from(peer.identity.0), |world| world.peer_unit_id(peer))
     }
 
     fn stash_request(&mut self, peer: Peer, request: d2_gs::stash::Request) -> io::Result<()> {

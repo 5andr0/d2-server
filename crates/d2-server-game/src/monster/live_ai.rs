@@ -1798,7 +1798,8 @@ impl AiHost for AiView<'_, '_> {
             // Corpse eligibility and progressive charges follow active states, including
             // states with no timed stat list attached.
             B::StatesHasUdeadFlagState => i32::from(
-                self.arg_unit(args, 0).is_some_and(|u| self.ctx.has_udead_state(u)),
+                self.arg_unit(args, 0)
+                    .is_some_and(|u| self.ctx.u(u).airborne || self.ctx.has_udead_state(u)),
             ),
             B::StatesHasHideFlagState | B::StatesHasPgsvFlagState => {
                 let bit = if b == B::StatesHasHideFlagState {

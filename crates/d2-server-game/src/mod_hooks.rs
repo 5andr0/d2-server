@@ -67,6 +67,10 @@ pub struct ServerSkillCastPayload {
     pub caster_kind: u8,
     pub skill_id: i32,
     pub skill_level: i32,
+    #[serde(default)]
+    pub caster_x: i32,
+    #[serde(default)]
+    pub caster_y: i32,
 }
 
 /// Payload for `server.cube.transmute`, dispatched after a Horadric Cube recipe matches and

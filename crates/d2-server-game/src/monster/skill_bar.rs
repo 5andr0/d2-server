@@ -428,10 +428,14 @@ impl Ctx<'_> {
         self.combat_rules().and_then(|r| r.classes.get(class as usize)).map_or(0x900, |c| c.run_velocity << 8)
     }
 
-    /// A selectable corpse requires dead mode, `corpseSel` and no active `udead` state.
+    /// A selectable corpse requires dead mode, `corpseSel`, grounded (not airborne), and no active `udead` state.
     pub(super) fn selectable_corpse(&self, unit: UnitId) -> bool {
         let u = self.u(unit);
-        u.kind == UNIT_MONSTER && u.mode == mode::DEAD && !self.has_udead_state(unit) && self.st.class_rules(unit).class.flag2(M2_CORPSE_SEL)
+        u.kind == UNIT_MONSTER
+            && u.mode == mode::DEAD
+            && !u.airborne
+            && !self.has_udead_state(unit)
+            && self.st.class_rules(unit).class.flag2(M2_CORPSE_SEL)
     }
 
     /// Only selectable corpses of soft monsters can be revived.

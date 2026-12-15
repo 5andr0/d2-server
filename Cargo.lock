@@ -249,6 +249,8 @@ dependencies = [
  "d2-items",
  "d2-save",
  "d2-tables",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

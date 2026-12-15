@@ -314,6 +314,16 @@ pub trait MultiPeerApplication {
         Vec::new()
     }
 
+    /// Drain outbound D2GS packets injected for `peer` via `send_packet` during this frame.
+    fn take_injected_packets(&mut self, _peer: Peer) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
+    /// Optional live player unit GUID for `peer` (passed as `peer_id` to on-demand C2S packet hooks).
+    fn peer_unit_id(&self, peer: Peer) -> u32 {
+        u32::from(peer.identity.0)
+    }
+
     /// Only this connection receives the batch. A final checkpoint is mandatory.
     fn stash_output(&mut self, peer: Peer, final_save: bool) -> io::Result<Vec<Vec<u8>>> {
         let _ = (peer, final_save);
@@ -3445,6 +3455,40 @@ fn advance_frame_with(
             application.mod_message_request(session.peer, channel_id, payload)?;
         }
     }
+    if crate::mods::has_any_c2s_packet_hooks() {
+        let mut filtered = Vec::with_capacity(inputs.len());
+        for mut input in inputs {
+            let Some(&op) = input.frame.first() else {
+                filtered.push(input);
+                continue;
+            };
+            if !crate::mods::has_c2s_packet_hook(op) {
+                filtered.push(input);
+                continue;
+            }
+            let peer_id = application.peer_unit_id(input.peer);
+            match crate::mods::intercept_c2s_frame(peer_id, &input.frame) {
+                crate::mods::InterceptedPacket::Allow => filtered.push(input),
+                crate::mods::InterceptedPacket::Block => {}
+                crate::mods::InterceptedPacket::Modify(new_bytes) => {
+                    match ClientMessage::decode(&new_bytes) {
+                        Ok(new_msg) => {
+                            input.message = new_msg;
+                            input.frame = new_bytes;
+                            filtered.push(input);
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "d2-mod: modified C2S 0x{op:02X} failed decode ({err}); keeping original"
+                            );
+                            filtered.push(input);
+                        }
+                    }
+                }
+            }
+        }
+        inputs = filtered;
+    }
     let replies = application.advance_with_clock(frame, &inputs, elapsed_millis)?;
     drop(advance);
     for session in sessions.values_mut().filter(|s| s.active() && s.loaded && s.io.shared_stash) {
@@ -3785,9 +3829,16 @@ fn advance_frame_with(
             }
         }
     }
-    for session in sessions.values_mut().filter(|s| s.active() && s.loaded && s.io.mod_protocol) {
-        let batch = application.take_mod_messages(session.peer);
-        if !batch.is_empty() && !session.io.send_mod_messages(batch) {
+    for session in sessions.values_mut().filter(|s| s.active() && s.loaded) {
+        if session.io.mod_protocol {
+            let batch = application.take_mod_messages(session.peer);
+            if !batch.is_empty() && !session.io.send_mod_messages(batch) {
+                session.close(false);
+                continue;
+            }
+        }
+        let injected = application.take_injected_packets(session.peer);
+        if !injected.is_empty() && !session.io.send_injected_packets(injected) {
             session.close(false);
         }
     }

@@ -1,30 +1,71 @@
-//! Modular 3-tier mod loader, data/table hook dispatch, and D2R 3.4 dynamic mod-channel
-//! runtime for `d2-server`.
+//! Modular 3-tier mod loader, data/table hook dispatch, zero-overhead 256-bit on-demand packet
+//! interception/injection, D2R 3.4 dynamic mod-channel runtime, and authoritative world bridge
+//! for `d2-server`.
 //!
 //! Powered by [`d2_mod`], this module keeps unmodded 1.14d runs on a single relaxed-atomic
-//! fast path (`d2_mod::has_global_hooks() == false`) while allowing `--mods-dir` packages
-//! (keyed `mod.toml` patches, sandboxed `wasmi` Wasm plugins, and native Rust plugins) to
-//! compose cleanly on top of Legacy, D2R, and native D2R Excel `.txt` tables, advertise active
-//! server mods during the D2R `0xE9`/`0xEA`/`0xEB` handshake with dynamically assigned `u16`
-//! channel IDs, and route bidirectional `0xEC` mod messages.
+//! fast path (`d2_mod::has_global_hooks() == false`, `has_any_c2s_packet_hooks() == false`,
+//! `has_any_s2c_packet_hooks() == false`) while allowing `--mods-dir` packages to compose
+//! cleanly across Legacy, D2R, and native D2R sessions.
 
 use std::cell::RefCell;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use d2_gs::d2gs_messages::{FrameLen, s2c_frame_len};
 use d2_gs::d2r::{ModManifest as WireModManifest, ModManifestEntry};
+use d2_gs::mod_packets;
 use d2_mod::{
-    AssetReadRaw, AssetReadRawPayload, AssetReader, HookPoint, LifecycleShutdown,
-    LifecycleShutdownPayload, LifecycleStartup, LifecycleStartupPayload, ModChannelMap,
-    ModManager, ModNetSender, ModNetTarget, OutboundModMessage, TableParseTsv,
-    TableParseTsvPayload, TsvTable, MAX_MOD_MESSAGE_PAYLOAD,
+    AssetReadRaw, AssetReadRawPayload, AssetReader, AtomicOpcodeMask, HookPoint,
+    LifecycleShutdown, LifecycleShutdownPayload, LifecycleStartup, LifecycleStartupPayload,
+    ModChannelMap, ModManager, ModNetSender, ModNetTarget, ModWorldBridge, OpcodeMask,
+    OutboundModMessage, OutboundPacketInjection, PacketDirection, PacketVerdict, TableParseTsv,
+    TableParseTsvPayload, TsvTable, WorldUnitSnapshot, MAX_MOD_MESSAGE_PAYLOAD,
+    MAX_MOD_PACKET_JSON,
 };
 
+/// Result of running on-demand decoded packet hooks on a C2S or S2C frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InterceptedPacket {
+    /// Forward/process original bytes unchanged.
+    Allow,
+    /// Suppress/drop the packet completely.
+    Block,
+    /// Replace original bytes with the newly encoded bytes from the mutated structured packet.
+    Modify(Vec<u8>),
+}
+
+/// Process-wide lock-free 256-bit masks for ~1 ns on-demand packet hook checks.
+static C2S_PACKET_MASK: AtomicOpcodeMask = AtomicOpcodeMask::new();
+static S2C_PACKET_MASK: AtomicOpcodeMask = AtomicOpcodeMask::new();
+
+#[inline]
+pub fn has_c2s_packet_hook(opcode: u8) -> bool {
+    C2S_PACKET_MASK.contains(opcode)
+}
+
+#[inline]
+pub fn has_s2c_packet_hook(opcode: u8) -> bool {
+    S2C_PACKET_MASK.contains(opcode)
+}
+
+#[inline]
+pub fn has_any_c2s_packet_hooks() -> bool {
+    !C2S_PACKET_MASK.is_empty()
+}
+
+#[inline]
+pub fn has_any_s2c_packet_hooks() -> bool {
+    !S2C_PACKET_MASK.is_empty()
+}
+
 thread_local! {
-    /// Thread-local outbound mod-message queue bound by the active game's frame thread so
-    /// concurrent realm games never mix mod messages across game instances.
+    /// Thread-local outbound `0xEC` mod-message queue bound by the active game's frame thread.
     static ACTIVE_MOD_OUTBOX: RefCell<Option<Vec<OutboundModMessage>>> = const { RefCell::new(None) };
+    /// Thread-local outbound injected D2GS packet queue bound by the active game's frame thread.
+    static ACTIVE_PACKET_INJECTIONS: RefCell<Option<Vec<OutboundPacketInjection>>> = const { RefCell::new(None) };
+    /// Thread-local authoritative world/corpse bridge bound by the active game's frame thread.
+    static ACTIVE_WORLD_BRIDGE: RefCell<Option<Arc<dyn ModWorldBridge>>> = const { RefCell::new(None) };
 }
 
 struct OutboxGuard<'a> {
@@ -44,9 +85,36 @@ impl Drop for OutboxGuard<'_> {
     }
 }
 
-/// Bind `outbox` on the current thread for the duration of `f` so any server mod invoking
-/// `ModContext::send_mod_message` or Wasm `d2r_host.send_mod_message` appends to this game's
-/// outbound queue.
+struct PacketInjectionGuard<'a> {
+    target: &'a mut Vec<OutboundPacketInjection>,
+    previous: Option<Vec<OutboundPacketInjection>>,
+}
+
+impl Drop for PacketInjectionGuard<'_> {
+    fn drop(&mut self) {
+        let taken = ACTIVE_PACKET_INJECTIONS.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            std::mem::replace(&mut *slot, self.previous.take())
+        });
+        if let Some(packets) = taken {
+            self.target.extend(packets);
+        }
+    }
+}
+
+struct WorldBridgeGuard {
+    previous: Option<Arc<dyn ModWorldBridge>>,
+}
+
+impl Drop for WorldBridgeGuard {
+    fn drop(&mut self) {
+        ACTIVE_WORLD_BRIDGE.with(|cell| {
+            *cell.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+/// Bind `outbox` on the current thread for the duration of `f`.
 pub fn with_mod_outbox<R>(outbox: &mut Vec<OutboundModMessage>, f: impl FnOnce() -> R) -> R {
     let previous = ACTIVE_MOD_OUTBOX.with(|cell| cell.borrow_mut().replace(Vec::new()));
     let _guard = OutboxGuard {
@@ -54,6 +122,148 @@ pub fn with_mod_outbox<R>(outbox: &mut Vec<OutboundModMessage>, f: impl FnOnce()
         previous,
     };
     f()
+}
+
+/// Bind `packets` injection queue on the current thread for the duration of `f`.
+pub fn with_packet_injections<R>(
+    packets: &mut Vec<OutboundPacketInjection>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let previous = ACTIVE_PACKET_INJECTIONS.with(|cell| cell.borrow_mut().replace(Vec::new()));
+    let _guard = PacketInjectionGuard {
+        target: packets,
+        previous,
+    };
+    f()
+}
+
+/// Bind a [`ModWorldBridge`] on the current thread for the duration of `f`.
+pub fn with_world_bridge<R>(bridge: Arc<dyn ModWorldBridge>, f: impl FnOnce() -> R) -> R {
+    let previous = ACTIVE_WORLD_BRIDGE.with(|cell| cell.borrow_mut().replace(bridge));
+    let _guard = WorldBridgeGuard { previous };
+    f()
+}
+
+/// Bind outbound mod messages, outbound packet injections, and an optional world bridge together.
+pub fn with_mod_frame_io<R>(
+    outbox: &mut Vec<OutboundModMessage>,
+    packets: &mut Vec<OutboundPacketInjection>,
+    bridge: Option<Arc<dyn ModWorldBridge>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    with_mod_outbox(outbox, || {
+        with_packet_injections(packets, || match bridge {
+            Some(b) => with_world_bridge(b, f),
+            None => f(),
+        })
+    })
+}
+
+/// Enqueue a `0xEC` mod message into the current thread's active game outbox.
+pub fn enqueue_active_mod_message(
+    target: ModNetTarget,
+    channel_id: u16,
+    payload: &[u8],
+) -> Result<(), String> {
+    if channel_id == 0 {
+        return Err("mod channel_id must be non-zero".to_owned());
+    }
+    if payload.len() > MAX_MOD_MESSAGE_PAYLOAD {
+        return Err(format!(
+            "mod message payload ({} bytes) exceeds limit ({MAX_MOD_MESSAGE_PAYLOAD})",
+            payload.len()
+        ));
+    }
+    ACTIVE_MOD_OUTBOX.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(queue) = slot.as_mut() else {
+            return Err("no active game session bound for send_mod_message".to_owned());
+        };
+        queue.push(OutboundModMessage {
+            target,
+            channel_id,
+            payload: payload.to_vec(),
+        });
+        Ok(())
+    })
+}
+
+/// Encode a validated S2C packet injection JSON payload back into raw D2GS wire bytes.
+pub fn encode_s2c_injection_bytes(packet_json: &[u8]) -> Option<Vec<u8>> {
+    let value: serde_json::Value = serde_json::from_slice(packet_json).ok()?;
+    let (_, encoded) = mod_packets::encode_s2c_bytes_from_json(&value).ok()?;
+    Some(encoded)
+}
+
+/// Enqueue a validated structured D2GS packet injection into the current thread's active queue.
+pub fn enqueue_active_packet_injection(
+    target: ModNetTarget,
+    opcode: u8,
+    packet_json: &[u8],
+) -> Result<(), String> {
+    if packet_json.len() > MAX_MOD_PACKET_JSON {
+        return Err(format!(
+            "injected packet JSON ({} bytes) exceeds limit ({MAX_MOD_PACKET_JSON})",
+            packet_json.len()
+        ));
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(packet_json).map_err(|e| format!("invalid packet JSON: {e}"))?;
+    // Validate and verify opcode against d2-gs's official typed codec immediately.
+    let (decoded_op, _) = match target {
+        ModNetTarget::Player(_) | ModNetTarget::Broadcast => {
+            mod_packets::encode_s2c_bytes_from_json(&value)?
+        }
+        ModNetTarget::Server => mod_packets::encode_c2s_bytes_from_json(&value)?,
+    };
+    if decoded_op != opcode {
+        return Err(format!(
+            "injected packet opcode mismatch: header 0x{opcode:02X}, payload 0x{decoded_op:02X}"
+        ));
+    }
+    ACTIVE_PACKET_INJECTIONS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(queue) = slot.as_mut() else {
+            return Err("no active game session bound for send_packet".to_owned());
+        };
+        queue.push(OutboundPacketInjection {
+            target,
+            opcode,
+            packet_json: packet_json.to_vec(),
+        });
+        Ok(())
+    })
+}
+
+/// Query live monsters and corpses from the active game world bound on the current thread.
+pub fn query_active_world_units() -> Result<Vec<WorldUnitSnapshot>, String> {
+    let bridge = ACTIVE_WORLD_BRIDGE.with(|cell| cell.borrow().clone());
+    let Some(bridge) = bridge else {
+        return Err("no active world bridge bound on this thread".to_owned());
+    };
+    bridge.query_monsters_and_corpses()
+}
+
+/// Set or clear the authoritative `airborne` state on a dead monster corpse in the active world.
+pub fn set_active_corpse_airborne(unit_id: u32, airborne: bool) -> Result<bool, String> {
+    let bridge = ACTIVE_WORLD_BRIDGE.with(|cell| cell.borrow().clone());
+    let Some(bridge) = bridge else {
+        return Err("no active world bridge bound on this thread".to_owned());
+    };
+    bridge.set_corpse_airborne(unit_id, airborne)
+}
+
+/// Land an airborne corpse on the nearest valid walkable tile in the active world.
+pub fn land_active_corpse(
+    unit_id: u32,
+    target_x: i32,
+    target_y: i32,
+) -> Result<Option<(i32, i32)>, String> {
+    let bridge = ACTIVE_WORLD_BRIDGE.with(|cell| cell.borrow().clone());
+    let Some(bridge) = bridge else {
+        return Err("no active world bridge bound on this thread".to_owned());
+    };
+    bridge.land_corpse(unit_id, target_x, target_y)
 }
 
 struct ServerModNetSender {
@@ -67,31 +277,41 @@ impl ModNetSender for ServerModNetSender {
         channel_id: u16,
         payload: &[u8],
     ) -> Result<(), String> {
-        if channel_id == 0 {
-            return Err("mod channel_id must be non-zero".to_owned());
-        }
-        if payload.len() > MAX_MOD_MESSAGE_PAYLOAD {
-            return Err(format!(
-                "mod message payload ({} bytes) exceeds limit ({MAX_MOD_MESSAGE_PAYLOAD})",
-                payload.len()
-            ));
-        }
-        ACTIVE_MOD_OUTBOX.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            let Some(queue) = slot.as_mut() else {
-                return Err("no active game session bound for send_mod_message".to_owned());
-            };
-            queue.push(OutboundModMessage {
-                target,
-                channel_id,
-                payload: payload.to_vec(),
-            });
-            Ok(())
-        })
+        enqueue_active_mod_message(target, channel_id, payload)
     }
 
     fn channel_for_mod(&self, mod_id: &str) -> Option<u16> {
         self.channels.channel_for(mod_id)
+    }
+
+    fn send_packet(
+        &self,
+        target: ModNetTarget,
+        opcode: u8,
+        packet_json: &[u8],
+    ) -> Result<(), String> {
+        enqueue_active_packet_injection(target, opcode, packet_json)
+    }
+}
+
+struct ServerWorldBridgeProxy;
+
+impl ModWorldBridge for ServerWorldBridgeProxy {
+    fn query_monsters_and_corpses(&self) -> Result<Vec<WorldUnitSnapshot>, String> {
+        query_active_world_units()
+    }
+
+    fn set_corpse_airborne(&self, unit_id: u32, airborne: bool) -> Result<bool, String> {
+        set_active_corpse_airborne(unit_id, airborne)
+    }
+
+    fn land_corpse(
+        &self,
+        unit_id: u32,
+        target_x: i32,
+        target_y: i32,
+    ) -> Result<Option<(i32, i32)>, String> {
+        land_active_corpse(unit_id, target_x, target_y)
     }
 }
 
@@ -115,16 +335,16 @@ fn current_runtime() -> Option<Arc<ServerModRuntime>> {
 }
 
 /// Active process-level mod runtime guard. Dropping it emits `lifecycle.shutdown`, clears the
-/// global mod manifest/channel registry, and deregisters every loaded mod's hooks from
-/// [`d2_mod::global_hooks`].
+/// global mod manifest/channel registry and opcode masks, and deregisters every loaded mod's
+/// hooks from [`d2_mod::global_hooks`].
 pub struct ServerMods {
     runtime: Arc<ServerModRuntime>,
 }
 
 impl ServerMods {
     /// Installs an already-enabled [`ModManager`] as the process-wide server mod runtime,
-    /// assigning dynamic non-zero `u16` channel IDs and building the validated D2R `0xE9`
-    /// [`WireModManifest`].
+    /// assigning dynamic non-zero `u16` channel IDs, publishing the 256-bit packet opcode masks,
+    /// and building the validated D2R `0xE9` [`WireModManifest`].
     pub fn from_enabled_manager(mut manager: ModManager) -> io::Result<Self> {
         let mut channels = ModChannelMap::new();
         let mut entries = Vec::new();
@@ -145,7 +365,12 @@ impl ServerMods {
         let sender: Arc<dyn ModNetSender> = Arc::new(ServerModNetSender {
             channels: channels.clone(),
         });
+        let world_bridge: Arc<dyn ModWorldBridge> = Arc::new(ServerWorldBridgeProxy);
         manager.set_net_sender(sender);
+        manager.set_world_bridge(world_bridge);
+
+        let c2s_mask = manager.c2s_opcode_mask();
+        let s2c_mask = manager.s2c_opcode_mask();
 
         let runtime = Arc::new(ServerModRuntime {
             channels,
@@ -153,6 +378,8 @@ impl ServerMods {
             manager: Mutex::new(manager),
         });
         *active_slot().write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&runtime));
+        C2S_PACKET_MASK.store(c2s_mask);
+        S2C_PACKET_MASK.store(s2c_mask);
         Ok(Self { runtime })
     }
 
@@ -164,6 +391,13 @@ impl ServerMods {
         &self.runtime.manifest
     }
 
+    /// Re-syncs the lock-free 256-bit C2S/S2C packet masks after dynamic mod enable/disable.
+    pub fn refresh_packet_masks(&self) {
+        let guard = self.runtime.manager.lock().unwrap_or_else(|e| e.into_inner());
+        C2S_PACKET_MASK.store(guard.c2s_opcode_mask());
+        S2C_PACKET_MASK.store(guard.s2c_opcode_mask());
+    }
+
     pub fn with_manager<R>(&self, f: impl FnOnce(&ModManager) -> R) -> R {
         let guard = self.runtime.manager.lock().unwrap_or_else(|e| e.into_inner());
         f(&guard)
@@ -171,7 +405,10 @@ impl ServerMods {
 
     pub fn with_manager_mut<R>(&self, f: impl FnOnce(&mut ModManager) -> R) -> R {
         let mut guard = self.runtime.manager.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard)
+        let res = f(&mut guard);
+        C2S_PACKET_MASK.store(guard.c2s_opcode_mask());
+        S2C_PACKET_MASK.store(guard.s2c_opcode_mask());
+        res
     }
 }
 
@@ -184,6 +421,8 @@ impl Drop for ServerMods {
                 .is_some_and(|cur| Arc::ptr_eq(cur, &self.runtime))
             {
                 *slot = None;
+                C2S_PACKET_MASK.store(OpcodeMask::EMPTY);
+                S2C_PACKET_MASK.store(OpcodeMask::EMPTY);
             }
         }
         let mut manager = self.runtime.manager.lock().unwrap_or_else(|e| e.into_inner());
@@ -199,7 +438,6 @@ impl Drop for ServerMods {
 }
 
 /// Returns the active server [`WireModManifest`] (`0xE9`) for D2R 3.4 mod negotiation.
-/// Returns an empty manifest when no server mods are loaded.
 pub fn active_mod_manifest() -> WireModManifest {
     current_runtime()
         .map(|rt| rt.manifest.clone())
@@ -218,9 +456,6 @@ pub fn channel_for_mod(mod_id: &str) -> Option<u16> {
 
 /// Routes an inbound C2S `0xEC` mod message by `channel_id` to the owning mod's Tier 2 Wasm
 /// (`d2r_mod_on_net_message`) and/or Tier 3 Rust (`ModPlugin::on_net_message`) callbacks.
-///
-/// Returns `Ok(true)` if an active server mod owns `channel_id` and handled the message, or
-/// `Ok(false)` if no active mod matches `channel_id`.
 pub fn dispatch_mod_net_message(
     sender_id: u32,
     channel_id: u16,
@@ -238,15 +473,140 @@ pub fn dispatch_mod_net_message(
         .map_err(|err| io::Error::other(format!("mod '{mod_id}' on_net_message failed: {err}")))
 }
 
-/// Discover and enable modular mods from `mods_dir` into [`d2_mod::global_hooks`], assign
-/// dynamic `u16` channel IDs, and publish the active [`WireModManifest`] for D2R handshakes.
-///
-/// Client-only mods (explicit `client_only = true` / `side = "client"`, visual/shader/UI-only
-/// mods, or client built-ins such as `ragdoll-physics`) are cleanly skipped without failing
-/// server startup.
-///
-/// Returns `Ok(None)` without touching the global registry when `disabled` is true or
-/// `mods_dir` is `None`.
+/// On-demand C2S decoded packet hook. Returns `Allow` immediately in ~1 ns if no active mod
+/// subscribed to `frame[0]`.
+#[inline]
+pub fn intercept_c2s_frame(peer_id: u32, frame: &[u8]) -> InterceptedPacket {
+    let Some(&opcode) = frame.first() else {
+        return InterceptedPacket::Allow;
+    };
+    if !has_c2s_packet_hook(opcode) {
+        return InterceptedPacket::Allow;
+    }
+    intercept_c2s_frame_slow(peer_id, opcode, frame)
+}
+
+#[cold]
+fn intercept_c2s_frame_slow(peer_id: u32, opcode: u8, frame: &[u8]) -> InterceptedPacket {
+    let Some(runtime) = current_runtime() else {
+        return InterceptedPacket::Allow;
+    };
+    let Ok((decoded_op, mut json)) = mod_packets::decode_c2s_frame_to_json(frame) else {
+        return InterceptedPacket::Allow;
+    };
+    debug_assert_eq!(decoded_op, opcode);
+    let verdict = {
+        let mut manager = runtime.manager.lock().unwrap_or_else(|e| e.into_inner());
+        manager.dispatch_packet(PacketDirection::C2S, peer_id, opcode, &mut json)
+    };
+    match verdict {
+        PacketVerdict::Allow => InterceptedPacket::Allow,
+        PacketVerdict::Block => InterceptedPacket::Block,
+        PacketVerdict::Modify => match mod_packets::encode_c2s_bytes_from_json(&json) {
+            Ok((_, bytes)) => InterceptedPacket::Modify(bytes),
+            Err(err) => {
+                eprintln!("d2-mod: invalid modified C2S 0x{opcode:02X} JSON ({err}); keeping original");
+                InterceptedPacket::Allow
+            }
+        },
+    }
+}
+
+/// On-demand S2C decoded packet hook. Returns `Allow` immediately in ~1 ns if no active mod
+/// subscribed to `frame[0]`.
+#[inline]
+pub fn intercept_s2c_frame(peer_id: u32, frame: &[u8]) -> InterceptedPacket {
+    let Some(&opcode) = frame.first() else {
+        return InterceptedPacket::Allow;
+    };
+    if !has_s2c_packet_hook(opcode) {
+        return InterceptedPacket::Allow;
+    }
+    intercept_s2c_frame_slow(peer_id, opcode, frame)
+}
+
+#[cold]
+fn intercept_s2c_frame_slow(peer_id: u32, opcode: u8, frame: &[u8]) -> InterceptedPacket {
+    let Some(runtime) = current_runtime() else {
+        return InterceptedPacket::Allow;
+    };
+    let Ok((decoded_op, mut json)) = mod_packets::decode_s2c_frame_to_json(frame) else {
+        return InterceptedPacket::Allow;
+    };
+    debug_assert_eq!(decoded_op, opcode);
+    let verdict = {
+        let mut manager = runtime.manager.lock().unwrap_or_else(|e| e.into_inner());
+        manager.dispatch_packet(PacketDirection::S2C, peer_id, opcode, &mut json)
+    };
+    match verdict {
+        PacketVerdict::Allow => InterceptedPacket::Allow,
+        PacketVerdict::Block => InterceptedPacket::Block,
+        PacketVerdict::Modify => match mod_packets::encode_s2c_bytes_from_json(&json) {
+            Ok((_, bytes)) => InterceptedPacket::Modify(bytes),
+            Err(err) => {
+                eprintln!("d2-mod: invalid modified S2C 0x{opcode:02X} JSON ({err}); keeping original");
+                InterceptedPacket::Allow
+            }
+        },
+    }
+}
+
+/// Filters a concatenated S2C packet batch on-demand. Returns `group` immediately with zero
+/// allocations when no S2C opcodes are subscribed.
+#[inline]
+pub fn filter_s2c_packet_group(peer_id: u32, group: Vec<u8>) -> Vec<u8> {
+    if !has_any_s2c_packet_hooks() || group.is_empty() {
+        return group;
+    }
+    filter_s2c_packet_group_slow(peer_id, group)
+}
+
+#[cold]
+fn filter_s2c_packet_group_slow(peer_id: u32, group: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(group.len());
+    let mut pos = 0;
+    let mut any_changed = false;
+    while pos < group.len() {
+        let rest = &group[pos..];
+        let op = rest[0];
+        let pkt_len = if (0xe0..=0xec).contains(&op) {
+            match d2_gs::d2r::frame_len(rest) {
+                Ok(Some(n)) => n,
+                _ => {
+                    out.extend_from_slice(rest);
+                    break;
+                }
+            }
+        } else {
+            match s2c_frame_len(rest) {
+                FrameLen::Complete(n) if n > 0 && pos + n <= group.len() => n,
+                _ => {
+                    out.extend_from_slice(rest);
+                    break;
+                }
+            }
+        };
+        let pkt = &rest[..pkt_len];
+        if !has_s2c_packet_hook(op) {
+            out.extend_from_slice(pkt);
+        } else {
+            match intercept_s2c_frame_slow(peer_id, op, pkt) {
+                InterceptedPacket::Allow => out.extend_from_slice(pkt),
+                InterceptedPacket::Block => any_changed = true,
+                InterceptedPacket::Modify(mutated) => {
+                    any_changed = true;
+                    out.extend_from_slice(&mutated);
+                }
+            }
+        }
+        pos += pkt_len;
+    }
+    if any_changed { out } else { group }
+}
+
+/// Discover and enable modular mods from `mods_dir` into [`d2_mod::global_hooks`], register
+/// built-in server companions (such as `ragdoll-physics`), assign dynamic `u16` channel IDs,
+/// publish the 256-bit packet masks, and expose the active [`WireModManifest`].
 pub fn init_server_mods(
     mods_dir: Option<&Path>,
     disabled: bool,
@@ -268,6 +628,11 @@ pub fn init_server_mods(
     let hooks = Arc::clone(d2_mod::global_hooks());
     let mut manager = ModManager::new(Arc::clone(&hooks));
     manager.set_server_mode(true);
+    manager
+        .builtins_mut()
+        .register(crate::ragdoll_mod::RAGDOLL_BUILTIN_NAME, || {
+            Box::new(crate::ragdoll_mod::RagdollPhysicsPlugin::new())
+        });
     if let Some(reader) = asset_reader {
         manager.set_asset_reader(reader);
     }
@@ -330,8 +695,6 @@ pub fn has_table_or_asset_hooks() -> bool {
 
 /// Apply active `asset.read_raw` and (when `is_tsv` is true) `table.parse_tsv` hooks to
 /// `bytes` for virtual asset `member`. Returns `(bytes, modified)`.
-///
-/// Unmodded runs return immediately after one relaxed atomic load.
 pub fn apply_table_and_asset_hooks(member: &str, bytes: Vec<u8>, is_tsv: bool) -> (Vec<u8>, bool) {
     if !d2_mod::has_global_hooks() {
         return (bytes, false);
@@ -365,8 +728,6 @@ pub fn apply_table_and_asset_hooks(member: &str, bytes: Vec<u8>, is_tsv: bool) -
 
     if has_tsv {
         let table_name = TsvTable::table_name_from_path(&virtual_path);
-        // Classic MPQ tables can hold Latin-1 bytes in comment columns; decode losslessly to
-        // preserve byte identity when no hook mutates the table.
         let decoded = match std::str::from_utf8(&current) {
             Ok(text) => std::borrow::Cow::Borrowed(text),
             Err(_) => std::borrow::Cow::Owned(current.iter().map(|&b| char::from(b)).collect()),

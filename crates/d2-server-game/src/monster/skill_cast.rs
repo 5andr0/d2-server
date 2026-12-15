@@ -863,15 +863,17 @@ impl Ctx<'_> {
         }
         let mut level = skill_level(self.st, self.u(player), skill_id);
         if d2_mod::has_global_hooks() {
-            let (caster_guid, caster_kind) = {
+            let (caster_guid, caster_kind, caster_pos) = {
                 let u = self.u(player);
-                (u.guid, u.kind as u8)
+                (u.guid, u.kind as u8, u.pos)
             };
             let mut payload = crate::mod_hooks::ServerSkillCastPayload {
                 caster_guid,
                 caster_kind,
                 skill_id,
                 skill_level: level,
+                caster_x: caster_pos.0,
+                caster_y: caster_pos.1,
             };
             if let Some(report) = crate::mod_hooks::dispatch_skill_cast(&mut payload) {
                 if report.cancelled {

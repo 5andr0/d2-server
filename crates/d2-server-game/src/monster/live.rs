@@ -854,6 +854,8 @@ pub(crate) struct Unit {
     pub(crate) summoner: bool,
     /// Queue enchantments (0x57) for this frame. Clear both summoner markers after sending.
     pub(crate) send_enchants: bool,
+    /// Authoritative in-transport flag for a dead monster corpse (untargetable while airborne).
+    pub(crate) airborne: bool,
     /// The level of the room a world spawn was made in: its death and resurrection count in
     /// that level's monster region wherever it walked since.
     pub(crate) level: Option<i32>,
@@ -4683,6 +4685,249 @@ fn blank_unit(id: UnitId, kind: u32, guid: u32, class_id: i32, seed: Seed) -> Un
         level: None,
         terror: None,
         send_enchants: false,
+        airborne: false,
+    }
+}
+
+/// Walkability mask rejecting solid walk blocks (`0x0001`) and walls (`0x0004`).
+const CORPSE_LAND_BLOCK_MASK: u16 = 0x0005;
+const CORPSE_LAND_SEARCH_RADIUS: i32 = 16;
+
+/// Snap `(target_x, target_y)` to the nearest valid walkable tile in the collision map within
+/// [`CORPSE_LAND_SEARCH_RADIUS`], staying in the room's act. Falls back to `(fallback, room_hint)`.
+pub(crate) fn snap_walkable_tile(
+    map: &CollisionMap,
+    room_hint: Option<usize>,
+    fallback: (i32, i32),
+    target_x: i32,
+    target_y: i32,
+) -> (i32, i32, Option<usize>) {
+    let check = |x: i32, y: i32| -> Option<usize> {
+        let room = map.room_at_near(room_hint, x, y)?;
+        let cell = map.cell(Some(room), x, y)?;
+        ((cell & CORPSE_LAND_BLOCK_MASK) == 0).then_some(room)
+    };
+    if let Some(room) = check(target_x, target_y) {
+        return (target_x, target_y, Some(room));
+    }
+    let mut best: Option<(i32, i32, i32, usize)> = None;
+    for radius in 1..=CORPSE_LAND_SEARCH_RADIUS {
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                if dx.abs().max(dy.abs()) != radius {
+                    continue;
+                }
+                let x = target_x + dx;
+                let y = target_y + dy;
+                if let Some(room) = check(x, y) {
+                    let d2 = dx * dx + dy * dy;
+                    if best.is_none_or(|(bd2, _, _, _)| d2 < bd2) {
+                        best = Some((d2, x, y, room));
+                    }
+                }
+            }
+        }
+        if let Some((_, x, y, room)) = best {
+            return (x, y, Some(room));
+        }
+    }
+    (fallback.0, fallback.1, room_hint)
+}
+
+enum CorpseBridgeOp {
+    SetAirborne { unit_id: u32, airborne: bool },
+    Land { unit_id: u32, x: i32, y: i32, room: Option<usize> },
+}
+
+struct LiveAreaBridgeState {
+    units: Vec<d2_mod::WorldUnitSnapshot>,
+    rooms: BTreeMap<u32, Option<usize>>,
+    map: CollisionMap,
+    ops: Vec<CorpseBridgeOp>,
+}
+
+struct LiveAreaWorldBridge {
+    inner: std::sync::Mutex<LiveAreaBridgeState>,
+}
+
+impl d2_mod::ModWorldBridge for LiveAreaWorldBridge {
+    fn query_monsters_and_corpses(&self) -> Result<Vec<d2_mod::WorldUnitSnapshot>, String> {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(st.units.clone())
+    }
+
+    fn set_corpse_airborne(&self, unit_id: u32, airborne: bool) -> Result<bool, String> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(unit) = st
+            .units
+            .iter_mut()
+            .find(|u| u.unit_id == unit_id && u.is_corpse)
+        else {
+            return Ok(false);
+        };
+        unit.airborne = airborne;
+        st.ops.push(CorpseBridgeOp::SetAirborne { unit_id, airborne });
+        Ok(true)
+    }
+
+    fn land_corpse(
+        &self,
+        unit_id: u32,
+        target_x: i32,
+        target_y: i32,
+    ) -> Result<Option<(i32, i32)>, String> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(idx) = st
+            .units
+            .iter()
+            .position(|u| u.unit_id == unit_id && u.is_corpse)
+        else {
+            return Ok(None);
+        };
+        let fallback = (st.units[idx].x, st.units[idx].y);
+        let room_hint = st.rooms.get(&unit_id).copied().flatten();
+        let (lx, ly, lroom) =
+            snap_walkable_tile(&st.map, room_hint, fallback, target_x, target_y);
+        st.units[idx].x = lx;
+        st.units[idx].y = ly;
+        st.units[idx].airborne = false;
+        st.rooms.insert(unit_id, lroom);
+        st.ops.push(CorpseBridgeOp::Land {
+            unit_id,
+            x: lx,
+            y: ly,
+            room: lroom,
+        });
+        Ok(Some((lx, ly)))
+    }
+}
+
+impl Area {
+    fn monster_rarity(&self, id: UnitId) -> u8 {
+        let mt = self.st.combat.summon.mon_type.get(&id).copied().unwrap_or(0);
+        if mt & combat::summon::montype::SUPERUNIQUE != 0 {
+            3
+        } else if mt & combat::summon::montype::UNIQUE != 0 {
+            2
+        } else if mt & combat::summon::montype::CHAMPION != 0 {
+            1
+        } else if mt & combat::summon::montype::MINION != 0 {
+            4
+        } else {
+            0
+        }
+    }
+
+    /// Snapshot all live monsters and corpses in this area for on-demand mod queries.
+    pub(crate) fn query_monsters_and_corpses(&self) -> Vec<d2_mod::WorldUnitSnapshot> {
+        self.st
+            .units
+            .iter()
+            .filter(|u| u.kind == UNIT_MONSTER)
+            .map(|u| {
+                let alive = !matches!(u.mode, mode::DEATH | mode::DEAD);
+                let is_corpse = u.mode == mode::DEAD;
+                d2_mod::WorldUnitSnapshot {
+                    unit_id: u.guid,
+                    class_id: u.class_id as u16,
+                    x: u.pos.0,
+                    y: u.pos.1,
+                    hp: if alive { (u.stat(stat::HITPOINTS) >> 8).max(0) } else { 0 },
+                    alive,
+                    is_corpse,
+                    airborne: u.airborne,
+                    rarity: self.monster_rarity(u.id),
+                }
+            })
+            .collect()
+    }
+
+    /// Mark or clear the authoritative `airborne` state on dead monster corpse `guid`.
+    pub(crate) fn set_corpse_airborne(&mut self, guid: u32, airborne: bool) -> bool {
+        if let Some(u) = self
+            .st
+            .units
+            .iter_mut()
+            .find(|u| u.kind == UNIT_MONSTER && u.guid == guid && u.mode == mode::DEAD)
+        {
+            u.airborne = airborne;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Snap `(target_x, target_y)` to the nearest walkable tile, update corpse `guid`'s
+    /// authoritative position and room, and clear `airborne = false`.
+    pub(crate) fn land_corpse(&mut self, guid: u32, target_x: i32, target_y: i32) -> Option<(i32, i32)> {
+        let idx = self
+            .st
+            .units
+            .iter()
+            .position(|u| u.kind == UNIT_MONSTER && u.guid == guid && u.mode == mode::DEAD)?;
+        let fallback = self.st.units[idx].pos;
+        let room_hint = self.st.units[idx].room.map(|r| r as usize);
+        let (lx, ly, lroom) =
+            snap_walkable_tile(&self.st.map, room_hint, fallback, target_x, target_y);
+        self.st.units[idx].pos = (lx, ly);
+        if let Some(r) = lroom {
+            self.st.units[idx].room = Some(r as u32);
+        }
+        self.st.units[idx].airborne = false;
+        Some((lx, ly))
+    }
+
+    /// Run `f` with a live, safe [`d2_mod::ModWorldBridge`] backed by this area's real collision
+    /// map (moved via `std::mem::take` and restored immediately), applying any corpse state or
+    /// landing mutations back onto `self.st.units`.
+    pub(crate) fn with_live_world_bridge<R>(
+        &mut self,
+        f: impl FnOnce(std::sync::Arc<dyn d2_mod::ModWorldBridge>) -> R,
+    ) -> R {
+        let units = self.query_monsters_and_corpses();
+        let mut rooms = BTreeMap::new();
+        for u in &self.st.units {
+            if u.kind == UNIT_MONSTER {
+                rooms.insert(u.guid, u.room.map(|r| r as usize));
+            }
+        }
+        let map = std::mem::take(&mut self.st.map);
+        let bridge = std::sync::Arc::new(LiveAreaWorldBridge {
+            inner: std::sync::Mutex::new(LiveAreaBridgeState {
+                units,
+                rooms,
+                map,
+                ops: Vec::new(),
+            }),
+        });
+        let bridge_dyn: std::sync::Arc<dyn d2_mod::ModWorldBridge> = bridge.clone();
+        let res = f(bridge_dyn);
+        let mut st = bridge.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.st.map = std::mem::take(&mut st.map);
+        let ops = std::mem::take(&mut st.ops);
+        drop(st);
+        for op in ops {
+            match op {
+                CorpseBridgeOp::SetAirborne { unit_id, airborne } => {
+                    let _ = self.set_corpse_airborne(unit_id, airborne);
+                }
+                CorpseBridgeOp::Land { unit_id, x, y, room } => {
+                    if let Some(u) = self
+                        .st
+                        .units
+                        .iter_mut()
+                        .find(|u| u.kind == UNIT_MONSTER && u.guid == unit_id && u.mode == mode::DEAD)
+                    {
+                        u.pos = (x, y);
+                        if let Some(r) = room {
+                            u.room = Some(r as u32);
+                        }
+                        u.airborne = false;
+                    }
+                }
+            }
+        }
+        res
     }
 }
 
@@ -7841,4 +8086,69 @@ impl DefenseHost for ObjectDamageHost<'_, '_> {
         100
     }
     fn dispatch_unit_events(&mut self, _kind: u32, _defender: UnitId, _attacker: UnitId, _damage: &mut Damage) {}
+}
+
+#[cfg(test)]
+mod corpse_airborne_tests {
+    use super::*;
+    use crate::egress::frame::Game;
+
+    #[test]
+    fn airborne_corpse_is_untargetable_and_lands_on_nearest_walkable_tile() {
+        let mut rules = crate::monster::live_tests::fixture_rules();
+        rules.class.flags2 |= 1 << 7; // M2_CORPSE_SEL
+        let mut game = Game::default();
+        let mut grid = crate::path::RoomGrid::new(0, 0, 40, 40, false);
+        // Mark tile (25, 25) as solid wall (0x0005), leaving neighbors walkable.
+        let wall_idx = ((25 - grid.y0) * grid.width + (25 - grid.x0)) as usize;
+        grid.cells[wall_idx] = 0x0005;
+        let mut map = CollisionMap::default();
+        map.rooms.push(grid);
+        let spawn = SpawnSpec {
+            guid: 500,
+            x: 10,
+            y: 10,
+            seed: (1, 2),
+            room: 0,
+            class: None,
+            creation_level: None,
+        };
+        let mut area = Area::with_map(rules, Vec::new(), &game, &[], &[spawn], MonsterRegion::default(), map);
+        // Kill the monster cleanly into DEAD corpse mode.
+        let uid = area.st.units.iter().position(|u| u.guid == 500).unwrap() as UnitId;
+        area.st.units[uid as usize].mode = mode::DEAD;
+        area.st.units[uid as usize].set(stat::HITPOINTS, 0);
+
+        // Grounded corpse is selectable and consumable.
+        let (sel_before, cons_before) = area.with_game_ctx(Some(&mut game), |ctx| {
+            (ctx.is_selectable_corpse(uid), ctx.corpse_consumable(uid, false))
+        });
+        assert!(sel_before);
+        assert!(cons_before);
+
+        // Snapshot reports dead grounded corpse.
+        let snap = area.query_monsters_and_corpses();
+        assert_eq!(snap.len(), 1);
+        assert_eq!((snap[0].unit_id, snap[0].x, snap[0].y, snap[0].is_corpse, snap[0].airborne), (500, 10, 10, true, false));
+
+        // Mark airborne -> corpse becomes completely untargetable by all corpse skills.
+        assert!(area.set_corpse_airborne(500, true));
+        let (sel_air, cons_air) = area.with_game_ctx(Some(&mut game), |ctx| {
+            (ctx.is_selectable_corpse(uid), ctx.corpse_consumable(uid, false))
+        });
+        assert!(!sel_air);
+        assert!(!cons_air);
+
+        // Land onto wall tile (25, 25) -> snaps to adjacent walkable tile, clears airborne, re-enables skills at new pos.
+        let landed = area.land_corpse(500, 25, 25).expect("corpse landed");
+        assert_ne!(landed, (25, 25), "must not land on wall tile");
+        assert!((landed.0 - 25).abs().max((landed.1 - 25).abs()) == 1, "snaps to nearest walkable neighbor: {landed:?}");
+        assert_eq!(area.st.units[uid as usize].pos, landed);
+        assert!(!area.st.units[uid as usize].airborne);
+        let (sel_after, cons_after) = area.with_game_ctx(Some(&mut game), |ctx| {
+            (ctx.is_selectable_corpse(uid), ctx.corpse_consumable(uid, false))
+        });
+        assert!(sel_after);
+        assert!(cons_after);
+    }
 }

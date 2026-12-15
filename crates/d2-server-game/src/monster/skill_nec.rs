@@ -158,7 +158,7 @@ impl Ctx<'_> {
     /// Optionally accept monsters still dying.
     pub(crate) fn corpse_consumable(&self, unit: UnitId, check_dead: bool) -> bool {
         let u = self.u(unit);
-        if u.kind != UNIT_MONSTER || self.st.combat.summon.freed.contains(&unit) {
+        if u.kind != UNIT_MONSTER || u.airborne || self.st.combat.summon.freed.contains(&unit) {
             return false;
         }
         if !(u.mode == mode::DEAD || (check_dead && u.mode == mode::DEATH)) || self.has_udead_state(unit) {

@@ -369,6 +369,8 @@ fn server_gameplay_hooks_compose_rust_and_wasm_and_support_cancel() {
         caster_kind: 0,
         skill_id: 36,
         skill_level: 5,
+        caster_x: 100,
+        caster_y: 100,
     };
     let report = hooks.dispatch::<ServerSkillCast>(&mut cast_payload);
     assert!(!report.cancelled && cast_payload.skill_level == 7);
@@ -473,8 +475,19 @@ fn server_mods_skips_client_only_mods_negotiates_and_routes_mod_messages_over_tc
     use d2_server::session::{ApplicationLoad, JoinTicket};
     use d2_server::transport::Compression;
 
-    // 1. Shared mods directory with client-only ragdoll-physics + shader mod + server table mod.
+    // 1. Shared mods directory with unregistered client-only builtin + shader mod + server table mod + built-in ragdoll-physics companion.
     let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("camera-zoom")).unwrap();
+    fs::write(
+        dir.path().join("camera-zoom/mod.toml"),
+        r#"
+id = "camera-zoom"
+name = "Camera Zoom"
+version = "1.0.0"
+builtin_plugin = "camera-zoom"
+"#,
+    )
+    .unwrap();
     fs::create_dir_all(dir.path().join("ragdoll-physics")).unwrap();
     fs::write(
         dir.path().join("ragdoll-physics/mod.toml"),
@@ -482,6 +495,7 @@ fn server_mods_skips_client_only_mods_negotiates_and_routes_mod_messages_over_tc
 id = "ragdoll-physics"
 name = "Ragdoll Physics"
 version = "1.0.0"
+required = false
 builtin_plugin = "ragdoll-physics"
 "#,
     )
@@ -525,13 +539,15 @@ number = 1
             .unwrap()
             .expect("mods loaded");
         let manifest = active_mod_manifest();
-        assert_eq!(manifest.mods.len(), 1, "client-only mods skipped: {manifest:?}");
-        assert_eq!(manifest.mods[0].mod_id, "balance-mod");
-        assert_eq!(manifest.mods[0].min_version, "2.0.0");
-        assert!(manifest.mods[0].required);
-        assert_eq!(manifest.mods[0].channel_id, 1);
-        assert_eq!(channel_for_mod("balance-mod"), Some(1));
-        assert_eq!(mod_for_channel(1).as_deref(), Some("balance-mod"));
+        assert_eq!(manifest.mods.len(), 2, "client-only mods skipped; balance-mod + ragdoll-physics active: {manifest:?}");
+        let balance = manifest.mods.iter().find(|m| m.mod_id == "balance-mod").unwrap();
+        assert_eq!(balance.min_version, "2.0.0");
+        assert!(balance.required);
+        let ragdoll = manifest.mods.iter().find(|m| m.mod_id == "ragdoll-physics").unwrap();
+        assert!(!ragdoll.required);
+        assert_ne!(balance.channel_id, ragdoll.channel_id);
+        assert_eq!(channel_for_mod("balance-mod"), Some(balance.channel_id));
+        assert_eq!(mod_for_channel(ragdoll.channel_id).as_deref(), Some("ragdoll-physics"));
         drop(server_mods);
     }
     assert!(active_mod_manifest().mods.is_empty(), "Drop clears active mod manifest");
@@ -779,4 +795,329 @@ number = 1
 
     stop.request_stop();
     server_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn on_demand_decoded_packet_hooks_block_mutate_and_inject_over_tcp() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use d2_gs::d2gs::Position;
+    use d2_gs::d2gs_compression::Inbound;
+    use d2_gs::d2gs_messages::{c2s, s2c, ClientMessage, ServerMessage};
+    use d2_gs::d2r::{self, ClientModEntry, Profile, ALL_CAPABILITIES};
+    use d2_gs::movement::MoveCommand;
+    use d2_gs::skill_casts::CastPacket;
+    use d2_mod::{
+        ModManager, ModNetTarget, ModPlugin, OpcodeMask, PacketDirection, PacketVerdict,
+        PluginMetadata,
+    };
+    use d2_server::host::StopHandle;
+    use d2_server::mods::{
+        has_c2s_packet_hook, has_s2c_packet_hook, with_packet_injections, ServerMods,
+    };
+    use d2_server::multi_peer::{
+        self, AuthorizedPeer, ConnectionId, MultiPeerApplication, OpenClaim, OpenLogon, Peer,
+        PeerIdentity, PeerInput, PeerReply,
+    };
+    use d2_server::session::{ApplicationLoad, JoinTicket};
+    use d2_server::transport::Compression;
+
+    struct PacketFilterMod {
+        meta: PluginMetadata,
+    }
+    impl ModPlugin for PacketFilterMod {
+        fn metadata(&self) -> PluginMetadata {
+            self.meta.clone()
+        }
+        fn on_enable(&mut self, _ctx: &mut ModContext) -> d2_mod::ModResult<()> {
+            Ok(())
+        }
+        fn subscribed_c2s_opcodes(&self) -> OpcodeMask {
+            OpcodeMask::from_opcodes(&[0x01, 0x03])
+        }
+        fn subscribed_s2c_opcodes(&self) -> OpcodeMask {
+            OpcodeMask::from_opcodes(&[0x0C, 0x11])
+        }
+        fn on_packet(
+            &mut self,
+            _ctx: &mut ModContext,
+            dir: PacketDirection,
+            _peer_id: u32,
+            opcode: u8,
+            packet: &mut serde_json::Value,
+        ) -> d2_mod::ModResult<PacketVerdict> {
+            match (dir, opcode) {
+                // Mutate C2S 0x01 Walk coordinates to (333, 444).
+                (PacketDirection::C2S, 0x01) => {
+                    packet["Move"]["Walk"]["x"] = serde_json::json!(333);
+                    packet["Move"]["Walk"]["y"] = serde_json::json!(444);
+                    Ok(PacketVerdict::Modify)
+                }
+                // Block C2S 0x03 Run completely.
+                (PacketDirection::C2S, 0x03) => Ok(PacketVerdict::Block),
+                // Mutate S2C 0x0C UnitHit life from 64 -> 17.
+                (PacketDirection::S2C, 0x0C) => {
+                    packet["Cast"]["UnitHit"]["life"] = serde_json::json!(17);
+                    Ok(PacketVerdict::Modify)
+                }
+                // Block S2C 0x11 Overlay completely.
+                (PacketDirection::S2C, 0x11) => Ok(PacketVerdict::Block),
+                _ => Ok(PacketVerdict::Allow),
+            }
+        }
+    }
+
+    let hooks = Arc::clone(d2_mod::global_hooks());
+    let mut manager = ModManager::new(hooks);
+    let mut meta = PluginMetadata::new("pkt-filter", "Packet Filter", "1.0.0");
+    meta.min_version = "1.0.0".into();
+    meta.required = false;
+    manager
+        .register_plugin(Box::new(PacketFilterMod { meta }))
+        .unwrap();
+    manager.enable_all().unwrap();
+    let _guard = ServerMods::from_enabled_manager(manager).unwrap();
+
+    // Verify 256-bit masks: only subscribed opcodes are set; everything else is 0.
+    assert!(has_c2s_packet_hook(0x01));
+    assert!(has_c2s_packet_hook(0x03));
+    assert!(!has_c2s_packet_hook(0x05));
+    assert!(has_s2c_packet_hook(0x0C));
+    assert!(has_s2c_packet_hook(0x11));
+    assert!(!has_s2c_packet_hook(0x15));
+
+    let observed_c2s: Arc<Mutex<Vec<ClientMessage>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_ref = Arc::clone(&observed_c2s);
+
+    struct PacketApp {
+        profile: Profile,
+        observed: Arc<Mutex<Vec<ClientMessage>>>,
+        injected: std::collections::BTreeMap<Peer, Vec<Vec<u8>>>,
+    }
+    impl MultiPeerApplication for PacketApp {
+        fn open_d2r_profile(&self) -> Option<Profile> {
+            Some(self.profile)
+        }
+        fn game_flags(&self, _peer: Peer) -> s2c::GameFlags {
+            s2c::GameFlags::default()
+        }
+        fn save(&mut self, _peer: Peer) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn claim_open(
+            &mut self,
+            _connection: ConnectionId,
+            _logon: &OpenLogon,
+            available: &[PeerIdentity],
+        ) -> std::io::Result<OpenClaim> {
+            let ticket = JoinTicket::new(0, 1, "PktTester")?;
+            Ok(OpenClaim::Accepted(AuthorizedPeer {
+                identity: available[0],
+                ticket,
+            }))
+        }
+        fn receive_d2r_upload(&mut self, _peer: Peer, _save: &[u8]) -> std::io::Result<bool> {
+            Ok(true)
+        }
+        fn load(&mut self, _peer: Peer) -> std::io::Result<ApplicationLoad> {
+            Ok(ApplicationLoad::Ready(vec![ServerMessage::LoadComplete(
+                s2c::LoadComplete {},
+            )]))
+        }
+        fn advance(&mut self, _frame: u32, inputs: &[PeerInput]) -> std::io::Result<Vec<PeerReply>> {
+            let mut replies = Vec::new();
+            for input in inputs {
+                self.observed.lock().unwrap().push(input.message.clone());
+                if matches!(input.message, ClientMessage::Move(MoveCommand::Walk(_))) {
+                    // Emit 0x11 Overlay (will be BLOCKED) + 0x0C UnitHit life=64 (will be MUTATED to 17).
+                    replies.push(PeerReply {
+                        to: input.peer.connection,
+                        message: ServerMessage::Cast(CastPacket::Overlay {
+                            unit_type: 1,
+                            unit_id: 9,
+                            overlay: 5,
+                        }),
+                    });
+                    replies.push(PeerReply {
+                        to: input.peer.connection,
+                        message: ServerMessage::Cast(CastPacket::UnitHit {
+                            unit_type: 1,
+                            unit_id: 9,
+                            message: 6,
+                            hit_class: 1,
+                            life: 64,
+                        }),
+                    });
+                    // Also test outbound send_packet injection (bypasses S2C hooks, keeps life=99).
+                    let mut pkt_queue = Vec::new();
+                    with_packet_injections(&mut pkt_queue, || {
+                        let injected_msg = ServerMessage::Cast(CastPacket::UnitHit {
+                            unit_type: 1,
+                            unit_id: 77,
+                            message: 6,
+                            hit_class: 2,
+                            life: 99,
+                        });
+                        let json = d2_gs::mod_packets::encode_s2c_json(&injected_msg).unwrap();
+                        let bytes = serde_json::to_vec(&json).unwrap();
+                        d2_server::mods::enqueue_active_packet_injection(
+                            ModNetTarget::Player(1),
+                            0x0C,
+                            &bytes,
+                        )
+                        .unwrap();
+                    });
+                    for inj in pkt_queue {
+                        let val: serde_json::Value =
+                            serde_json::from_slice(&inj.packet_json).unwrap();
+                        let (_, raw) =
+                            d2_gs::mod_packets::encode_s2c_bytes_from_json(&val).unwrap();
+                        self.injected.entry(input.peer).or_default().push(raw);
+                    }
+                }
+            }
+            Ok(replies)
+        }
+        fn take_injected_packets(&mut self, peer: Peer) -> Vec<Vec<u8>> {
+            self.injected.remove(&peer).unwrap_or_default()
+        }
+    }
+
+    let profile = Profile::new(95032, ALL_CAPABILITIES);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = StopHandle::default();
+    let server_stop = stop.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        let mut app = PacketApp {
+            profile,
+            observed: observed_ref,
+            injected: std::collections::BTreeMap::new(),
+        };
+        multi_peer::run_open(
+            listener,
+            Compression::Huffman,
+            &[PeerIdentity(1)],
+            &mut app,
+            &server_stop,
+        )
+    });
+
+    let mut tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let _ = d2r::negotiate_client_with_mods(
+        &mut tcp,
+        profile,
+        &[ClientModEntry {
+            mod_id: "pkt-filter".into(),
+            version: "1.0.0".into(),
+        }],
+    )
+    .unwrap();
+
+    let mut stream = Inbound::new(tcp);
+    let mut greeting = [0u8; 2];
+    stream.read_exact(&mut greeting).unwrap();
+    stream.apply_compression_info(&greeting, &mut Vec::new());
+
+    let read_next_s2c = |s: &mut Inbound<TcpStream>| -> Vec<u8> {
+        let mut buf = Vec::new();
+        loop {
+            let mut b = [0u8; 1];
+            s.read_exact(&mut b).unwrap();
+            buf.push(b[0]);
+            if matches!(
+                d2_gs::d2gs_messages::s2c_frame_len(&buf),
+                d2_gs::d2gs_messages::FrameLen::Complete(n) if n == buf.len()
+            ) {
+                return buf;
+            }
+        }
+    };
+
+    let join = c2s::JoinGame {
+        token: 0,
+        game_id: 1,
+        client_name: b"PktTester\0\0\0\0\0\0\0".to_vec(),
+        ..Default::default()
+    };
+    stream.write_all(&ClientMessage::JoinGame(join).encode()).unwrap();
+    loop {
+        if read_next_s2c(&mut stream)[0] == 0x02 {
+            break;
+        }
+    }
+    let upload = c2s::SaveUpload {
+        save_size: 4,
+        data: vec![1, 2, 3, 4],
+        pad_trailer: 0,
+    };
+    stream.write_all(&ClientMessage::SaveUpload(upload).encode()).unwrap();
+    stream.write_all(&ClientMessage::JoinAct(c2s::JoinAct {}).encode()).unwrap();
+    stream.flush().unwrap();
+    loop {
+        if read_next_s2c(&mut stream)[0] == 0x04 {
+            break;
+        }
+    }
+
+    // Send C2S 0x03 Run (BLOCKED) followed by C2S 0x01 Walk(100, 200) (MUTATED to (333, 444)).
+    stream
+        .write_all(&ClientMessage::Move(MoveCommand::Run(Position { x: 10, y: 20 })).encode())
+        .unwrap();
+    stream
+        .write_all(&ClientMessage::Move(MoveCommand::Walk(Position { x: 100, y: 200 })).encode())
+        .unwrap();
+    stream.flush().unwrap();
+
+    // First S2C packet received MUST be the mutated 0x0C UnitHit (life=17) because 0x11 Overlay was BLOCKED!
+    let first = ServerMessage::decode(&read_next_s2c(&mut stream)).unwrap();
+    assert_eq!(
+        first,
+        ServerMessage::Cast(CastPacket::UnitHit {
+            unit_type: 1,
+            unit_id: 9,
+            message: 6,
+            hit_class: 1,
+            life: 17,
+        })
+    );
+
+    // Second S2C packet received MUST be the injected 0x0C UnitHit (unit_id=77, life=99)!
+    let second = ServerMessage::decode(&read_next_s2c(&mut stream)).unwrap();
+    assert_eq!(
+        second,
+        ServerMessage::Cast(CastPacket::UnitHit {
+            unit_type: 1,
+            unit_id: 77,
+            message: 6,
+            hit_class: 2,
+            life: 99,
+        })
+    );
+
+    drop(stream);
+    stop.request_stop();
+    server_thread.join().unwrap().unwrap();
+
+    // Server observed ONLY the mutated Walk(333, 444); blocked Run never reached advance().
+    let seen = observed_c2s.lock().unwrap();
+    assert!(
+        seen.iter()
+            .all(|m| !matches!(m, ClientMessage::Move(MoveCommand::Run(_)))),
+        "blocked C2S 0x03 Run leaked into advance: {seen:?}"
+    );
+    assert!(
+        seen.contains(&ClientMessage::Move(MoveCommand::Walk(Position {
+            x: 333,
+            y: 444,
+        }))),
+        "mutated C2S 0x01 Walk not observed: {seen:?}"
+    );
 }

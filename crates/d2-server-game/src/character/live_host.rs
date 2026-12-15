@@ -202,6 +202,18 @@ impl MultiPeerApplication for LiveCharacters {
             .map_or_else(Vec::new, |world| world.take_mod_messages(peer))
     }
 
+    fn take_injected_packets(&mut self, peer: Peer) -> Vec<Vec<u8>> {
+        self.world
+            .as_mut()
+            .map_or_else(Vec::new, |world| world.take_injected_packets(peer))
+    }
+
+    fn peer_unit_id(&self, peer: Peer) -> u32 {
+        self.world
+            .as_ref()
+            .map_or(u32::from(peer.identity.0), |world| world.peer_unit_id(peer))
+    }
+
     fn advance(&mut self, _: u32, inputs: &[PeerInput]) -> io::Result<Vec<PeerReply>> {
         for input in inputs {
             self.seat_mut(input.peer)?.apply_command(&input.message);

@@ -71,6 +71,9 @@ pub(super) enum Frame {
     /// Outbound `0xEC` mod-channel frames (may exceed 512 bytes and are chunked cleanly over
     /// consecutive Huffman frames without interleaving).
     ModMessage(Vec<Vec<u8>>),
+    /// Outbound D2GS packets injected by mods via `send_packet` (encoded via `d2-gs`, bypassing
+    /// S2C interception to prevent self-recursion).
+    InjectedPackets(Vec<Vec<u8>>),
 }
 
 impl Frame {
@@ -93,6 +96,11 @@ impl Frame {
                         bytes.first() == Some(&d2_gs::d2r::MOD_MESSAGE)
                             && matches!(d2_gs::d2r::frame_len(bytes), Ok(Some(n)) if n == bytes.len())
                     })
+            }
+            Self::InjectedPackets(batch) => {
+                !batch.is_empty()
+                    && batch.len() <= 256
+                    && batch.iter().all(|bytes| !bytes.is_empty() && bytes.len() <= PACKET_BYTES)
             }
             Self::D2rSave(parts) => {
                 let Some(first) = parts.first() else {
@@ -353,6 +361,7 @@ impl Job {
                     .sum(),
                 Frame::Stash(batch) => batch.iter().map(Vec::len).sum(),
                 Frame::ModMessage(batch) => batch.iter().map(Vec::len).sum(),
+                Frame::InjectedPackets(batch) => batch.iter().map(Vec::len).sum(),
                 Frame::Group(_) => 0,
             })
             .sum()
@@ -441,6 +450,15 @@ impl PeerIo<'_> {
             completion: Completion::Ordinary,
             flushed: false,
         }))
+    }
+
+    pub(super) fn send_injected_packets(&self, batch: Vec<Vec<u8>>) -> bool {
+        batch.is_empty()
+            || self.queue(Job {
+                frames: vec![Frame::InjectedPackets(batch)],
+                completion: Completion::Ordinary,
+                flushed: false,
+            })
     }
 
     pub fn readiness_written(&self) -> bool {
@@ -890,7 +908,69 @@ fn run_io<const NONBLOCKING_READS: bool>(
                     completed = false;
                     break;
                 }
+                let s2c_hooks = crate::mods::has_any_s2c_packet_hooks();
                 let written = match frame {
+                    Frame::Packet(packet) if s2c_hooks && crate::mods::has_s2c_packet_hook(packet.opcode()) => {
+                        let filtered = crate::mods::filter_s2c_packet_group(0, packet.encode());
+                        if filtered.is_empty() {
+                            true
+                        } else if flushed {
+                            let mut ok = true;
+                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                                if !connection.send_queued_group_when_accepted(chunk.to_vec(), &state.refused, &mut give_up)? {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            ok
+                        } else {
+                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                                connection.send_queued_group(chunk.to_vec(), deadline)?;
+                            }
+                            true
+                        }
+                    }
+                    Frame::Group(packets) if s2c_hooks => {
+                        let raw: Vec<u8> = packets.iter().flat_map(ServerMessage::encode).collect();
+                        let filtered = crate::mods::filter_s2c_packet_group(0, raw);
+                        if filtered.is_empty() {
+                            true
+                        } else if flushed {
+                            let mut ok = true;
+                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                                if !connection.send_queued_group_when_accepted(chunk.to_vec(), &state.refused, &mut give_up)? {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            ok
+                        } else {
+                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                                connection.send_queued_group(chunk.to_vec(), deadline)?;
+                            }
+                            true
+                        }
+                    }
+                    Frame::QueuedGroup(bytes) if s2c_hooks => {
+                        let filtered = crate::mods::filter_s2c_packet_group(0, bytes);
+                        if filtered.is_empty() {
+                            true
+                        } else if flushed {
+                            let mut ok = true;
+                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                                if !connection.send_queued_group_when_accepted(chunk.to_vec(), &state.refused, &mut give_up)? {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            ok
+                        } else {
+                            for chunk in filtered.chunks(QUEUED_PACKET_BYTES) {
+                                connection.send_queued_group(chunk.to_vec(), deadline)?;
+                            }
+                            true
+                        }
+                    }
                     Frame::Packet(packet) if flushed => {
                         connection.send_when_accepted(&packet, &state.refused, &mut give_up)?
                     }
@@ -922,7 +1002,7 @@ fn run_io<const NONBLOCKING_READS: bool>(
                         }
                         true
                     }
-                    Frame::ModMessage(batch) => {
+                    Frame::ModMessage(batch) | Frame::InjectedPackets(batch) => {
                         for bytes in batch {
                             for chunk in bytes.chunks(QUEUED_PACKET_BYTES) {
                                 if state.closed.load(Ordering::Relaxed) {
