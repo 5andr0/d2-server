@@ -96,6 +96,9 @@ pub struct DataRoot {
     /// In the `d2r` layout, convert data of a build the compatibility rules were not checked
     /// against, with a warning in the report. The legacy layout does not use it.
     pub unverified_build: bool,
+    /// In native D2R mode, read the Classic/Expansion (`data/global/excel/base/`) table bank
+    /// instead of the top-level Reign of the Warlock bank (`data/global/excel/`).
+    pub native_base: bool,
 }
 
 impl DataRoot {
@@ -105,6 +108,7 @@ impl DataRoot {
             dir: dir.into(),
             mod_dir: None,
             unverified_build: false,
+            native_base: false,
         }
     }
 
@@ -116,8 +120,31 @@ impl DataRoot {
         Self::new(DataKind::D2rNative, dir)
     }
 
+    pub fn native_d2r_base(dir: impl Into<PathBuf>) -> Self {
+        Self::native_d2r(dir).with_native_base(true)
+    }
+
     pub fn is_native_d2r(&self) -> bool {
         self.kind == DataKind::D2rNative
+    }
+
+    pub fn is_native_base(&self) -> bool {
+        self.kind == DataKind::D2rNative && self.native_base
+    }
+
+    pub fn with_native_base(mut self, native_base: bool) -> Self {
+        self.native_base = self.kind == DataKind::D2rNative && native_base;
+        self
+    }
+
+    /// Select the table bank matching a native v105 edition (`1` Classic and `2` Expansion use
+    /// `excel/base/`; `3` Reign of the Warlock uses top-level `excel/`). Non-native roots are unchanged.
+    pub fn for_native_edition(&self, edition: u8) -> Self {
+        if self.is_native_d2r() {
+            self.clone().with_native_base(edition != 3)
+        } else {
+            self.clone()
+        }
     }
 
     pub fn with_mod_dir(mut self, mod_dir: Option<PathBuf>) -> Self {
@@ -150,6 +177,7 @@ impl DataRoot {
         if let Some(mod_dir) = &self.mod_dir {
             source = source.with_mod_dir(mod_dir)?;
         }
+        source.native_base = self.is_native_base();
         source.shared = shared;
         source.data_build()?;
         Ok(source)
@@ -300,6 +328,8 @@ pub struct DataSource {
     rules: &'static Rules,
     /// Convert data of a build the rules were not checked against.
     unverified_build: bool,
+    /// In native D2R mode, read Excel tables from `data/global/excel/base/`.
+    native_base: bool,
     later: LaterFiles,
     /// The compiled tables, once built.
     compiled: Option<Arc<CompiledTables>>,
@@ -369,6 +399,11 @@ impl DataSource {
         DataRoot::native_d2r(root).open(true)
     }
 
+    /// Open native D2R storage or loose files against the Classic/Expansion (`excel/base/`) bank.
+    pub fn open_native_d2r_base(root: &Path) -> Result<Self, ArchiveError> {
+        DataRoot::native_d2r_base(root).open(true)
+    }
+
     pub fn from_store(kind: DataKind, store: Box<dyn MemberStore>) -> Self {
         Self {
             kind,
@@ -376,6 +411,7 @@ impl DataSource {
             mods: None,
             rules: &d2_compat::LATER_BUILD,
             unverified_build: false,
+            native_base: false,
             later: LaterFiles::default(),
             compiled: None,
             shared: None,
@@ -424,6 +460,10 @@ impl DataSource {
 
     pub fn is_native_d2r(&self) -> bool {
         self.kind == DataKind::D2rNative
+    }
+
+    pub fn is_native_base(&self) -> bool {
+        self.kind == DataKind::D2rNative && self.native_base
     }
 
     /// The build the later build's data names (`data/global/dataversionbuild.txt`); `None`
@@ -557,17 +597,20 @@ impl DataSource {
             });
             return converted.map(|found| bounded(member, found, max_decoded_bytes)).transpose();
         }
-        let found = if is_text_table(member)
+        let base_member = self.is_native_base().then(|| map_native_base_member(member)).flatten();
+        let store_member = base_member.as_deref().unwrap_or(member);
+        let found = if is_text_table(store_member)
             && let Some(mods) = &mut self.mods
-            && let Some(found) = mods.read_bounded(member, max_decoded_bytes)?
+            && let Some(found) = mods.read_bounded(store_member, max_decoded_bytes)?
         {
             Some(found)
         } else {
-            self.store.read_bounded(member, max_decoded_bytes)?
+            self.store.read_bounded(store_member, max_decoded_bytes)?
         };
         found
             .map(|mut found| {
-                let (bytes, modified) = crate::mods::apply_table_and_asset_hooks(member, found.bytes, is_text_table(member));
+                let (bytes, modified) =
+                    crate::mods::apply_table_and_asset_hooks(store_member, found.bytes, is_text_table(store_member));
                 found.bytes = bytes;
                 if modified {
                     found.archive = format!("{MOD_ORIGIN}:hooks");
@@ -1095,6 +1138,19 @@ fn is_excel_member(member: &str, wanted: &str) -> bool {
             component.is_some_and(|component| component.eq_ignore_ascii_case(expected))
         })
         && components.next().is_none()
+}
+
+/// Rewrite a top-level `data/global/excel/<file>` path to `data\global\excel\base\<file>` for
+/// Classic/Expansion native D2R sessions. Nested paths (including `base/...`) stay unchanged.
+fn map_native_base_member(member: &str) -> Option<String> {
+    let normalized = member.replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    let rest = lower.strip_prefix("data/global/excel/")?;
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    let start = normalized.len() - rest.len();
+    Some(format!(r"data\global\excel\base\{}", &normalized[start..]))
 }
 
 /// `table`, refused when it exceeds `max_decoded_bytes`.

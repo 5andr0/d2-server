@@ -903,6 +903,7 @@ fn hosted_game_ends_with_its_last_player() {
         difficulty: 0,
         expansion: true,
         hardcore: false,
+        edition: 3,
         terror_zones: false,
         terror_creator: None,
     };

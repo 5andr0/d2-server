@@ -1405,6 +1405,7 @@ fn parse_tcpip_config(
     let mut game_seed = None;
     let mut game_name: Option<String> = None;
     let mut difficulty = None;
+    let mut edition = None;
     let mut terror_zones = None;
     let mut hardcore = false;
     let mut classic = false;
@@ -1481,6 +1482,17 @@ fn parse_tcpip_config(
                     _ => return Err("--difficulty requires normal, nightmare or hell".into()),
                 });
             }
+            Some("--edition") => {
+                if edition.is_some() {
+                    return Err("--edition may only be specified once".into());
+                }
+                edition = Some(match text()? {
+                    "1" | "classic" => 1,
+                    "2" | "expansion" => 2,
+                    "3" | "rotw" => 3,
+                    _ => return Err("--edition requires 1/classic, 2/expansion or 3/rotw".into()),
+                });
+            }
             Some("--terror-zones") => {
                 if terror_zones.is_some() {
                     return Err("--terror-zones may only be specified once".into());
@@ -1494,18 +1506,33 @@ fn parse_tcpip_config(
             _ => return Err(format!("invalid serve-tcpip option {arg:?}").into()),
         }
     }
-    if data.native && classic {
-        return Err("--d2r cannot be combined with --classic".into());
+    if edition.is_some() && (!data.native || game_name.is_none()) {
+        return Err("--edition requires --d2r and --game-name".into());
+    }
+    if matches!(edition, Some(2 | 3)) && classic {
+        return Err("--edition 2/3 cannot be combined with --classic".into());
     }
     if terror_zones.is_some() && (!data.native || game_name.is_none()) {
         return Err("--terror-zones requires --d2r and --game-name".into());
     }
+    let resolved_edition = if data.native {
+        edition.unwrap_or(if classic { 1 } else { 3 })
+    } else if classic {
+        1
+    } else {
+        3
+    };
+    if data.shared_stash && resolved_edition == 1 {
+        return Err("--shared-stash cannot be combined with --classic or --edition 1".into());
+    }
+    let expansion = if data.native { resolved_edition != 1 } else { !classic };
     let hosted = match game_name {
         Some(name) => Some(tcpip::HostedGame {
             name: name.into_bytes(),
             difficulty: difficulty.unwrap_or(0),
-            expansion: !classic,
+            expansion,
             hardcore,
+            edition: resolved_edition,
             terror_zones: terror_zones.unwrap_or(true),
             terror_creator: None,
         }),

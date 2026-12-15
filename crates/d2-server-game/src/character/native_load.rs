@@ -46,15 +46,16 @@ impl NativeTables {
         }
         // The text reader indexes implicit stat IDs by row. The gameplay table supplies
         // explicit IDs, signedness and change tracking for the same ordinals.
-        let save = TxtSaveTables::from_d2r(
-            &read_excel(archives, "itemstatcost.txt")?,
-            &read_excel(archives, "itemtypes.txt")?,
-            [
-                &read_excel(archives, "weapons.txt")?,
-                &read_excel(archives, "armor.txt")?,
-                &read_excel(archives, "misc.txt")?,
-            ],
-        )
+        let isc = read_excel(archives, "itemstatcost.txt")?;
+        let types = read_excel(archives, "itemtypes.txt")?;
+        let weapons = read_excel(archives, "weapons.txt")?;
+        let armor = read_excel(archives, "armor.txt")?;
+        let misc = read_excel(archives, "misc.txt")?;
+        let save = if archives.is_native_base() {
+            TxtSaveTables::from_d2r_base(&isc, &types, [&weapons, &armor, &misc])
+        } else {
+            TxtSaveTables::from_d2r(&isc, &types, [&weapons, &armor, &misc])
+        }
         .map_err(|detail| io::Error::new(io::ErrorKind::InvalidData, detail))?;
         let stat_cost = stat_cost_bin::read(archives)?;
         let schema = SavedStatSchema::from_table(&stat_cost)?;
@@ -91,8 +92,12 @@ impl NativeTables {
         let save = D2rSave::parse_native(bytes, self.save_tables()).map_err(|_| invalid())?;
         let header = &save.head.header;
         let name = save.name();
-        if save.game_version() != game_version::WARLOCK
-            || !save.expansion()
+        let edition = save.game_version();
+        let valid_edition = matches!(edition, game_version::CLASSIC | game_version::EXPANSION | game_version::WARLOCK);
+        if !valid_edition
+            || save.expansion() != (edition != game_version::CLASSIC)
+            || (save.class() == 7 && edition != game_version::WARLOCK)
+            || (save.class() > 4 && edition == game_version::CLASSIC)
             || header.status & NEW_CHARACTER_STATUS != 0
             || !super::native_starter::valid_name(&name)
             || header.preview_name[name.len()..].iter().any(|&b| b != 0)
@@ -183,7 +188,10 @@ fn check_game<'a>(save: &'a D2rSave, game: &UploadGameSpec<'_>, edition: u8) -> 
             code::EXPANSION_IN_CLASSIC
         });
     }
-    if save.game_version() != edition || (save.class() == 7 && edition != game_version::WARLOCK) {
+    if save.game_version() != edition
+        || (save.class() == 7 && edition != game_version::WARLOCK)
+        || (save.class() > 4 && edition == game_version::CLASSIC)
+    {
         return Err(code::VERSION_MISMATCH);
     }
     let ladder = header.status & LADDER_STATUS != 0;

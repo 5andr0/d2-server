@@ -42,6 +42,7 @@ enum Gate {
 }
 
 pub(super) struct Rotation {
+    edition: &'static str,
     calendar: Option<Calendar>,
     gate: Gate,
     // A late join replays exactly the same levels even if the reference has leveled or left.
@@ -81,9 +82,10 @@ impl Rotation {
         if !root.is_native_d2r() || !expansion {
             return Ok(None);
         }
+        let edition = if root.is_native_base() { "expansion" } else { "rotw" };
         let gate = if calendar.is_some() { Gate::Waiting(None) } else { Gate::Locked };
         let packet = Selection { zone: None, level: 0 }.encode()?;
-        Ok(Some(Self { calendar, gate, packet }))
+        Ok(Some(Self { edition, calendar, gate, packet }))
     }
 
     fn configure(&mut self, enabled: bool, creator: Option<ConnectionId>) {
@@ -152,14 +154,14 @@ impl Rotation {
         // eligible seat leave the whole slot clear, even if someone joins later.
         // Registration records accepted logins. Sockets can connect earlier
         // and save uploads can finish in a different order.
-        if let Some(zone) = calendar.active(now, "rotw", difficulty, ladder)
+        if let Some(zone) = calendar.active(now, self.edition, difficulty, ladder)
             && let Some((index, client)) = eligible.min_by_key(|&(index, client)| (index != reference, client.registration, index))
         {
             reference = index;
             selection = Selection { zone: Some(zone), level: i32::from(client.level) };
         }
         let packet = selection.encode()?;
-        let next = calendar.next_change(now, "rotw", difficulty, ladder);
+        let next = calendar.next_change(now, self.edition, difficulty, ladder);
         self.gate = Gate::Open { reference, next };
         self.packet = packet;
         Ok(Some(selection))

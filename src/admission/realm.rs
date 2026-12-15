@@ -20,6 +20,7 @@ impl Admission {
         hardcore: bool,
         difficulty: u8,
         ladder: bool,
+        edition: u8,
         tables: &Tables,
     ) -> io::Result<(JoinTicket, Self)> {
         match tables {
@@ -29,7 +30,8 @@ impl Admission {
                 )?;
                 Ok((ticket, Self::Classic(Box::new(hero))))
             }
-            Tables::Native(tables) => {
+            Tables::Native { rotw, base } => {
+                let tables = if edition == game_version::WARLOCK { rotw } else { base };
                 let spec = UploadGameSpec {
                     char_name: name,
                     expansion,
@@ -38,7 +40,7 @@ impl Admission {
                     ladder,
                     is_bnet: true,
                 };
-                let hero = NativeAdmission::from_network_save(&bytes, &spec, game_version::WARLOCK, tables)?
+                let hero = NativeAdmission::from_network_save(&bytes, &spec, edition, tables)?
                     .map_err(|code| io::Error::new(io::ErrorKind::InvalidData,
                         format!("invalid native realm save (code {code:#x})")))?;
                 let ticket = JoinTicket::for_character(0, game_id, name, hero.saved_class_and_level().0)?

@@ -42,6 +42,8 @@ pub(super) struct Create {
     pub expansion: bool,
     pub difficulty: u8,
     pub hardcore: bool,
+    /// Native v105 edition (`1` Classic, `2` Expansion, `3` Reign of the Warlock).
+    pub edition: u8,
     pub game_name: String,
     pub password: Vec<u8>,
     pub description: Vec<u8>,
@@ -143,9 +145,21 @@ fn create(
     if !tail.terminated || ladder > 1 || expansion > 1 || difficulty > 2 || hardcore > 1 {
         return None;
     }
-    if native && expansion != 1 {
-        return None;
-    }
+    let default_edition = if expansion == 1 { 3 } else { 1 };
+    let edition = if native && tail.items.len() == 7 {
+        let edition = match tail.items.pop()?.as_slice() {
+            b"1" => 1,
+            b"2" => 2,
+            b"3" => 3,
+            _ => return None,
+        };
+        if (edition != 1) != (expansion == 1) {
+            return None;
+        }
+        edition
+    } else {
+        default_edition
+    };
     // A three-string CREATE carries no founder. Never allow the first guest
     // to choose. Validate the entire extended request even when disabled.
     let zone_creator = if native && tail.items.len() == 6 {
@@ -157,10 +171,10 @@ fn create(
         }
         match choice.as_slice() {
             b"0" => None,
-            b"1" => Some(super::RealmIdentity {
+            b"1" => (expansion == 1).then(|| Some(super::RealmIdentity {
                 account: String::from_utf8(account).ok()?,
                 character: String::from_utf8(character).ok()?,
-            }),
+            })).flatten(),
             _ => return None,
         }
     } else {
@@ -180,6 +194,7 @@ fn create(
         expansion: expansion == 1,
         difficulty,
         hardcore: hardcore == 1,
+        edition,
         game_name: String::from_utf8(game_name).ok()?,
         password,
         description,
@@ -362,7 +377,18 @@ mod tests {
         }
         let mut classic = CREATE.to_vec();
         classic[HEADER_LEN + 1] = 0;
-        assert!(matches!(decode_native_request(&classic).unwrap(), DecodedRequest::Refused { .. }));
+        let DecodedRequest::Request(Request { kind: RequestKind::Create(classic_native), .. }) =
+            decode_native_request(&classic).unwrap() else { panic!("native classic CREATE") };
+        assert_eq!((classic_native.expansion, classic_native.edition), (false, 1));
+        let DecodedRequest::Request(Request { kind: RequestKind::Create(lod_native), .. }) =
+            decode_native_request(&extended(b"Tester\0Account_7\x001\x002\0")).unwrap() else {
+            panic!("native expansion CREATE")
+        };
+        assert_eq!((lod_native.expansion, lod_native.edition), (true, 2));
+        assert!(matches!(
+            decode_native_request(&extended(b"Tester\0Account_7\x001\x001\0")).unwrap(),
+            DecodedRequest::Refused { .. }
+        ));
         assert!(matches!(decode_request(&classic).unwrap(), DecodedRequest::Request(_)));
         assert_eq!(decode_native_request(JOIN).unwrap(), decode_request(JOIN).unwrap());
     }
@@ -381,6 +407,7 @@ mod tests {
                     expansion: true,
                     difficulty: 2,
                     hardcore: true,
+                    edition: 3,
                     game_name: "Offline".into(),
                     password: Vec::new(),
                     description: b"Wire".to_vec(),

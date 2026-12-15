@@ -278,6 +278,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
             expansion: create.expansion,
             difficulty: create.difficulty,
             ladder: create.ladder,
+            edition: create.edition,
         };
         let mut live = LiveRealm::new(self.build_world(settings)?);
         if let Some(founder) = &create.zone_creator {
@@ -336,13 +337,13 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
         &mut self,
         settings: LiveGameSettings,
     ) -> io::Result<Receiver<io::Result<LiveWorld>>> {
-        let spare = ((settings.expansion, settings.difficulty)
-            == (PRELOADED_EXPANSION, PRELOADED_DIFFICULTY))
+        let spare = ((settings.expansion, settings.difficulty, settings.edition)
+            == (PRELOADED_EXPANSION, PRELOADED_DIFFICULTY, PRELOADED_EDITION))
             .then(|| self.spare.take())
             .flatten();
         let took_spare = spare.is_some();
         let (built, building) = sync_channel(1);
-        let data_root = self.data_root.clone();
+        let data_root = self.data_root.for_native_edition(settings.edition);
         let forced_seed = self.forced_seed;
         let participating = self.soj.is_some();
         thread::Builder::new()

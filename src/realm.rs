@@ -380,18 +380,26 @@ pub(crate) struct LiveRealm {
     world: Option<LiveWorld>,
 }
 
-/// Expansion mode, difficulty and ladder status from the realm's create request.
+/// Expansion mode, difficulty, ladder status and native edition from the create request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LiveGameSettings {
     pub(crate) expansion: bool,
     pub(crate) difficulty: u8,
     pub(crate) ladder: bool,
+    pub(crate) edition: u8,
+}
+
+impl LiveGameSettings {
+    pub(crate) const fn default_edition(expansion: bool) -> u8 {
+        if expansion { 3 } else { 1 }
+    }
 }
 
 /// The settings whose world data the data worker reads before it publishes the game: an
 /// expansion game on Normal.
 pub(crate) const PRELOADED_EXPANSION: bool = true;
 pub(crate) const PRELOADED_DIFFICULTY: u8 = 0;
+pub(crate) const PRELOADED_EDITION: u8 = 3;
 
 enum RealmZones {
     Off,
@@ -519,6 +527,7 @@ pub(crate) fn spawn_live_world_builder<'scope>(
         expansion: PRELOADED_EXPANSION,
         difficulty: PRELOADED_DIFFICULTY,
         ladder: false,
+        edition: PRELOADED_EDITION,
     };
     spawn_world_builder_for(
         scope, data, data_root, forced_seed, preloaded, published, created, built,
@@ -545,6 +554,7 @@ pub(crate) fn spawn_world_builder_for<'scope>(
             // Vendor sales cannot trigger Diablo Clone in realm games.
             build_world_for(
                 data,
+                None,
                 &data_root,
                 forced_seed,
                 prebuilt,
@@ -566,6 +576,7 @@ pub(crate) fn spawn_world_builder_for<'scope>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_world_for(
     data: crate::character::live_world::LiveData,
+    base_data: Option<crate::character::live_world::LiveData>,
     data_root: &DataRoot,
     forced_seed: u32,
     prebuilt: LiveGameSettings,
@@ -575,14 +586,22 @@ pub(crate) fn build_world_for(
     created: Receiver<LiveGameSettings>,
     built: SyncSender<io::Result<LiveWorld>>,
 ) {
-    let prepared = prepared.filter(|world| world.built_for(data_root, prebuilt.expansion, prebuilt.difficulty));
+    let prebuilt_root = data_root.for_native_edition(prebuilt.edition);
+    let live_for = |edition: u8| {
+        if data_root.is_native_d2r() && edition != 3 {
+            base_data.clone()
+        } else {
+            Some(data.clone())
+        }
+    };
+    let prepared = prepared.filter(|world| world.built_for(&prebuilt_root, prebuilt.expansion, prebuilt.difficulty));
     let world = match prepared {
         Some(world) => Ok(world),
         None => {
             let started = std::time::Instant::now();
             let world = LiveWorld::create_game(
-                Some(data),
-                data_root,
+                live_for(prebuilt.edition),
+                &prebuilt_root,
                 prebuilt.expansion,
                 prebuilt.difficulty,
                 prebuilt.ladder,
@@ -596,18 +615,19 @@ pub(crate) fn build_world_for(
     let Ok(settings) = created.recv() else {
         return;
     };
-    let prebuilt_settings = (prebuilt.expansion, prebuilt.difficulty);
+    let prebuilt_settings = (prebuilt.expansion, prebuilt.difficulty, prebuilt.edition);
     let prebuilt = world;
-    let world = if (settings.expansion, settings.difficulty) == prebuilt_settings {
+    let world = if (settings.expansion, settings.difficulty, settings.edition) == prebuilt_settings {
         prebuilt.map(|mut world| {
             world.set_ladder(settings.ladder);
             world
         })
     } else {
         drop(prebuilt);
+        let target_root = data_root.for_native_edition(settings.edition);
         LiveWorld::create_game(
-            None,
-            data_root,
+            live_for(settings.edition),
+            &target_root,
             settings.expansion,
             settings.difficulty,
             settings.ladder,
@@ -646,6 +666,7 @@ struct Game {
     hardcore: bool,
     difficulty: u8,
     ladder: bool,
+    edition: u8,
 }
 
 struct Control {
@@ -717,7 +738,10 @@ pub fn serve_with_stash(config: Config, shared_stash: bool) -> io::Result<()> {
             return Err(invalid_input("native realm requires a live world"));
         }
         let profile = crate::tcpip::native_profile_with_stash(archives.data_build().map_err(io::Error::other)?, shared_stash)?;
-        (Tables::Native(Arc::new(NativeTables::read(&mut archives)?)), Some(profile))
+        let rotw = Arc::new(NativeTables::read(&mut archives)?);
+        let mut base_archives = config.data_root.for_native_edition(1).open(true).map_err(io::Error::other)?;
+        let base = Arc::new(NativeTables::read(&mut base_archives)?);
+        (Tables::Native { rotw, base }, Some(profile))
     } else {
         let tables = PreparedCharacterTables::read(&mut archives)?.with_carried_items(&mut archives)?;
         (Tables::Classic(tables), None)
@@ -1408,6 +1432,7 @@ impl Control {
                         expansion: create.expansion,
                         difficulty: create.difficulty,
                         ladder: create.ladder,
+                        edition: create.edition,
                     });
                 }
                 self.heartbeat.live = 1;
@@ -1505,6 +1530,7 @@ impl HostedGame {
             hardcore: create.hardcore,
             difficulty: create.difficulty,
             ladder: create.ladder,
+            edition: create.edition,
         });
         bank.record_create();
     }
@@ -1583,6 +1609,7 @@ impl HostedGame {
             game.hardcore,
             game.difficulty,
             game.ladder,
+            game.edition,
             tables,
         ) {
             Ok(prepared) => prepared,
@@ -3080,7 +3107,7 @@ mod tests {
         let (tables, join, fresh) = fresh_realm_fixture(VERSION, 0x21);
         let admit = |bytes| {
             Admission::from_realm_mode_save(
-                bytes, join.game_id, &join.character, true, false, 0, false, &tables,
+                bytes, join.game_id, &join.character, true, false, 0, false, 3, &tables,
             )
             .unwrap()
             .1
@@ -3161,7 +3188,7 @@ mod tests {
 
         let (tables, join, original) = fresh_realm_fixture(92, 0x01);
         let (_, mut app) = Admission::from_realm_mode_save(
-            original.clone(), join.game_id, &join.character, false, false, 0, false, &tables,
+            original.clone(), join.game_id, &join.character, false, false, 0, false, 1, &tables,
         )
         .unwrap();
         assert!(!matches!(app.load().unwrap(), ApplicationLoad::Refused(_)));
@@ -4441,6 +4468,7 @@ mod tests {
                 false,
                 0,
                 false,
+                3,
                 tables,
             )
             .unwrap();
@@ -4924,14 +4952,14 @@ mod tests {
         let root = DataRoot::legacy(std::env::var_os("D2_SERVER_TEST_DATA").unwrap());
         // Legacy ignores the build policy, so both roots are usable with a single install.
         let other = root.clone().with_unverified_build(true);
-        let settings = LiveGameSettings { expansion: true, difficulty: 0, ladder: false };
+        let settings = LiveGameSettings { expansion: true, difficulty: 0, ladder: false, edition: 3 };
         let data = crate::character::live_world::LiveData::load(&root, true, 0).unwrap();
         let prepared = LiveWorld::create_game(None, &other, true, 0, false, 1).unwrap();
         let (published, _publish) = sync_channel(1);
         let (create, created) = sync_channel(1);
         let (built, building) = sync_channel(1);
         create.send(settings).unwrap();
-        build_world_for(data, &root, 1, settings, Some(prepared), false, published, created, built);
+        build_world_for(data, None, &root, 1, settings, Some(prepared), false, published, created, built);
         let world = building.recv().unwrap().unwrap();
         assert!(world.built_for(&root, true, 0));
         assert!(!world.built_for(&other, true, 0));
@@ -4947,8 +4975,8 @@ mod tests {
         let data_root = DataRoot::legacy(install);
         let seed = 0x1234_5678;
         let cases = [
-            (Some(LiveGameSettings { expansion: true, difficulty: 0, ladder: true }), Some((true, 0, true))),
-            (Some(LiveGameSettings { expansion: true, difficulty: 1, ladder: false }), Some((true, 1, false))),
+            (Some(LiveGameSettings { expansion: true, difficulty: 0, ladder: true, edition: 3 }), Some((true, 0, true))),
+            (Some(LiveGameSettings { expansion: true, difficulty: 1, ladder: false, edition: 3 }), Some((true, 1, false))),
             (None, None),
         ];
         for (settings, expected) in cases {

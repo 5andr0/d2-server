@@ -129,7 +129,7 @@ fn worldstone_downloads_precede_cinematic_and_leave_saves_step10() {
         game_seed: Some(3),
         hosted: Some(HostedGame {
             name: b"Worldstone".to_vec(), difficulty: 0, expansion: true, hardcore: false,
-            terror_zones: true, terror_creator: None,
+            edition: 3, terror_zones: true, terror_creator: None,
         }),
     };
     let portal = Portal(AtomicBool::new(false));

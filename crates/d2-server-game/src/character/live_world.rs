@@ -2014,7 +2014,6 @@ fn room_change(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game, ind
 pub struct LiveData {
     data_root: DataRoot,
     expansion: bool,
-    difficulty: u8,
     calendar: Option<crate::terror_zone::Calendar>,
     tohit_factors: Vec<i32>,
     loot: Arc<LootData>,
@@ -2034,7 +2033,7 @@ impl LiveData {
         live_world_act::read_world_tables(data_root, expansion, difficulty)
     }
 
-    pub fn load(data_root: &DataRoot, expansion: bool, difficulty: u8) -> io::Result<Self> {
+    pub fn load(data_root: &DataRoot, expansion: bool, _difficulty: u8) -> io::Result<Self> {
         let mut archives = data_root.open(expansion).map_err(io::Error::other)?;
         let calendar = live_world_terror::load(data_root, &mut archives)?;
         let tohit_factors = tohit_factors(&mut archives)?;
@@ -2061,7 +2060,7 @@ impl LiveData {
             .map(|member| member.bytes)
             .unwrap_or_default();
         Ok(Self {
-            data_root: data_root.clone(), expansion, difficulty, calendar, tohit_factors, loot,
+            data_root: data_root.clone(), expansion, calendar, tohit_factors, loot,
             hirelings: Arc::new(hirelings), anim, arena, npc_tables: Arc::new(npc_tables), superuniques,
         })
     }
@@ -2146,8 +2145,16 @@ impl LiveWorld {
     /// Initialize rooms, combat, loot and quests for the game settings before players join.
     pub fn create_game(data: Option<LiveData>, data_root: &DataRoot, expansion: bool, difficulty: u8, ladder: bool, forced_seed: u32) -> io::Result<Self> {
         // The act and its shared player, loot and NPC tables must come from the same source.
+        // LiveData does not depend on difficulty, and D2R sources always open the full bank
+        // regardless of expansion mode, so one preloaded bank serves all matching games.
         let data = match data {
-            Some(data) if &data.data_root == data_root && data.expansion == expansion && data.difficulty == difficulty => data,
+            Some(data)
+                if &data.data_root == data_root
+                    && (data.data_root.kind != crate::data_source::DataKind::Legacy
+                        || data.expansion == expansion) =>
+            {
+                data
+            }
             _ => LiveData::load(data_root, expansion, difficulty)?,
         };
         let LiveData { data_root: loaded_root, calendar, tohit_factors, loot, hirelings, anim, arena, npc_tables, superuniques, .. } = data;

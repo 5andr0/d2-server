@@ -97,6 +97,8 @@ enum Event {
     Prepared {
         difficulty: &'static str,
         classic: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        edition: Option<u8>,
         ms: u64,
     },
     Listening {
@@ -109,6 +111,8 @@ enum Event {
         difficulty: &'static str,
         hardcore: bool,
         classic: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        edition: Option<u8>,
     },
     Player(PlayerEvent),
     Save {
@@ -183,6 +187,7 @@ enum Message {
         active: std::sync::Weak<()>,
         difficulty: u8,
         classic: bool,
+        edition: Option<u8>,
         ms: u64,
     },
 }
@@ -386,6 +391,7 @@ pub fn run_with_stash(
                 active: _,
                 difficulty,
                 classic,
+                edition,
                 ms,
             }) => events.emit(Event::Prepared {
                 difficulty: DIFFICULTY_NAMES
@@ -393,6 +399,7 @@ pub fn run_with_stash(
                     .copied()
                     .unwrap_or("normal"),
                 classic,
+                edition,
                 ms,
             }),
             Ok(Message::Preloaded(Err((code, message)))) => {
@@ -625,11 +632,41 @@ fn parse_game(game: &Map<String, Value>, native: bool) -> Result<HostedGame, Str
         Some(Value::Bool(value)) => Ok(*value),
         Some(_) => Err(format!("game.{key} is true or false")),
     };
+    let explicit_classic = match game.get("classic") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return Err("game.classic is true or false".into()),
+    };
+    let (expansion, edition) = if native {
+        let explicit_edition = match game.get("edition") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(match value {
+                Value::Number(n) if n.as_u64() == Some(1) => 1,
+                Value::Number(n) if n.as_u64() == Some(2) => 2,
+                Value::Number(n) if n.as_u64() == Some(3) => 3,
+                Value::String(s) if s.eq_ignore_ascii_case("classic") => 1,
+                Value::String(s) if s.eq_ignore_ascii_case("expansion") => 2,
+                Value::String(s) if s.eq_ignore_ascii_case("rotw") => 3,
+                _ => return Err("game.edition is 1 (classic), 2 (expansion) or 3 (rotw)".into()),
+            }),
+        };
+        match (explicit_edition, explicit_classic) {
+            (Some(1), Some(false)) => return Err("game.edition 1 requires game.classic: true".into()),
+            (Some(2 | 3), Some(true)) => return Err("game.edition 2 or 3 cannot set game.classic: true".into()),
+            _ => {}
+        }
+        let edition = explicit_edition.unwrap_or(if explicit_classic == Some(true) { 1 } else { 3 });
+        (edition != 1, edition)
+    } else {
+        let expansion = !explicit_classic.unwrap_or(false);
+        (expansion, if expansion { 3 } else { 1 })
+    };
     Ok(HostedGame {
         name: name.as_bytes().to_vec(),
         difficulty,
         hardcore: flag("hardcore")?,
-        expansion: !flag("classic")?,
+        expansion,
+        edition,
         terror_creator: match (native, game.get("creator")) {
             (true, Some(value)) => Some(value.as_str()
                 .filter(|name| (1..=15).contains(&name.len()) && !name.chars().any(char::is_control))
@@ -682,7 +719,7 @@ fn host_games(
     for job in jobs {
         let settings = prebuilt_settings(&job.session);
         let prepared = next.take().and_then(|preparation| preparation.take(&job.session));
-        host_game(&loading, prepared, job, events, shared);
+        host_game(&loading, data_root.is_native_d2r(), prepared, job, events, shared);
         // The ended game's world is gone; the next one is prepared for the same settings.
         next = Some(Preparation::start(&preloaded, settings, notify));
     }
@@ -727,12 +764,13 @@ impl Preparation {
                 let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 match &prepared {
                     Ok(world) => {
-                        let (difficulty, expansion) = world.mode();
+                        let (difficulty, expansion, edition) = world.mode();
                         eprintln!("next game prepared in {ms} ms");
                         let _ = notify.send(Message::Prepared {
                             active: reservation,
                             difficulty,
                             classic: !expansion,
+                            edition: preloaded.data_root().is_native_d2r().then_some(edition),
                             ms,
                         });
                     }
@@ -757,6 +795,7 @@ impl Preparation {
 
 fn host_game(
     loading: &Loading<Preloaded>,
+    native: bool,
     prepared: Option<mpsc::Receiver<io::Result<PreparedWorld>>>,
     job: Job,
     events: &Events,
@@ -771,6 +810,7 @@ fn host_game(
     } = job;
     let reporter = Reporter {
         id: id.clone(),
+        native,
         events,
         shared,
         debug: Mutex::new(debug),
@@ -823,6 +863,7 @@ fn host_game(
 /// The events of one game, with the id of its `host` command.
 struct Reporter<'a> {
     id: Id,
+    native: bool,
     events: &'a Events,
     shared: &'a Shared,
     debug: Mutex<mpsc::Receiver<DebugJob>>,
@@ -850,6 +891,7 @@ impl SessionEvents for Reporter<'_> {
                 .unwrap_or("unknown"),
             hardcore: game.hardcore,
             classic: !game.expansion,
+            edition: self.native.then_some(game.edition),
         });
     }
 
@@ -959,6 +1001,7 @@ mod tests {
                     difficulty: 2,
                     expansion: false,
                     hardcore: true,
+                    edition: 1,
                     terror_zones: true,
                     terror_creator: None,
                 }),
@@ -1034,12 +1077,44 @@ mod tests {
     }
 
     #[test]
+    fn native_edition_parses_all_three_v105_editions_and_validates_classic() {
+        use serde_json::json;
+
+        let root = DataRoot::native_d2r("base");
+        let parse = |game: Value| {
+            let command = json!({"cmd": "host", "listen": "127.0.0.1", "game": game});
+            parse_host(command.as_object().unwrap(), &root)
+                .map(|(_, session)| session.hosted.map(|g| (g.edition, g.expansion)))
+        };
+        assert_eq!(parse(json!({"name": "a"})), Ok(Some((3, true))));
+        assert_eq!(parse(json!({"name": "a", "classic": true})), Ok(Some((1, false))));
+        assert_eq!(parse(json!({"name": "a", "edition": 1})), Ok(Some((1, false))));
+        assert_eq!(parse(json!({"name": "a", "edition": "classic", "classic": true})), Ok(Some((1, false))));
+        assert_eq!(parse(json!({"name": "a", "edition": 2})), Ok(Some((2, true))));
+        assert_eq!(parse(json!({"name": "a", "edition": "expansion", "classic": false})), Ok(Some((2, true))));
+        assert_eq!(parse(json!({"name": "a", "edition": 3})), Ok(Some((3, true))));
+        assert_eq!(parse(json!({"name": "a", "edition": "rotw"})), Ok(Some((3, true))));
+        for bad in [
+            json!({"name": "a", "edition": 0}),
+            json!({"name": "a", "edition": 4}),
+            json!({"name": "a", "edition": "lod"}),
+            json!({"name": "a", "edition": true}),
+            json!({"name": "a", "edition": 1, "classic": false}),
+            json!({"name": "a", "edition": 2, "classic": true}),
+            json!({"name": "a", "edition": 3, "classic": true}),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn native_warlock_join_reports_the_class_name() {
         let (send, receive) = mpsc::channel();
         let events = Events(send);
         let shared = Shared::default();
         let reporter = Reporter {
             id: None,
+            native: true,
             events: &events,
             shared: &shared,
             debug: Mutex::new(mpsc::channel().1),

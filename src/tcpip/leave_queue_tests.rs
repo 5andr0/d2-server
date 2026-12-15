@@ -162,7 +162,7 @@ fn voluntary_leave_sends_the_complete_save_then_termination_then_three_nodes() {
         game_seed: Some(3),
         hosted: Some(HostedGame {
             name: b"Leave".to_vec(), difficulty: 0, expansion: true, hardcore: false,
-            terror_zones: true, terror_creator: None,
+            edition: 3, terror_zones: true, terror_creator: None,
         }),
     };
     let (arm, requests) = mpsc::channel();

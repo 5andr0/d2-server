@@ -816,6 +816,36 @@ fn native_d2r_recompiles_after_changing_text_overrides() {
 }
 
 #[test]
+fn native_d2r_base_redirects_top_level_excel_and_isolates_shared_caches() {
+    let tree = TestDirectory::new();
+    tree.write("data/global/dataversionbuild.txt", b"95032");
+    tree.write("data/global/animdata.d2", b"anim");
+    for file in data_tables::source_files() {
+        tree.write(&format!("data/global/excel/{file}"), b"*comment\r\nrow\r\n");
+        tree.write(&format!("data/global/excel/base/{file}"), b"*comment\r\nrow\r\n");
+    }
+    tree.write("data/global/excel/colors.txt", b"Code\r\nrotw\r\n");
+    tree.write("data/global/excel/base/colors.txt", b"Code\r\nbase\r\n");
+    let rotw_root = DataRoot::native_d2r(&tree.0);
+    let base_root = rotw_root.for_native_edition(2);
+    assert!(!rotw_root.is_native_base());
+    assert!(base_root.is_native_base());
+    assert_eq!(rotw_root.for_native_edition(1), base_root);
+    assert_eq!(rotw_root.for_native_edition(3), rotw_root);
+    rotw_root.share_reads();
+    base_root.share_reads();
+
+    let mut rotw = rotw_root.open(true).unwrap();
+    let mut base = base_root.open(true).unwrap();
+    assert_eq!(rotw.read("data/global/excel/colors.txt").unwrap().unwrap().bytes, b"Code\r\nrotw\r\n");
+    assert_eq!(base.read("data/global/excel/colors.txt").unwrap().unwrap().bytes, b"Code\r\nbase\r\n");
+    assert_eq!(base.read("data/global/excel/base/colors.txt").unwrap().unwrap().bytes, b"Code\r\nbase\r\n");
+    assert_eq!(base.read("data/global/animdata.d2").unwrap().unwrap().bytes, b"anim");
+    assert_eq!(rotw.read_gameplay("data/global/excel/colors.bin").unwrap().unwrap().bytes, b"\x01\0\0\0rotw");
+    assert_eq!(base.read_gameplay("data/global/excel/colors.bin").unwrap().unwrap().bytes, b"\x01\0\0\0base");
+}
+
+#[test]
 fn native_d2r_gameplay_compiles_installed_text_and_shares_server_records() {
     for path in ["D2_SERVER_TEST_DATA_D2R", "D2_SERVER_TEST_DATA_D2R_INSTALL"]
         .into_iter()

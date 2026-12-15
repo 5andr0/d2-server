@@ -43,7 +43,8 @@ use crate::{
         OpenLogon, PERIODIC_SAVE_FRAMES, Peer, PeerIdentity, PeerInput, PeerReply,
     },
     realm::{
-        LiveGameSettings, LiveRealm, PRELOADED_DIFFICULTY, build_world_for, PRELOADED_EXPANSION, SEAT_IDENTITIES,
+        LiveGameSettings, LiveRealm, PRELOADED_DIFFICULTY, PRELOADED_EDITION, PRELOADED_EXPANSION,
+        SEAT_IDENTITIES, build_world_for,
     },
     save_transfer::{SaveTransfer, UploadGameSpec, receive_uploaded_save},
     session::{ApplicationLoad, JoinTicket, NO_NETWORK_SAVE, RealmCatalogue},
@@ -79,6 +80,9 @@ pub struct HostedGame {
     pub difficulty: u8,
     pub expansion: bool,
     pub hardcore: bool,
+    /// Native D2R v105 edition (`1` Classic, `2` Expansion, `3` Reign of the Warlock).
+    /// Ignored in non-native modes.
+    pub edition: u8,
     /// Whether to check for an eligible native creator. Classic ignores both settings.
     pub terror_zones: bool,
     /// Optional character selected by a native launcher before accepting connections.
@@ -146,6 +150,7 @@ pub struct GameReport {
     pub difficulty: u8,
     pub expansion: bool,
     pub hardcore: bool,
+    pub edition: u8,
 }
 
 /// A player of the game.
@@ -251,6 +256,8 @@ pub struct Preloaded {
     profile: Option<Profile>,
     tables: Tables,
     live: LiveData,
+    /// Preloaded `data/global/excel/base/` live tables for native editions 1 (Classic) and 2 (Expansion).
+    native_base_live: Option<LiveData>,
     times: PreloadTimes,
 }
 
@@ -260,6 +267,65 @@ impl Preloaded {
     }
 
     pub fn load_with_stash(data_root: &DataRoot, shared_stash: bool) -> io::Result<Self> {
+        if data_root.is_native_d2r() {
+            let rotw_root = data_root.for_native_edition(3);
+            let base_root = data_root.for_native_edition(1);
+            rotw_root.share_reads();
+            base_root.share_reads();
+            let rotw_root = &rotw_root;
+            let base_root = &base_root;
+            return thread::scope(|scope| {
+                let rotw_live = spawn_timed(scope, "d2-preload-live", || {
+                    LiveData::load(rotw_root, PRELOADED_EXPANSION, PRELOADED_DIFFICULTY)
+                })?;
+                let rotw_world = spawn_timed(scope, "d2-preload-world", || {
+                    LiveData::read_world_tables(rotw_root, PRELOADED_EXPANSION, PRELOADED_DIFFICULTY)
+                })?;
+                let base_live = spawn_timed(scope, "d2-preload-base-live", || {
+                    LiveData::load(base_root, true, PRELOADED_DIFFICULTY)
+                })?;
+                let base_world_exp = spawn_timed(scope, "d2-preload-base-exp", || {
+                    LiveData::read_world_tables(base_root, true, PRELOADED_DIFFICULTY)
+                })?;
+                let base_world_cls = spawn_timed(scope, "d2-preload-base-cls", || {
+                    LiveData::read_world_tables(base_root, false, PRELOADED_DIFFICULTY)
+                })?;
+                let base_tables = spawn_timed(scope, "d2-preload-base-tables", || {
+                    let mut archives = base_root.open(true).map_err(io::Error::other)?;
+                    NativeTables::read(&mut archives).map(Arc::new)
+                })?;
+                let started = Instant::now();
+                let mut archives = rotw_root.open(true).map_err(io::Error::other)?;
+                let data_build = archives.data_build().map_err(io::Error::other)?;
+                let profile = host_profile(rotw_root, data_build, shared_stash)?;
+                let rotw_tables = Arc::new(NativeTables::read(&mut archives)?);
+                let rotw_tables_ms = elapsed_millis(started);
+                drop(archives);
+                let (base_tables, base_tables_ms) = join_timed(base_tables)?;
+                let (live, rotw_live_ms) = join_timed(rotw_live)?;
+                let (base_live, base_live_ms) = join_timed(base_live)?;
+                let ((), rotw_world_ms) = join_timed(rotw_world)?;
+                let ((), base_exp_ms) = join_timed(base_world_exp)?;
+                let ((), base_cls_ms) = join_timed(base_world_cls)?;
+                Ok(Self {
+                    data_root: rotw_root.clone(),
+                    data_build,
+                    profile,
+                    tables: Tables::Native {
+                        rotw: rotw_tables,
+                        base: base_tables,
+                    },
+                    live,
+                    native_base_live: Some(base_live),
+                    times: PreloadTimes {
+                        character_tables: rotw_tables_ms.max(base_tables_ms),
+                        carried_items: 0,
+                        live_data: rotw_live_ms.max(base_live_ms),
+                        world_tables: rotw_world_ms.max(base_exp_ms).max(base_cls_ms),
+                    },
+                })
+            });
+        }
         data_root.share_reads();
         thread::scope(|scope| {
             let live = spawn_timed(scope, "d2-preload-live", || {
@@ -272,14 +338,9 @@ impl Preloaded {
             let mut archives = data_root.open(true).map_err(io::Error::other)?;
             let data_build = archives.data_build().map_err(io::Error::other)?;
             let profile = host_profile(data_root, data_build, shared_stash)?;
-            let (tables, character_tables) = if data_root.is_native_d2r() {
-                let tables = NativeTables::read(&mut archives)?;
-                (Tables::Native(Arc::new(tables)), elapsed_millis(started))
-            } else {
-                let tables = PreparedCharacterTables::read(&mut archives)?;
-                let elapsed = elapsed_millis(started);
-                (Tables::Classic(tables.with_carried_items(&mut archives)?), elapsed)
-            };
+            let tables = PreparedCharacterTables::read(&mut archives)?;
+            let character_tables = elapsed_millis(started);
+            let tables = Tables::Classic(tables.with_carried_items(&mut archives)?);
             let carried_items = elapsed_millis(started) - character_tables;
             drop(archives);
             let (live, live_data) = join_timed(live)?;
@@ -290,6 +351,7 @@ impl Preloaded {
                 profile,
                 tables,
                 live,
+                native_base_live: None,
                 times: PreloadTimes {
                     character_tables,
                     carried_items,
@@ -313,13 +375,23 @@ impl Preloaded {
         self.times
     }
 
+    fn live_for(&self, edition: u8) -> &LiveData {
+        if self.data_root.is_native_d2r() && edition != 3
+            && let Some(base) = &self.native_base_live
+        {
+            return base;
+        }
+        &self.live
+    }
+
     /// The world of a game of `settings` built ahead of its session, with the seed draw the
     /// session would make ([`LiveWorld::create_game`] without a forced seed). A session that
     /// fits it ([`PreparedWorld::fits`]) starts from it as from its own build.
     pub(crate) fn prepare_world(&self, settings: LiveGameSettings) -> io::Result<PreparedWorld> {
+        let root = self.data_root.for_native_edition(settings.edition);
         let world = LiveWorld::create_game(
-            Some(self.live.clone()),
-            &self.data_root,
+            Some(self.live_for(settings.edition).clone()),
+            &root,
             settings.expansion,
             settings.difficulty,
             settings.ladder,
@@ -342,9 +414,9 @@ impl PreparedWorld {
         session.game_seed.is_none() && prebuilt_settings(session) == self.settings
     }
 
-    /// The game's difficulty and expansion flag.
-    pub fn mode(&self) -> (u8, bool) {
-        (self.settings.difficulty, self.settings.expansion)
+    /// The game's difficulty, expansion flag, and native edition.
+    pub fn mode(&self) -> (u8, bool, u8) {
+        (self.settings.difficulty, self.settings.expansion, self.settings.edition)
     }
 }
 
@@ -447,6 +519,7 @@ struct OpenGame {
     flags: s2c::GameFlags,
     expansion: bool,
     hardcore: bool,
+    edition: u8,
     /// A creator's ordinary departure ends the game. Without a creator the last player
     /// ends it, including after a native save failure dropped the creator.
     creator: Option<ConnectionId>,
@@ -630,11 +703,17 @@ pub(crate) fn prebuilt_settings(session: &Session) -> LiveGameSettings {
             expansion: hosted.expansion,
             difficulty: hosted.difficulty,
             ladder: false,
+            edition: if matches!(hosted.edition, 1..=3) {
+                hosted.edition
+            } else {
+                LiveGameSettings::default_edition(hosted.expansion)
+            },
         },
         None => LiveGameSettings {
             expansion: PRELOADED_EXPANSION,
             difficulty: PRELOADED_DIFFICULTY,
             ladder: false,
+            edition: PRELOADED_EDITION,
         },
     }
 }
@@ -718,8 +797,11 @@ fn serve_profile(
     prepare: impl FnOnce() -> Option<PreparedWorld> + Send,
 ) -> io::Result<SessionEnd> {
     session.check()?;
-    if profile.is_some() && session.hosted.as_ref().is_some_and(|game| !game.expansion) {
-        return Err(invalid_input("native D2R mode requires an expansion game"));
+    if profile.is_some()
+        && let Some(game) = &session.hosted
+        && (!matches!(game.edition, 1..=3) || (game.edition != 1) != game.expansion)
+    {
+        return Err(invalid_input("native D2R game edition must be 1 (classic), 2 (expansion) or 3 (rotw)"));
     }
     let forced_seed = session
         .game_seed
@@ -748,6 +830,7 @@ fn serve_profile(
                     .map(|world| world.world);
                 build_world_for(
                     preloaded.live.clone(),
+                    preloaded.native_base_live.clone(),
                     &preloaded.data_root,
                     forced_seed,
                     prebuilt,
@@ -773,12 +856,17 @@ fn serve_profile(
         };
         if let Some(hosted) = session.hosted {
             let flags = hosted_flags(&hosted);
-            let zones = if profile.is_some() && hosted.terror_zones {
+            let edition = if matches!(hosted.edition, 1..=3) {
+                hosted.edition
+            } else {
+                LiveGameSettings::default_edition(hosted.expansion)
+            };
+            let zones = if profile.is_some() && hosted.expansion && hosted.terror_zones {
                 ZoneChoice::AwaitingLogin(hosted.terror_creator)
             } else {
                 ZoneChoice::Off
             };
-            application.create_game(hosted.name, hosted.difficulty, flags, None, zones)?;
+            application.create_game(hosted.name, hosted.difficulty, flags, edition, None, zones)?;
         }
         ready(&listener)?;
         let identities = &SEAT_IDENTITIES[..session.seats];
@@ -826,6 +914,7 @@ impl TcpIpApplication<'_> {
         name: Vec<u8>,
         difficulty: u8,
         arena_flags: u32,
+        edition: u8,
         creator: Option<(ConnectionId, u8)>,
         zones: ZoneChoice,
     ) -> io::Result<()> {
@@ -836,6 +925,7 @@ impl TcpIpApplication<'_> {
             expansion,
             difficulty,
             ladder,
+            edition,
         };
         let create = self
             .create
@@ -849,6 +939,7 @@ impl TcpIpApplication<'_> {
             difficulty,
             expansion,
             hardcore: arena_flags & ARENA_HARDCORE != 0,
+            edition,
         };
         let mut game_name = name;
         game_name.resize(GAME_LIST_NAME_BYTES, 0);
@@ -866,6 +957,7 @@ impl TcpIpApplication<'_> {
             },
             expansion,
             hardcore: arena_flags & ARENA_HARDCORE != 0,
+            edition,
             creator: creator.map(|(connection, _)| connection),
             zones,
             open_battle_net: creator.is_some_and(|(_, kind)| kind == OPEN_BATTLE_NET_HOST),
@@ -911,13 +1003,14 @@ impl TcpIpApplication<'_> {
         let Some(name) = terminated(&request.client_name) else {
             return Ok(OpenClaim::Closed);
         };
+        let expansion = request.game_flags & ARENA_EXPANSION != 0;
+        let edition = LiveGameSettings::default_edition(expansion);
         let accepted = self.game.is_none()
-            && (self.profile.is_none() || request.game_flags & ARENA_EXPANSION != 0)
             && request.locale <= LAST_CREATE_LOCALE
             && terminated(&request.game_name).is_some()
             && request.game_flags & (ARENA_CLIENT_UPDATE | ARENA_ARENA_LEVEL) != 0
             && !self.name_taken(name)
-            && request.class_id < self.class_count()
+            && request.class_id < self.class_count_for(edition)
             && matches!(request.game_type, OPEN_BATTLE_NET_HOST | LAN_HOST);
         let difficulty = u8::try_from(request.difficulty)
             .ok()
@@ -935,14 +1028,14 @@ impl TcpIpApplication<'_> {
         // Classic peers can send arbitrary values in both unused settings bytes.
         let zones = if self.profile.is_some() {
             match request.d2r_terror_zones() {
-                Ok(true) => ZoneChoice::Creator(connection),
-                Ok(false) => ZoneChoice::Off,
+                Ok(true) if expansion => ZoneChoice::Creator(connection),
+                Ok(_) => ZoneChoice::Off,
                 Err(_) => return Ok(OpenClaim::Closed),
             }
         } else {
             ZoneChoice::Off
         };
-        self.create_game(game_name, difficulty, request.game_flags, Some((connection, request.game_type)), zones)?;
+        self.create_game(game_name, difficulty, request.game_flags, edition, Some((connection, request.game_type)), zones)?;
         self.seat_client(connection, identity, name, request.class_id)?;
         Ok(OpenClaim::Accepted(AuthorizedPeer { identity, ticket }))
     }
@@ -983,7 +1076,20 @@ impl TcpIpApplication<'_> {
     }
 
     fn class_count(&self) -> u8 {
-        if self.profile.is_some() { 8 } else { CLASS_COUNT }
+        let edition = self.game.as_ref().map_or(PRELOADED_EDITION, |game| game.edition);
+        self.class_count_for(edition)
+    }
+
+    fn class_count_for(&self, edition: u8) -> u8 {
+        if self.profile.is_some() {
+            match edition {
+                1 => 5,
+                2 => 7,
+                _ => 8,
+            }
+        } else {
+            CLASS_COUNT
+        }
     }
 
     fn ticket_for(&self, name: &[u8], hardcore: bool) -> io::Result<JoinTicket> {
@@ -1053,11 +1159,12 @@ impl TcpIpApplication<'_> {
         };
         let tables = &preloaded.tables;
         let game = self.game.as_ref().ok_or_else(no_game)?;
-        let (expansion, hardcore, difficulty, ladder) = (
+        let (expansion, hardcore, difficulty, ladder, edition) = (
             game.expansion,
             game.hardcore,
             game.flags.difficulty,
             game.flags.ladder != 0,
+            game.edition,
         );
         let shared = self.profile.is_some_and(Profile::shared_stash);
         let seat = self.seat_mut(peer)?;
@@ -1075,7 +1182,7 @@ impl TcpIpApplication<'_> {
         };
         seat.admission = Some(
             match seat.transfer.accumulated().filter(|save| !save.is_empty()) {
-                Some(save) => tables.admit(save, &spec, seat.class_id)?,
+                Some(save) => tables.admit(save, &spec, seat.class_id, edition)?,
                 None => Err(NO_NETWORK_SAVE),
             },
         );
@@ -1746,6 +1853,7 @@ mod tests {
                 flags: s2c::GameFlags::default(),
                 expansion: true,
                 hardcore: false,
+                edition: 3,
                 creator: None,
                 zones: ZoneChoice::Off,
                 open_battle_net: false,
@@ -1804,6 +1912,7 @@ mod tests {
                     flags: s2c::GameFlags::default(),
                     expansion: true,
                     hardcore: false,
+                    edition: 3,
                     creator: Some(ConnectionId(1)),
                     zones: ZoneChoice::Creator(ConnectionId(1)),
                     open_battle_net: false,
@@ -1884,6 +1993,7 @@ mod tests {
             difficulty: 2,
             expansion: true,
             hardcore: true,
+            edition: 3,
             terror_zones: true,
             terror_creator: None,
         });
@@ -1891,5 +2001,118 @@ mod tests {
         assert_eq!((flags >> 12) & 3, 2);
         assert_ne!(flags & ARENA_HARDCORE, 0);
         assert_ne!(flags & ARENA_EXPANSION, 0);
+    }
+
+    #[test]
+    #[ignore = "requires a native D2R installation via D2_SERVER_TEST_DATA_D2R_INSTALL"]
+    fn native_dual_preload_supports_all_three_editions_and_enforces_admission() {
+        let roots = std::env::var_os("D2_SERVER_TEST_DATA_D2R_INSTALL")
+            .expect("set D2_SERVER_TEST_DATA_D2R_INSTALL");
+        let root_path = std::env::split_paths(&roots).next().expect("at least one D2R path");
+        let rotw_root = DataRoot::native_d2r(&root_path);
+        let base_root = rotw_root.for_native_edition(1);
+
+        let started = Instant::now();
+        let preloaded = Preloaded::load(&rotw_root).unwrap();
+        let preload_ms = started.elapsed().as_millis();
+        assert!(preloaded.native_base_live.is_some());
+
+        // Building Act I worlds for all three editions from the dual-preloaded state uses
+        // the matching preloaded bank without recompiling tables.
+        for (edition, expansion, expected_root) in [
+            (1u8, false, &base_root),
+            (2u8, true, &base_root),
+            (3u8, true, &rotw_root),
+        ] {
+            let t0 = Instant::now();
+            let prepared = preloaded
+                .prepare_world(LiveGameSettings {
+                    expansion,
+                    difficulty: 0,
+                    ladder: false,
+                    edition,
+                })
+                .unwrap();
+            let ms = t0.elapsed().as_millis();
+            eprintln!("native edition {edition} prepared in {ms} ms (dual preload {preload_ms} ms)");
+            assert_eq!(prepared.mode(), (0, expansion, edition));
+            assert!(prepared.world.built_for(expected_root, expansion, 0));
+        }
+
+        // Verify admission matches edition 1/2/3 saves against their own edition and rejects
+        // mismatches or invalid classes (Warlock in 1/2, Druid/Assassin in 1).
+        let Tables::Native { base: base_tables, .. } = &preloaded.tables else {
+            panic!("expected dual native tables");
+        };
+        let mut rotw_src = rotw_root.open(true).unwrap();
+        let rotw_sorc = crate::character::native_starter::create(&mut rotw_src, "Hero", 1, false, false, 1, 1).unwrap();
+        let rotw_warlock = crate::character::native_starter::create(&mut rotw_src, "Lock", 7, false, false, 1, 1).unwrap();
+
+        let retag = |bytes: &[u8], edition: u8, tables: &NativeTables| -> Vec<u8> {
+            use d2_save::layout::d2r_head::HeaderLadder;
+            let mut save = d2_save::d2r::D2rSave::parse_native(bytes, tables.save_tables()).unwrap();
+            let HeaderLadder::LadderV104(ladder) = &mut save.head.header.ladder else {
+                panic!("expected v105 header ladder");
+            };
+            ladder.game_version = edition;
+            if edition == 1 {
+                save.head.header.status &= !0x20;
+                save.head.header.merc = Default::default();
+                save.items.tail = None;
+            } else {
+                save.head.header.status |= 0x20;
+                if edition != 3 && let Some(tail) = &mut save.items.tail {
+                    tail.demon = None;
+                }
+            }
+            save.encode_native(tables.save_tables()).unwrap()
+        };
+        let classic_sorc = retag(&rotw_sorc, 1, base_tables);
+        let lod_sorc = retag(&rotw_sorc, 2, base_tables);
+        let rotw_druid = crate::character::native_starter::create(&mut rotw_src, "Drud", 5, false, false, 1, 1).unwrap();
+        let lod_druid = retag(&rotw_druid, 2, base_tables);
+
+        let spec = |name: &'static str, expansion: bool| UploadGameSpec {
+            char_name: name,
+            expansion,
+            hardcore: false,
+            difficulty: 0,
+            ladder: false,
+            is_bnet: false,
+        };
+        // Matching edition succeeds for all 3 editions.
+        assert!(preloaded.tables.admit(&classic_sorc, &spec("Hero", false), 1, 1).unwrap().is_ok());
+        assert!(preloaded.tables.admit(&lod_sorc, &spec("Hero", true), 1, 2).unwrap().is_ok());
+        assert!(preloaded.tables.admit(&lod_druid, &spec("Drud", true), 5, 2).unwrap().is_ok());
+        assert!(preloaded.tables.admit(&rotw_sorc, &spec("Hero", true), 1, 3).unwrap().is_ok());
+        assert!(preloaded.tables.admit(&rotw_warlock, &spec("Lock", true), 7, 3).unwrap().is_ok());
+        // Cross-edition mismatches, RotW items in base editions, and Warlock outside edition 3 are refused.
+        assert_eq!(
+            preloaded.tables.admit(&lod_sorc, &spec("Hero", true), 1, 3).unwrap().err(),
+            Some(code::VERSION_MISMATCH)
+        );
+        assert_eq!(
+            preloaded.tables.admit(&rotw_sorc, &spec("Hero", true), 1, 2).unwrap().err(),
+            Some(code::VERSION_MISMATCH)
+        );
+        assert_eq!(
+            preloaded.tables.admit(&classic_sorc, &spec("Hero", true), 1, 2).unwrap().err(),
+            Some(code::CLASSIC_IN_EXPANSION)
+        );
+        assert_eq!(
+            preloaded.tables.admit(&lod_sorc, &spec("Hero", false), 1, 1).unwrap().err(),
+            Some(code::EXPANSION_IN_CLASSIC)
+        );
+        assert!(preloaded.tables.admit(&rotw_warlock, &spec("Lock", true), 7, 2).unwrap().is_err());
+        assert!(preloaded.tables.admit(&lod_druid, &spec("Drud", false), 5, 1).unwrap().is_err());
+        // Verify base and rotw compiled from distinct table banks (cubemain & levels differ).
+        let mut base_src = base_root.open(true).unwrap();
+        let rotw_cube = rotw_src.read_gameplay(r"data\global\excel\cubemain.bin").unwrap().unwrap().bytes;
+        let base_cube = base_src.read_gameplay(r"data\global\excel\cubemain.bin").unwrap().unwrap().bytes;
+        let count = |bin: &[u8]| u32::from_le_bytes(bin[..4].try_into().unwrap());
+        assert!(count(&rotw_cube) > count(&base_cube), "rotw={} base={}", count(&rotw_cube), count(&base_cube));
+        let rotw_levels = rotw_src.read_gameplay(r"data\global\excel\levels.bin").unwrap().unwrap().bytes;
+        let base_levels = base_src.read_gameplay(r"data\global\excel\levels.bin").unwrap().unwrap().bytes;
+        assert!(count(&rotw_levels) > count(&base_levels), "rotw={} base={}", count(&rotw_levels), count(&base_levels));
     }
 }

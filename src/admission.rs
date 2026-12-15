@@ -21,7 +21,10 @@ use d2_gs::{d2gs_messages::ClientMessage, open_game::D2R_UPLOAD_LIMIT, system_er
 
 pub(super) enum Tables {
     Classic(PreparedCharacterTables),
-    Native(Arc<NativeTables>),
+    Native {
+        rotw: Arc<NativeTables>,
+        base: Arc<NativeTables>,
+    },
 }
 
 impl Tables {
@@ -29,7 +32,7 @@ impl Tables {
     pub(super) fn classic(&self) -> &PreparedCharacterTables {
         match self {
             Self::Classic(tables) => tables,
-            Self::Native(_) => panic!("expected classic admission tables"),
+            Self::Native { .. } => panic!("expected classic admission tables"),
         }
     }
 
@@ -38,14 +41,14 @@ impl Tables {
         data: &[u8],
         spec: &UploadGameSpec<'_>,
         class: u8,
+        edition: u8,
     ) -> io::Result<Result<Admission, u32>> {
         match self {
             Self::Classic(tables) => Ok(CharacterAdmission::from_network_save(data, spec, tables)?
                 .map(|hero| Admission::Classic(Box::new(hero)))),
-            Self::Native(tables) => {
-                let hero = NativeAdmission::from_network_save(
-                    data, spec, d2_save::d2r::game_version::WARLOCK, tables,
-                )?;
+            Self::Native { rotw, base } => {
+                let tables = if edition == d2_save::d2r::game_version::WARLOCK { rotw } else { base };
+                let hero = NativeAdmission::from_network_save(data, spec, edition, tables)?;
                 Ok(hero.and_then(|hero| {
                     if hero.saved_class_and_level().0 != class {
                         return Err(code::BAD_CHARACTER);

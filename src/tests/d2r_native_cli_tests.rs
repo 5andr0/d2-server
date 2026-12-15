@@ -74,7 +74,7 @@ fn native_rejects_conflicting_options_before_discovery() {
 }
 
 #[test]
-fn native_hosts_keep_their_own_options_and_reject_classic_games() {
+fn native_hosts_keep_their_own_options_and_support_all_three_editions() {
     let args = [
         "-ip", "127.0.0.1", "--data-dir", "Game Files", "--game-name", "Native",
         "--hardcore", "--d2r", "--exit-on-input-end",
@@ -83,10 +83,34 @@ fn native_hosts_keep_their_own_options_and_reject_classic_games() {
     assert!(exit);
     assert_eq!(config.data_root, DataRoot::native_d2r("Game Files"));
     let hosted = config.hosted.unwrap();
-    assert!(hosted.hardcore && hosted.expansion);
-    let classic = args.into_iter().chain(["--classic"]).map(OsString::from);
-    let error = parse_tcpip_config(classic).err().unwrap();
-    assert!(error.to_string().contains("--classic"));
+    assert!(hosted.hardcore && hosted.expansion && hosted.edition == 3);
+
+    for (extra, expected_edition, expected_expansion) in [
+        (&["--classic"][..], 1, false),
+        (&["--edition", "1"], 1, false),
+        (&["--edition", "classic"], 1, false),
+        (&["--edition", "1", "--classic"], 1, false),
+        (&["--edition", "2"], 2, true),
+        (&["--edition", "expansion"], 2, true),
+        (&["--edition", "3"], 3, true),
+        (&["--edition", "rotw"], 3, true),
+    ] {
+        let (config, _, _) =
+            parse_tcpip_config(args.into_iter().chain(extra.iter().copied()).map(OsString::from)).unwrap();
+        let hosted = config.hosted.unwrap();
+        assert_eq!((hosted.edition, hosted.expansion), (expected_edition, expected_expansion), "{extra:?}");
+    }
+    for bad in [
+        &["--edition", "2", "--classic"][..],
+        &["--edition", "rotw", "--classic"],
+        &["--edition", "4"],
+        &["--edition", "1", "--edition", "2"],
+    ] {
+        assert!(parse_tcpip_config(args.into_iter().chain(bad.iter().copied()).map(OsString::from)).is_err(), "{bad:?}");
+    }
+    for bad in ["--game-name Game --edition 2", "--d2r --edition 2"] {
+        assert!(parse_tcpip_config(tcpip_args(bad)).is_err(), "{bad}");
+    }
 
     let args = ["--debug-commands", "--d2r", "--data-dir", "Game Files"];
     let (root, debug, _) = parse_control_config(args.into_iter().map(OsString::from)).unwrap();
