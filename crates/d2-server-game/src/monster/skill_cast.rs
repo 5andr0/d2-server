@@ -861,7 +861,25 @@ impl Ctx<'_> {
             }
             return skill_id != skill_pet::FRENZY || self.bar_start(player, skill_id, skill_level(self.st, self.u(player), skill_id));
         }
-        let level = skill_level(self.st, self.u(player), skill_id);
+        let mut level = skill_level(self.st, self.u(player), skill_id);
+        if d2_mod::has_global_hooks() {
+            let (caster_guid, caster_kind) = {
+                let u = self.u(player);
+                (u.guid, u.kind as u8)
+            };
+            let mut payload = crate::mod_hooks::ServerSkillCastPayload {
+                caster_guid,
+                caster_kind,
+                skill_id,
+                skill_level: level,
+            };
+            if let Some(report) = crate::mod_hooks::dispatch_skill_cast(&mut payload) {
+                if report.cancelled {
+                    return false;
+                }
+                level = payload.skill_level.max(1);
+            }
+        }
         if !self.check_mana_for_cast(player, skill_id, &row, level) {
             return false;
         }

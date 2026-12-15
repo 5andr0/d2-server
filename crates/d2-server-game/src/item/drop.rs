@@ -203,7 +203,31 @@ pub(crate) fn roll_item_to_drop(
     forced_quality: i32,
     max_items: i32,
 ) -> Vec<usize> {
-    let max_items = if max_items <= 0 { 6 } else { max_items };
+    let mut forced_quality = forced_quality;
+    let mut max_items = if max_items <= 0 { 6 } else { max_items };
+    let mut ctx_owned = *ctx;
+    let mut extra_picks = 0;
+    if d2_mod::has_global_hooks() {
+        let mut payload = crate::mod_hooks::ServerDropRollPayload {
+            treasure_class: treasure as u32,
+            difficulty: ctx_owned.difficulty,
+            expansion: ctx_owned.expansion,
+            magic_find: ctx_owned.magic_find,
+            forced_quality,
+            max_items,
+            extra_picks: 0,
+        };
+        if let Some(report) = crate::mod_hooks::dispatch_drop_roll(&mut payload) {
+            if report.cancelled {
+                return Vec::new();
+            }
+            ctx_owned.magic_find = payload.magic_find;
+            forced_quality = payload.forced_quality;
+            max_items = payload.max_items.max(1);
+            extra_picks = payload.extra_picks;
+        }
+    }
+    let ctx = &ctx_owned;
     let expansion = ctx.expansion;
     let mut created = Vec::new();
     let mut throwables = 0;
@@ -212,6 +236,9 @@ pub(crate) fn roll_item_to_drop(
     let mut picks = root.picks.wrapping_abs();
     if picks < 2 {
         picks = 1;
+    }
+    if extra_picks != 0 {
+        picks = picks.saturating_add(extra_picks).max(0);
     }
     stack[0] = StackEntry { tc: Some(treasure), picks, ratios: root.chances.map(|c| c as u16) };
     let mut depth: usize = 1;

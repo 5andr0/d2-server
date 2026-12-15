@@ -2770,6 +2770,7 @@ impl LiveWorld {
         // Queue the new player's alignment change before populating the room. Updates run newest
         // first, so newly spawned units appear before the player's 0xA8.
         frame::link_unit(&mut self.game, index);
+        crate::mod_hooks::dispatch_world_enter(level as u32, join_act, self.difficulty);
         // Restore the ranks advertised in 0x94 so the player can select those skills with 0x3C.
         for message in &bootstrap {
             if let ServerMessage::BaseSkillLevels(list) = message {
@@ -3018,6 +3019,14 @@ impl LiveWorld {
     /// Send 0x5C to remaining players and leave the unit removal for the next room update.
     pub fn remove(&mut self, peer: Peer) {
         let Some(index) = self.index(peer) else { return };
+        let leave_area = self
+            .game
+            .clients
+            .get(index)
+            .and_then(|c| c.room)
+            .and_then(|r| self.room_level(r as usize))
+            .unwrap_or_else(|| self.act_slot(self.client_acts[index]).world.town_level);
+        crate::mod_hooks::dispatch_world_leave(leave_area as u32);
         // A departure drops the client's travel that waits for its act's build.
         self.drop_travel(index);
         let save = self.save_state(peer);
@@ -3916,6 +3925,7 @@ impl LiveWorld {
 
     /// Run one frame and process death requests. Return peers that entered connection state 4.
     pub fn frame(&mut self, game_frame: u32, room_output: BTreeMap<Peer, Vec<ServerMessage>>) -> io::Result<Vec<Peer>> {
+        crate::mod_hooks::dispatch_frame_tick(u64::from(game_frame));
         self.refresh_terror_zone(None)?;
         // Room output queues before the frame. Resume travel first to approximate the timing of
         // synchronous act loading.

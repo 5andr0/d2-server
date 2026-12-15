@@ -6,6 +6,7 @@ pub mod data_tables;
 pub mod diablo_clone;
 pub mod ds1_header;
 pub mod dt1_record;
+pub mod mods;
 pub mod object_timers;
 pub mod properties;
 pub mod seed;

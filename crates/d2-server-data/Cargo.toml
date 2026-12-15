@@ -11,6 +11,7 @@ license.workspace = true
 casc-reader = { workspace = true }
 d2-compat = { workspace = true }
 d2-gs = { workspace = true }
+d2-mod = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha1 = { workspace = true }

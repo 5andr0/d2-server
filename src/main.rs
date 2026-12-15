@@ -121,6 +121,9 @@ path on Windows, look for D2R in the registry and then Program Files. Classic MP
 serve-realm require an explicit path.
 --mod-dir (alias --config-dir) overrides tables using data/global/excel/*.txt or a folder of
 raw .txt tables. Maps, strings and animations come from the base data.
+--mods-dir PATH loads modular mod packages (<mod>/mod.toml with keyed table patches, wasmi Wasm
+plugins, and native Rust plugins) across all data layouts including --d2r. Pass --no-mods to
+disable modular mod loading even when --mods-dir is supplied.
 On serve-tcpip and serve-control, --d2r selects native D2R tables and requires native negotiation.
 There it implies --data d2r and excludes --data legacy, --mod-dir, --config-dir, --d2r-unverified-build
 and --classic. Without --d2r the protocol stays 1.14d, even with --data d2r or a detected D2R path.
@@ -345,11 +348,50 @@ on Windows and an event output that can no longer be written end a running game 
 does (every player gets its save), then bye follows. Exit status: 0 after bye, 1 when the data
 cannot be read (an error event, no ready), 2 for an invalid command line, 130 for a second Ctrl-C.";
 
-fn main() -> ExitCode {
-    if env::args_os().nth(1).is_some_and(|mode| mode == "serve-control") {
-        return serve_control(env::args_os().skip(2));
+fn extract_mod_flags(
+    raw_args: impl Iterator<Item = OsString>,
+) -> Result<(Option<PathBuf>, bool, Vec<OsString>), String> {
+    let mut mods_dir = None;
+    let mut no_mods = false;
+    let mut remaining = Vec::new();
+    let mut iter = raw_args;
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("--mods-dir") => {
+                if mods_dir.is_some() {
+                    return Err("duplicate --mods-dir option".into());
+                }
+                let value = iter.next().ok_or_else(|| "missing --mods-dir path".to_owned())?;
+                mods_dir = Some(PathBuf::from(value));
+            }
+            Some("--no-mods") => no_mods = true,
+            _ => remaining.push(arg),
+        }
     }
-    match run() {
+    Ok((mods_dir, no_mods, remaining))
+}
+
+fn main() -> ExitCode {
+    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    let is_control = raw_args.first().is_some_and(|mode| mode == "serve-control");
+    let (mods_dir, no_mods, remaining) = match extract_mod_flags(raw_args.into_iter()) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("{error}");
+            return if is_control { ExitCode::from(2) } else { ExitCode::FAILURE };
+        }
+    };
+    let _active_mods = match d2_server::mods::init_server_mods(mods_dir.as_deref(), no_mods, None) {
+        Ok(guard) => guard,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if remaining.first().is_some_and(|mode| mode == "serve-control") {
+        return serve_control(remaining.into_iter().skip(1));
+    }
+    match run(remaining.into_iter()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
@@ -358,8 +400,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
-    let mut args = env::args_os().skip(1);
+fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
     let mode = args.next();
     if mode
         .as_deref()

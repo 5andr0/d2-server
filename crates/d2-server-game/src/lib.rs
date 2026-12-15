@@ -15,6 +15,7 @@ pub mod host;
 pub mod in_game_dispatch;
 pub mod item;
 pub mod live_handoff;
+pub mod mod_hooks;
 pub mod monster;
 pub mod multi_peer;
 pub mod npc;

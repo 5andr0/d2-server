@@ -547,15 +547,34 @@ impl DataSource {
             } else {
                 return self.store.read_bounded(member, max_decoded_bytes);
             };
+            let converted = converted.map(|mut found| {
+                let (bytes, modified) = crate::mods::apply_table_and_asset_hooks(member, found.bytes, is_text_table(member));
+                found.bytes = bytes;
+                if modified {
+                    found.archive = format!("{MOD_ORIGIN}:hooks");
+                }
+                found
+            });
             return converted.map(|found| bounded(member, found, max_decoded_bytes)).transpose();
         }
-        if is_text_table(member)
+        let found = if is_text_table(member)
             && let Some(mods) = &mut self.mods
             && let Some(found) = mods.read_bounded(member, max_decoded_bytes)?
         {
-            return Ok(Some(found));
-        }
-        self.store.read_bounded(member, max_decoded_bytes)
+            Some(found)
+        } else {
+            self.store.read_bounded(member, max_decoded_bytes)?
+        };
+        found
+            .map(|mut found| {
+                let (bytes, modified) = crate::mods::apply_table_and_asset_hooks(member, found.bytes, is_text_table(member));
+                found.bytes = bytes;
+                if modified {
+                    found.archive = format!("{MOD_ORIGIN}:hooks");
+                }
+                bounded(member, found, max_decoded_bytes)
+            })
+            .transpose()
     }
 
     /// Build identity always comes from the store, never from an override.
@@ -738,7 +757,7 @@ impl DataSource {
 
     fn uses_classic_compiler(&self) -> bool {
         match self.kind {
-            DataKind::Legacy => self.mods.is_some(),
+            DataKind::Legacy => self.mods.is_some() || crate::mods::has_table_or_asset_hooks(),
             DataKind::D2r => true,
             DataKind::D2rNative => false,
         }
@@ -827,6 +846,8 @@ impl DataSource {
                 }
             }
         }
+        let is_legacy = self.kind == DataKind::Legacy;
+        let has_mod_hooks = crate::mods::has_table_or_asset_hooks();
         let mut used_mods = false;
         let mut failure = None;
         let mut source = |file: &str| {
@@ -840,11 +861,26 @@ impl DataSource {
                 DataKind::D2rNative => self.read(&text),
                 DataKind::D2r if is_text_table(&text) => self.read(&text),
                 DataKind::D2r => self.mods.as_mut().map(|mods| mods.read(&text)).transpose().map(Option::flatten),
-                DataKind::Legacy => match self.mods.as_mut().map(|mods| mods.read(&text)).transpose() {
-                    Ok(Some(Some(found))) => Ok(Some(found)),
-                    Ok(_) => self.store.read(&text),
-                    Err(error) => Err(error),
-                },
+                DataKind::Legacy => {
+                    let base = match self.mods.as_mut().map(|mods| mods.read(&text)).transpose() {
+                        Ok(Some(Some(found))) => Ok(Some(found)),
+                        Ok(_) => self.store.read(&text),
+                        Err(error) => Err(error),
+                    };
+                    base.map(|opt| {
+                        opt.map(|mut found| {
+                            if has_mod_hooks {
+                                let (bytes, modified) =
+                                    crate::mods::apply_table_and_asset_hooks(&text, found.bytes, is_text_table(&text));
+                                found.bytes = bytes;
+                                if modified {
+                                    found.archive = format!("{MOD_ORIGIN}:hooks");
+                                }
+                            }
+                            found
+                        })
+                    })
+                }
             };
             match found {
                 Ok(found) => found.map(|found| {
@@ -860,7 +896,7 @@ impl DataSource {
         let compiled = strings.with_lookup(|lookup| {
             if native {
                 data_tables::compile_native(&mut source, lookup)
-            } else if legacy_override {
+            } else if legacy_override || (is_legacy && has_mod_hooks) {
                 data_tables::compile_legacy_overrides(&mut source, lookup)
             } else {
                 data_tables::compile_all(&mut source, lookup)

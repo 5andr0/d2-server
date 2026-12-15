@@ -6276,6 +6276,44 @@ impl Ctx<'_> {
         if apply {
             defense::apply_defensive_reduction(self, attacker, victim, damage);
         }
+        if d2_mod::has_global_hooks() {
+            let (attacker_guid, attacker_kind) = {
+                let u = self.u(attacker);
+                (u.guid, u.kind as u8)
+            };
+            let (victim_guid, victim_kind, victim_class) = {
+                let u = self.u(victim);
+                (u.guid, u.kind as u8, u.class_id)
+            };
+            let mut payload = crate::mod_hooks::ServerCombatHitPayload {
+                attacker_guid,
+                attacker_kind,
+                victim_guid,
+                victim_kind,
+                victim_class,
+                phys: damage.phys,
+                fire: damage.fire,
+                light: damage.ltng,
+                cold: damage.cold,
+                mag: damage.mag,
+                pois: damage.pois,
+                dmg_total: damage.dmg_total,
+                hit_flags: damage.hit_flags as u32,
+            };
+            if let Some(report) = crate::mod_hooks::dispatch_combat_hit(&mut payload) {
+                if report.cancelled {
+                    damage.result_flags &= !3;
+                    return;
+                }
+                damage.phys = payload.phys;
+                damage.fire = payload.fire;
+                damage.ltng = payload.light;
+                damage.cold = payload.cold;
+                damage.mag = payload.mag;
+                damage.pois = payload.pois;
+                damage.dmg_total = payload.dmg_total;
+            }
+        }
         // Use events 6 and 2 for melee defense and 5 and 1 otherwise. Event 6 requires flag 0x20
         // without 0x80.
         if damage.result_flags & 0x20 == 0 && damage.result_flags & 1 != 0 {

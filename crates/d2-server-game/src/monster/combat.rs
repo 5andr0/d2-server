@@ -4931,12 +4931,28 @@ impl Ctx<'_> {
 
     /// Award the owner's hireling first, then share player experience in reverse join order.
     pub(super) fn award_kill_experience(&mut self, attacker: UnitId, victim: UnitId) {
-        let base = self.u(victim).stat(stat::EXPERIENCE);
+        let mut base = self.u(victim).stat(stat::EXPERIENCE);
         if base <= 0 {
             return;
         }
         let Some(killer) = self.kill_experience_owner(attacker, victim) else { return };
         let victim_level = self.u(victim).stat(stat::LEVEL);
+        if d2_mod::has_global_hooks() {
+            let mut payload = crate::mod_hooks::ServerUnitKilledPayload {
+                attacker_guid: self.u(attacker).guid,
+                killer_guid: self.u(killer).guid,
+                victim_guid: self.u(victim).guid,
+                victim_class: self.u(victim).class_id,
+                victim_level,
+                base_experience: base,
+            };
+            if let Some(report) = crate::mod_hooks::dispatch_unit_killed(&mut payload) {
+                if report.cancelled || payload.base_experience <= 0 {
+                    return;
+                }
+                base = payload.base_experience;
+            }
+        }
         self.award_hireling_experience(killer, attacker, victim_level, base);
         let party = self.st.combat.parties.get(&killer).copied().unwrap_or(NO_PARTY);
         let level = self.u(killer).stat(stat::LEVEL);

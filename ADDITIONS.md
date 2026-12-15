@@ -484,6 +484,42 @@ from base stats and equipped gear only (excluding temporary buffs and debuffs): 
 FCR)`, clamped to `100..=175`, calculated only for Act III Iron Wolf hirelings and always `0` for
 all other hireling types). Unowned NPCs and classic sessions never emit `0xE7`.
 
+## Modular mod system (`--mods-dir`)
+
+Pass `--mods-dir PATH` on any `d2-server` subcommand (`serve-tcpip`, `serve-control`, `serve-realm`,
+`serve-character`, `check-data`) to load modular mod packages (`<mod>/mod.toml`) powered by `d2-mod`.
+Pass `--no-mods` to disable modular mod loading even when `--mods-dir` is supplied. Unlike `--mod-dir`
+(which replaces whole `.txt` files and is excluded under `--d2r`), `--mods-dir` works across all data
+layouts (`--data legacy`, `--data d2r`, and `--d2r` native mode) and composes multiple mods cleanly
+across three tiers:
+
+1. **Keyed data patches (`mod.toml`):** `[[data_patches.tables]]` and raw asset overrides run through
+   `asset.read_raw` and `table.parse_tsv` before Excel `.txt` tables are compiled into `.bin`,
+   allowing multiple mods to edit different rows or columns of the same table without clobbering.
+2. **Sandboxed Wasm plugins (`wasmi`):** Core Wasm modules run with deterministic fuel metering and
+   memory caps, registering callbacks on any hook ID by name using the shared `d2r_host` / `d2r_mod_*`
+   ABI.
+3. **Native Rust plugins (`d2_mod::ModPlugin`):** Compiled-in plugins share the same deterministic
+   `(Phase, priority, registration_seq)` hook registry with zero serialization overhead.
+
+Both `d2-server --mods-dir` and `d2r-client --mods-dir` can point at the same `mods/` folder: each side
+dispatches its own hooks and compiles identical merged Excel `.txt` tables, keeping gameplay over the
+existing 1.14d wire protocol without adding custom opcodes. When no mods are loaded, every hook point
+returns after a single relaxed-atomic check (`d2_mod::has_global_hooks()`), leaving unmodded 1.14d runs
+bit-identical.
+
+Server-authoritative hook IDs (in addition to `d2-mod`'s `asset.read_raw`, `table.parse_tsv`,
+`lifecycle.startup`, `lifecycle.shutdown`, `lifecycle.world_enter`, `lifecycle.world_leave`, and
+`lifecycle.frame_tick`):
+
+| Hook ID | Fired at | Mutable fields / cancel effect |
+| --- | --- | --- |
+| `server.drop.roll` | Start of treasure-class drop roll | `magic_find`, `forced_quality`, `max_items`, `extra_picks`; cancel suppresses drop |
+| `server.combat.hit` | After defensive reduction, before life loss | `phys`, `fire`, `light`, `cold`, `mag`, `pois`, `dmg_total`; cancel negates hit |
+| `server.unit.killed` | On monster kill experience award | `base_experience`; cancel suppresses XP gain |
+| `server.skill.cast` | Start of unit skill cast | `skill_level`; cancel refuses cast |
+| `server.cube.transmute` | After Horadric Cube recipe match, before output spawn | Inspect `recipe_index` / `input_codes`; cancel blocks transmute without consuming inputs |
+
 ## Test and debug
 
 Set `D2_SERVER_TIME_SCALE` (`1..=60`, default `1`) in automated tests to accelerate the virtual

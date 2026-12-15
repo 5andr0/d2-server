@@ -731,6 +731,26 @@ impl Loot {
             }
             let items = &inventory.items;
             if validate_inputs(tables, player, items, &cube, recipe, &mut entries) {
+                if d2_mod::has_global_hooks() {
+                    let input_codes: Vec<String> = cube
+                        .iter()
+                        .filter_map(|&idx| items.get(idx))
+                        .filter_map(|item| tables.item(item.class_id))
+                        .map(|row| String::from_utf8_lossy(&row.code_bytes()).trim_end().to_owned())
+                        .collect();
+                    let mut payload = crate::mod_hooks::ServerCubeTransmutePayload {
+                        player_class: player.class_id as u8,
+                        player_level: player.level,
+                        difficulty: player.difficulty,
+                        recipe_index: index,
+                        input_codes,
+                    };
+                    if let Some(report) = crate::mod_hooks::dispatch_cube_transmute(&mut payload)
+                        && report.cancelled
+                    {
+                        return Transmute::default();
+                    }
+                }
                 let mut result = self.generate_output(client, player, host, index, &entries, &cube);
                 result.recipe = Some(index);
                 return result;
