@@ -119,7 +119,8 @@ impl Fight {
                 | d2r::WARLOCK_STATE
                 | d2r::WARLOCK_SKILL_SUCCESS
                 | d2r::MONSTER_STATUS
-                | d2r::HIRELING_SPEEDS => {
+                | d2r::HIRELING_SPEEDS
+                | d2r::DIFFICULTY_SCALING => {
                     d2r::frame_len(input).unwrap().unwrap()
                 }
                 0xA7..=0xA9 => {

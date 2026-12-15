@@ -29,6 +29,7 @@ impl Client {
         arrivals: impl IntoIterator<Item = Input>,
     ) -> Option<Departure> {
         let mut arrivals = arrivals.into_iter();
+        let mut difficulty_scaling = None;
         drain_active_inputs(
             policy,
             &mut self.deferred,
@@ -37,6 +38,7 @@ impl Client {
             || arrivals.next().unwrap_or(Input::Pending),
             &mut self.undecoded,
             &mut self.stash,
+            &mut difficulty_scaling,
             |packet| self.commands.push(packet.frame),
         )
     }

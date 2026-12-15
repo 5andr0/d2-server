@@ -623,6 +623,7 @@ fn read_message(inbound: &mut Inbound<TcpStream>, native: bool) -> Result<Event,
                     | d2r::WARLOCK_SKILL_SUCCESS
                     | d2r::MONSTER_STATUS
                     | d2r::HIRELING_SPEEDS
+                    | d2r::DIFFICULTY_SCALING
             )
         {
             if d2r::frame_len(&buffer).map_err(|e| e.to_string())?.is_some() {

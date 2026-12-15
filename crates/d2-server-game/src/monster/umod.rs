@@ -1446,8 +1446,8 @@ impl Ctx<'_> {
             return None;
         };
         let rules = self.st.class_rules(unit);
-        // Count living players.
-        let players = crate::monster::live::dead_state::count_living_players(&self.st);
+        // Count effective players for NoDrop scaling.
+        let players = self.st.effective_drop_players();
         let game = crate::item::ground::DropGame {
             expansion: rules.expansion,
             difficulty: rules.difficulty,

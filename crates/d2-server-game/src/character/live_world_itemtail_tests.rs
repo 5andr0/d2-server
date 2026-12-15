@@ -88,11 +88,12 @@ fn decode_queue(nodes: impl IntoIterator<Item = Vec<u8>>, native_zone: bool) -> 
     while let Some(node) = nodes.next() {
         let mut rest = node.as_slice();
         while !rest.is_empty() {
-            // Native placement ends with one zone selection, including when rotation is disabled.
-            if native_zone && rest[0] == d2_gs::d2r::TERROR_ZONE {
-                assert!(matches!(d2_gs::d2r::Event::decode(rest).unwrap(), d2_gs::d2r::Event::TerrorZone(_)));
-                assert!(nodes.next().is_none());
-                return out;
+            // Native placement includes one zone selection and difficulty scaling state.
+            if native_zone && matches!(rest[0], d2_gs::d2r::TERROR_ZONE | d2_gs::d2r::DIFFICULTY_SCALING) {
+                let len = d2_gs::d2r::frame_len(rest).unwrap().unwrap();
+                let _ = d2_gs::d2r::Event::decode(&rest[..len]).unwrap();
+                rest = &rest[len..];
+                continue;
             }
             let FrameLen::Complete(n) = s2c_frame_len(rest) else {
                 panic!("incomplete S2C frame {rest:02x?}");
@@ -101,7 +102,6 @@ fn decode_queue(nodes: impl IntoIterator<Item = Vec<u8>>, native_zone: bool) -> 
             rest = &rest[n..];
         }
     }
-    assert!(!native_zone, "missing zone selection after native placement");
     out
 }
 

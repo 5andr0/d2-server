@@ -38,7 +38,8 @@ fn updates(world: &mut LiveWorld, peer: Peer, guid: u32) -> Vec<Update> {
             | d2r::WARLOCK_STATE
             | d2r::WARLOCK_SKILL_SUCCESS
             | d2r::MONSTER_STATUS
-            | d2r::HIRELING_SPEEDS => {
+            | d2r::HIRELING_SPEEDS
+            | d2r::DIFFICULTY_SCALING => {
                 let len = d2r::frame_len(input).unwrap().unwrap();
                 match Event::decode(&input[..len]).unwrap() {
                     Event::MonsterStatus { unit_id, level, immunities } if unit_id == guid => {
@@ -312,5 +313,152 @@ fn native_d2r_hireling_speeds_broadcast_on_spawn_and_merc_equip_only() {
                 "peer {index} should receive restored base speeds on merc unequip"
             );
         }
+    }
+}
+
+#[test]
+fn native_d2r_difficulty_scaling_chat_opcode_and_join_notice() {
+    use crate::{
+        character::native_load::{
+            NativeAdmission, NativeTables,
+            tests::{initialized_warlock, native_paths},
+        },
+        data_source::DataRoot,
+        save_transfer::UploadGameSpec,
+        session::{ApplicationLoad, queue_load_into},
+    };
+    use std::num::NonZeroU32;
+    let chat_packet = |text: &str| {
+        let mut p = vec![0x15, 0x01, 0x00];
+        p.extend_from_slice(text.as_bytes());
+        p.push(0);
+        p.push(0);
+        p
+    };
+    let extract = |world: &mut LiveWorld, peer: Peer| -> (Vec<(Option<u8>, u8)>, Vec<String>) {
+        let bytes = world.flush(peer, false).concat();
+        let mut input = bytes.as_slice();
+        let mut scalings = Vec::new();
+        let mut chats = Vec::new();
+        while let Some(&opcode) = input.first() {
+            let len = match opcode {
+                d2r::TERROR_ZONE
+                | d2r::WARLOCK_STATE
+                | d2r::WARLOCK_SKILL_SUCCESS
+                | d2r::MONSTER_STATUS
+                | d2r::HIRELING_SPEEDS
+                | d2r::DIFFICULTY_SCALING => {
+                    let len = d2r::frame_len(input).unwrap().unwrap();
+                    if let Event::DifficultyScaling { custom, effective_players } = Event::decode(&input[..len]).unwrap() {
+                        scalings.push((custom, effective_players));
+                    }
+                    len
+                }
+                _ => {
+                    let FrameLen::Complete(len) = s2c_frame_len(input) else { panic!("invalid frame {opcode:#x}") };
+                    if let ServerMessage::Chat(msg) = ServerMessage::decode(&input[..len]).unwrap() {
+                        let text = String::from_utf8_lossy(&msg.message).trim_end_matches('\0').to_owned();
+                        chats.push(text);
+                    }
+                    len
+                }
+            };
+            input = &input[len..];
+        }
+        (scalings, chats)
+    };
+
+    for path in native_paths() {
+        let root = DataRoot::native_d2r(path);
+        root.share_reads();
+        let mut source = root.open(true).unwrap();
+        let tables = NativeTables::read(&mut source).unwrap();
+
+        let admit_player = |name: &str, seed_id: u32| {
+            let mut save = initialized_warlock();
+            save.head.header.preview_name = name.as_bytes().to_vec();
+            save.head.header.preview_name.resize(96, 0);
+            let saved_name = save.name();
+            let game = UploadGameSpec {
+                char_name: &saved_name,
+                expansion: true,
+                hardcore: true,
+                difficulty: 0,
+                ladder: false,
+                is_bnet: false,
+            };
+            let bytes = save.encode_native(tables.save_tables()).unwrap();
+            let mut admission = NativeAdmission::from_network_save(&bytes, &game, 3, &tables).unwrap().unwrap();
+            let id = NonZeroU32::new(seed_id).unwrap();
+            let ApplicationLoad::ReadyGrouped(load) = admission.load_for_peer(id).unwrap() else {
+                panic!("native load");
+            };
+            let player = admission.live_player(id).unwrap();
+            (admission, load, player)
+        };
+
+        let (adm1, load1, player1) = admit_player("HostHero\0", 1);
+        let mut world = LiveWorld::create(&root, &player1, 2).unwrap();
+        let peer1 = Peer { identity: PeerIdentity(1), connection: ConnectionId(1) };
+        world.admit(peer1, player1.client.clone(), &player1, &load1, adm1.load_priming_at(), &queue_load_into).unwrap();
+        world.game.clients[0].connection_state = STATE_IN_GAME;
+
+        // Initial Auto join: receives 0xE8 (Auto, 1), no custom chat notice.
+        let (scalings, chats) = extract(&mut world, peer1);
+        assert_eq!(scalings, vec![(None, 1)]);
+        assert!(chats.is_empty(), "auto join should not spam chat: {chats:?}");
+
+        // `/players 8` updates custom scaling, monster_player_count, 0xE8, and system chat.
+        world.apply(peer1, &chat_packet("/players 8"));
+        assert_eq!(world.difficulty_scaling(), (Some(8), 8));
+        assert_eq!(world.area.st.monster_player_count(), 8);
+        assert_eq!(world.area.st.effective_drop_players(), 8);
+        let (scalings, chats) = extract(&mut world, peer1);
+        assert_eq!(scalings, vec![(Some(8), 8)]);
+        assert_eq!(chats, vec!["Players set to 8."]);
+
+        // Second player joining while custom scaling is active gets BOTH 0xE8 and the server chat notice.
+        let (adm2, load2, player2) = admit_player("JoinHero\0", 2);
+        let peer2 = Peer { identity: PeerIdentity(2), connection: ConnectionId(2) };
+        world.admit(peer2, player2.client.clone(), &player2, &load2, adm2.load_priming_at(), &queue_load_into).unwrap();
+        world.game.clients[1].connection_state = STATE_IN_GAME;
+        let (scalings2, chats2) = extract(&mut world, peer2);
+        assert_eq!(scalings2, vec![(Some(8), 8)]);
+        assert!(chats2.iter().any(|c| c == "Players set to 8."), "joining player must get custom scaling notice: {chats2:?}");
+
+        // `/players auto` restores Auto mode with effective_players == 2 and broadcasts to both clients.
+        world.apply(peer1, &chat_packet("/players auto"));
+        assert_eq!(world.difficulty_scaling(), (None, 2));
+        for peer in [peer1, peer2] {
+            let (scalings, chats) = extract(&mut world, peer);
+            assert_eq!(scalings, vec![(None, 2)]);
+            assert_eq!(chats, vec!["Players set to auto (currently 2)."]);
+        }
+
+        // Invalid argument sends usage only to sender and keeps scaling unchanged.
+        world.apply(peer1, &chat_packet("/players 9"));
+        assert_eq!(world.difficulty_scaling(), (None, 2));
+        let (s1, c1) = extract(&mut world, peer1);
+        let (s2, c2) = extract(&mut world, peer2);
+        assert!(s1.is_empty() && s2.is_empty() && c2.is_empty());
+        assert_eq!(c1, vec!["Usage: /players <1-8|auto|reset|0>"]);
+
+        // Native 0xE8 path (`set_difficulty_scaling`) sets custom 5 and broadcasts to both.
+        world.set_difficulty_scaling(Some(5), true);
+        assert_eq!(world.difficulty_scaling(), (Some(5), 5));
+        for peer in [peer1, peer2] {
+            let (scalings, chats) = extract(&mut world, peer);
+            assert_eq!(scalings, vec![(Some(5), 5)]);
+            assert_eq!(chats, vec!["Players set to 5."]);
+        }
+
+        // `/players 0` resets back to Auto (2), then peer2 leaving broadcasts Auto (1) to peer1.
+        world.apply(peer2, &chat_packet("/players 0"));
+        let _ = extract(&mut world, peer1);
+        let _ = extract(&mut world, peer2);
+        world.remove(peer2);
+        assert_eq!(world.difficulty_scaling(), (None, 1));
+        let (scalings_after_leave, _) = extract(&mut world, peer1);
+        assert_eq!(scalings_after_leave, vec![(None, 1)]);
     }
 }

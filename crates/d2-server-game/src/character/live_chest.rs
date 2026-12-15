@@ -228,8 +228,8 @@ pub(super) fn object_drops(world: &mut World<'_>, st: &mut State, game: &Game) {
     }
     let Some(mut loot) = st.loot.take() else { return };
     let (difficulty, expansion) = (st.rules.difficulty, st.rules.expansion);
-    // Sample at drop time so departures and revivals before a delayed opening take effect.
-    let players = crate::monster::live::dead_state::count_living_players(st);
+    // Sample at drop time so departures, revivals, and /players changes before a delayed opening take effect.
+    let players = st.effective_drop_players();
     for request in drops {
         let (ObjectRequest::ChestDrops { guid, client, .. } | ObjectRequest::SparklyChestDrops { guid, client, .. }) = request else { continue };
         let Some(object) = world.object(guid).cloned() else { continue };
@@ -244,7 +244,7 @@ pub(super) fn object_drops(world: &mut World<'_>, st: &mut State, game: &Game) {
         });
         let unit = world.population.units.iter().position(|unit| unit.kind == UNIT_OBJECT && unit.guid as u32 == guid);
         let treasure = chest_treasure(world, &loot, level, difficulty, expansion);
-        let party_in_level = client.map_or(1, |client| living_party_in_level(world, st, game, client));
+        let party_in_level = client.map_or(1, |client| living_party_in_level(world, st, game, client)).min(players.max(1));
         let victim_room = Some(world.global_room(object.room) as u32);
         let closed_non_ladder = st.closed_non_ladder();
         let mut chest = Chest {

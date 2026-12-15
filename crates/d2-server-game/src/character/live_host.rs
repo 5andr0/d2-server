@@ -177,6 +177,13 @@ impl MultiPeerApplication for LiveCharacters {
         true
     }
 
+    fn difficulty_scaling_request(&mut self, _peer: Peer, custom: Option<u8>) -> io::Result<()> {
+        if let Some(world) = self.world.as_mut() {
+            world.set_difficulty_scaling(custom, true);
+        }
+        Ok(())
+    }
+
     fn advance(&mut self, _: u32, inputs: &[PeerInput]) -> io::Result<Vec<PeerReply>> {
         for input in inputs {
             self.seat_mut(input.peer)?.apply_command(&input.message);

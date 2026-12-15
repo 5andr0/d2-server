@@ -56,9 +56,12 @@ const EVENT_WHISPER_SQUELCHED: u8 = 0x0D;
 /// Chat message types in 0x26.
 const CHAT_PUBLIC: u8 = 0x01;
 const CHAT_WHISPER: u8 = 0x02;
+const CHAT_SYSTEM: u8 = 0x04;
 const CHAT_WHISPER_ECHO: u8 = 0x06;
 /// Chat message subtype in 0x26.
 const CHAT_SUBTYPE_STANDARD: u8 = 0x02;
+/// Gold text color for server chat notifications.
+const CHAT_COLOR_SYSTEM: u8 = 0x04;
 /// Expansion and classic item formats.
 const ITEM_FORMAT_EXPANSION: u16 = 0x65;
 const ITEM_FORMAT_CLASSIC: u16 = 2;
@@ -177,6 +180,9 @@ impl LiveWorld {
             .unwrap_or_else(|| i32::from(self.game.clients[index].level)) as u8;
 
         let is_whisper = (1..=15).contains(&target.len());
+        if !is_whisper && self.try_players_chat_command(index, message) {
+            return Status::Ok;
+        }
         let msg_type = if is_whisper { CHAT_WHISPER } else { CHAT_PUBLIC };
 
         let Ok(pkt) = writers::chat_start(&ChatStart {
@@ -270,6 +276,80 @@ impl LiveWorld {
             }
         }
         Status::Ok
+    }
+
+    /// Send a server system chat notice (`0x26`, type `0x04`) to one client or all in-game clients.
+    pub(super) fn send_system_chat(&mut self, recipient: Option<usize>, message: &[u8]) {
+        let Ok(pkt) = writers::chat_start(&ChatStart {
+            message_type: CHAT_SYSTEM,
+            language: 0,
+            sub_type: CHAT_SUBTYPE_STANDARD,
+            guid: 0,
+            message_color: CHAT_COLOR_SYSTEM,
+            color: 0,
+            name: b"",
+            message,
+        }) else {
+            return;
+        };
+        match recipient {
+            Some(index) => {
+                if let Some(client) = self.game.clients.get_mut(index) {
+                    client.queue_packet(&pkt);
+                }
+            }
+            None => {
+                for client in &mut self.game.clients {
+                    if client.connection_state == STATE_IN_GAME {
+                        client.queue_packet(&pkt);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handle `/players <1..=8|auto|reset|0>` public chat commands across all game modes.
+    fn try_players_chat_command(&mut self, index: usize, raw: &[u8]) -> bool {
+        let Ok(text) = std::str::from_utf8(raw) else {
+            return false;
+        };
+        let trimmed = text.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("/players")
+            .or_else(|| {
+                trimmed
+                    .get(..8)
+                    .filter(|head| head.eq_ignore_ascii_case("/players"))
+                    .map(|_| &trimmed[8..])
+            })
+        else {
+            return false;
+        };
+        if !rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_whitespace() || c.is_ascii_digit()) {
+            return false;
+        }
+        let arg = rest.trim();
+        if arg.is_empty() {
+            let (custom, effective) = self.difficulty_scaling();
+            let notice = match custom {
+                Some(n) => format!("Players set to {n}."),
+                None => format!("Players set to auto (currently {effective})."),
+            };
+            self.send_system_chat(Some(index), notice.as_bytes());
+            return true;
+        }
+        if arg == "0" || arg.eq_ignore_ascii_case("auto") || arg.eq_ignore_ascii_case("reset") {
+            self.set_difficulty_scaling(None, true);
+            return true;
+        }
+        if let Ok(n) = arg.parse::<u8>()
+            && (1..=8).contains(&n)
+        {
+            self.set_difficulty_scaling(Some(n), true);
+            return true;
+        }
+        self.send_system_chat(Some(index), b"Usage: /players <1-8|auto|reset|0>");
+        true
     }
 
     /// Carried items are always in reach. Other targets must exist in the same act and fall within

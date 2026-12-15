@@ -138,6 +138,7 @@ pub enum Compression {
 pub(crate) enum PeerReceive {
     Game(Receive),
     Stash,
+    DifficultyScaling,
 }
 
 pub enum Receive {
@@ -154,6 +155,7 @@ pub struct Connection<S> {
     stream: S,
     // Follows the negotiated socket through a realm router handoff.
     pub(crate) shared_stash: bool,
+    pub(crate) difficulty_scaling: bool,
     // Prefix received before the writer completed the load, including partial frames.
     before_load: usize,
     input: Vec<u8>,
@@ -173,6 +175,7 @@ impl<S: Read + Write> Connection<S> {
         Self {
             stream,
             shared_stash: false,
+            difficulty_scaling: false,
             before_load: 0,
             input: Vec::new(),
             codebook: (compression == Compression::Huffman).then(Codebook::default),
@@ -199,6 +202,9 @@ impl<S: Read + Write> Connection<S> {
         match self.poll_peer()? {
             PeerReceive::Game(received) => Ok(received),
             PeerReceive::Stash => Err(io::Error::new(io::ErrorKind::InvalidData, "stash before admission")),
+            PeerReceive::DifficultyScaling => {
+                Err(io::Error::new(io::ErrorKind::InvalidData, "difficulty scaling before admission"))
+            }
         }
     }
 
@@ -324,6 +330,15 @@ impl<S: Read + Write> Connection<S> {
             )),
             Some(0x6c | 0xb2) if self.shared_stash => return Err(io::Error::new(
                 io::ErrorKind::InvalidData, "ordinary upload in shared session",
+            )),
+            Some(d2_gs::d2r::DIFFICULTY_SCALING) if self.difficulty_scaling => {
+                let Some(size) = d2_gs::d2r::frame_len(&self.input)? else { return Ok(None) };
+                self.frame.clear();
+                self.frame.extend(self.input.drain(..size));
+                return Ok(Some(PeerReceive::DifficultyScaling));
+            }
+            Some(d2_gs::d2r::DIFFICULTY_SCALING) => return Err(io::Error::new(
+                io::ErrorKind::InvalidData, "unnegotiated difficulty scaling",
             )),
             _ => {}
         }

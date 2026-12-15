@@ -193,19 +193,19 @@ pub(crate) struct BeltUse {
     pub(crate) do_done: bool,
 }
 
-/// Scale life restoration by player class.
+/// Scale life restoration by player class (`charstats.txt` `HealthPotionPercent`).
 fn life_bonus(class_id: i32, value: i32) -> i32 {
     match class_id {
-        0 | 3 | 6 => (value >> 1).wrapping_add(value),
+        0 | 3 | 6 | 7 => (value >> 1).wrapping_add(value),
         4 => value.wrapping_mul(2),
         _ => value,
     }
 }
 
-/// Scale mana restoration by player class.
+/// Scale mana restoration by player class (`charstats.txt` `ManaPotionPercent`).
 fn mana_bonus(class_id: i32, value: i32) -> i32 {
     match class_id {
-        1 | 2 | 5 => value.wrapping_mul(2),
+        1 | 2 | 5 | 7 => value.wrapping_mul(2),
         0 | 3 | 6 => (value >> 1).wrapping_add(value),
         _ => value,
     }
@@ -1583,12 +1583,120 @@ mod tests {
 
     #[test]
     fn class_bonuses_follow_item_rules() {
-        // Classes 0, 3 and 6 receive 1.5 times the life gain. Barbarians receive double.
-        assert_eq!([0, 1, 2, 3, 4, 5, 6].map(|c| life_bonus(c, 100)), [150, 100, 100, 150, 200, 100, 150]);
-        // Sorceresses, necromancers and druids receive double mana. Classes 0, 3 and 6 receive 1.5
-        // times the gain.
-        assert_eq!([0, 1, 2, 3, 4, 5, 6].map(|c| mana_bonus(c, 100)), [150, 200, 200, 150, 100, 200, 150]);
+        // Classes 0, 3, 6 and 7 (Warlock) receive 1.5 times life; Barbarians receive double.
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|c| life_bonus(c, 100)), [150, 100, 100, 150, 200, 100, 150, 150]);
+        // Sorceresses, necromancers, druids and warlocks receive double mana; classes 0, 3 and 6 receive 1.5 times.
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|c| mana_bonus(c, 100)), [150, 200, 200, 150, 100, 200, 150, 200]);
         assert_eq!(life_bonus(0, 7), 10, "(v >> 1) + v");
+    }
+
+    #[test]
+    fn critical_potion_rolls_double_life_or_mana_and_stack_duration_and_rate() {
+        use crate::item::ground::LootData;
+        use crate::item::tables::{ITEMS_STRIDE, ItemRow, ItemTables, StatSave};
+
+        // Compiled item calc bytecode: offset 0 is reserved (empty), offset 1 -> 100, offset 4 -> 30.
+        let items_code = vec![0x00, 0x07, 100, 0x00, 0x07, 30, 0x00];
+        let make_row = |state: i16, stat: i16| {
+            let mut bytes = vec![0u8; ITEMS_STRIDE];
+            bytes[0x98..0x9a].copy_from_slice(&state.to_le_bytes());
+            bytes[0x9e..0xa0].copy_from_slice(&stat.to_le_bytes());
+            bytes[0xa0..0xa2].copy_from_slice(&(-1i16).to_le_bytes());
+            bytes[0xa2..0xa4].copy_from_slice(&(-1i16).to_le_bytes());
+            // spell_calc(0) = offset 4 (30), spell_len = offset 1 (100)
+            bytes[0xa4..0xa8].copy_from_slice(&4u32.to_le_bytes());
+            bytes[0xb0..0xb4].copy_from_slice(&1u32.to_le_bytes());
+            ItemRow(bytes)
+        };
+        let hp_row = make_row(STATE_HEALTHPOT as i16, unit_stat::HPREGEN as i16);
+        let mp_row = make_row(STATE_MANAPOT as i16, unit_stat::MANARECOVERY as i16);
+
+        let mut stat_save = vec![StatSave::default(); 80];
+        stat_save[unit_stat::HPREGEN as usize].val_shift = 0;
+        stat_save[unit_stat::MANARECOVERY as usize].val_shift = 0;
+        let mut tables = ItemTables::synthetic(vec![hp_row.clone(), mp_row.clone()], vec![], vec![]);
+        tables.stat_save = stat_save;
+        let mut data = LootData::new(tables);
+        data.items_code = items_code;
+        data.states_count = 128;
+
+        let drink_once = |row: &ItemRow, class_id: i32, vit: i32, enr: i32, seed_lo: u32, frame: u32, vitals: &mut PlayerVitals| {
+            let mut seed = Seed::from_words(seed_lo, 0x1234_5678);
+            let mut states = UnitStates::default();
+            let rules = StateRules::default();
+            let mut drinker = Drinker {
+                guid: 1,
+                class_id,
+                vitality: vit,
+                energy: enr,
+                strength: 10,
+                dexterity: 10,
+                level: 10,
+                expansion: true,
+                seed: &mut seed,
+                vitals,
+                frame,
+                in_town: false,
+                trade_blocks_use: false,
+                states: &mut states,
+                state_rules: &rules,
+                merc: None,
+                blood_golem: None,
+                quest_record: &[],
+                other_scroll_bonus: 0,
+                town_portal: None,
+            };
+            let mut out = BeltUse::default();
+            assert!(apply_consumable_effects(&data, row, &mut drinker, false, &mut out).unwrap());
+        };
+
+        // Sorceress (1x life, 2x mana): base hp = 30 << 8 = 7680 over 100 frames => rate 76 (normal) or 153 (crit 2x).
+        let mut saw_normal_hp = false;
+        let mut saw_crit_hp = false;
+        for seed_lo in 1u32..200 {
+            let mut vitals = PlayerVitals { max_life: 500 << 8, hitpoints: 100 << 8, ..Default::default() };
+            drink_once(&hp_row, 1, 200, 200, seed_lo, 10, &mut vitals);
+            let pot = vitals.health_pot.expect("health pot active");
+            assert_eq!(pot.expire_frame, 110);
+            match pot.regen {
+                76 => saw_normal_hp = true,
+                153 => saw_crit_hp = true,
+                other => panic!("unexpected hp regen rate {other}"),
+            }
+            if saw_normal_hp && saw_crit_hp {
+                break;
+            }
+        }
+        assert!(saw_normal_hp && saw_crit_hp, "vitality must produce both normal and 2x critical healing procs");
+
+        // Warlock (2x mana): base mp = 60 << 8 = 15360 over 100 frames => rate 153 (normal) or 307 (crit 2x).
+        let mut saw_normal_mp = false;
+        let mut saw_crit_mp = false;
+        for seed_lo in 1u32..200 {
+            let mut vitals = PlayerVitals { max_mana: 500 << 8, mana: 100 << 8, ..Default::default() };
+            drink_once(&mp_row, 7, 200, 200, seed_lo, 10, &mut vitals);
+            let pot = vitals.mana_pot.expect("mana pot active");
+            assert_eq!(pot.expire_frame, 110);
+            match pot.regen {
+                153 => saw_normal_mp = true,
+                307 => saw_crit_mp = true,
+                other => panic!("unexpected mp regen rate {other}"),
+            }
+            if saw_normal_mp && saw_crit_mp {
+                break;
+            }
+        }
+        assert!(saw_normal_mp && saw_crit_mp, "energy must produce both normal and 2x critical mana procs");
+
+        // Stacking two healing potions with 0 vitality (no crit): durations add and rate blends cleanly.
+        let mut vitals = PlayerVitals { max_life: 500 << 8, hitpoints: 100 << 8, ..Default::default() };
+        drink_once(&hp_row, 1, 0, 0, 1, 10, &mut vitals);
+        let first = vitals.health_pot.unwrap();
+        assert_eq!((first.expire_frame, first.regen), (110, 76));
+        drink_once(&hp_row, 1, 0, 0, 1, 60, &mut vitals); // 50 frames remaining + 100 new = 150 frames -> expire 210
+        let second = vitals.health_pot.unwrap();
+        assert_eq!(second.expire_frame, 210);
+        assert_eq!(second.regen, (76 * 50 + (30 << 8)) / 150);
     }
 
     /// Group zero leaves states intact. Other groups clear matching lists, including the requested

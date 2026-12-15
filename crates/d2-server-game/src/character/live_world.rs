@@ -2884,6 +2884,7 @@ impl LiveWorld {
         // Wait for successful placement before a creator can unlock the game. Room
         // population runs during the next frame, after this initial selection.
         self.refresh_terror_zone(Some(index))?;
+        self.notify_difficulty_scaling_on_join(index);
         // Only a new admission can reset a fight in progress. Returning to
         // the summit through a portal or joining a finished game preserves it.
         if self.area.st.rules.native_d2r && !self.area.st.colossal.living.is_empty()
@@ -2993,6 +2994,89 @@ impl LiveWorld {
             out.push(ServerMessage::ActTimer(timer));
         }
         (out, new_priming.or(priming_at))
+    }
+
+    /// Return the active difficulty scaling mode (`None` = Auto, `Some(1..=8)` = Custom)
+    /// and the effective player count (`1..=8`).
+    pub fn difficulty_scaling(&self) -> (Option<u8>, u8) {
+        let custom = self.area.st.custom_players;
+        let effective = custom.unwrap_or_else(|| self.slots.iter().flatten().count().clamp(1, 8) as u8);
+        (custom, effective)
+    }
+
+    /// Update monster difficulty scaling (`None` = Auto, `Some(1..=8)` = Custom), broadcast
+    /// `0xE8` to native clients, and optionally broadcast a server chat notice to all clients.
+    pub fn set_difficulty_scaling(&mut self, custom: Option<u8>, announce_chat: bool) {
+        let custom = custom.map(|n| n.clamp(1, 8));
+        self.area.st.custom_players = custom;
+        let (_, effective) = self.difficulty_scaling();
+        self.broadcast_difficulty_scaling_event(None, custom, effective);
+        if announce_chat {
+            let notice = match custom {
+                Some(n) => format!("Players set to {n}."),
+                None => format!("Players set to auto (currently {effective})."),
+            };
+            self.send_system_chat(None, notice.as_bytes());
+        }
+    }
+
+    fn broadcast_difficulty_scaling_event(&mut self, recipient: Option<usize>, custom: Option<u8>, effective: u8) {
+        if !self.area.st.rules.native_d2r {
+            return;
+        }
+        let Ok(bytes) = d2_gs::d2r::Event::DifficultyScaling { custom, effective_players: effective }.encode() else {
+            return;
+        };
+        match recipient {
+            Some(index) => {
+                if self.slots.get(index).and_then(|s| s.as_ref()).is_some_and(|s| s.native_items)
+                    && let Some(client) = self.game.clients.get_mut(index)
+                {
+                    client.queue_packet(&bytes);
+                }
+            }
+            None => {
+                for (index, slot) in self.slots.iter().enumerate() {
+                    if slot.as_ref().is_some_and(|s| s.native_items)
+                        && let Some(client) = self.game.clients.get_mut(index)
+                        && client.connection_state == STATE_IN_GAME
+                    {
+                        client.queue_packet(&bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    fn notify_difficulty_scaling_on_join(&mut self, joining: usize) {
+        let (custom, effective) = self.difficulty_scaling();
+        // Always sync the joining native client; in Auto mode also update already-in-game native clients.
+        self.broadcast_difficulty_scaling_event(Some(joining), custom, effective);
+        if custom.is_none() && self.area.st.rules.native_d2r {
+            if let Ok(bytes) = (d2_gs::d2r::Event::DifficultyScaling { custom, effective_players: effective }).encode() {
+                for (index, slot) in self.slots.iter().enumerate() {
+                    if index != joining
+                        && slot.as_ref().is_some_and(|s| s.native_items)
+                        && let Some(client) = self.game.clients.get_mut(index)
+                        && client.connection_state == STATE_IN_GAME
+                    {
+                        client.queue_packet(&bytes);
+                    }
+                }
+            }
+        }
+        // Inform joining players (especially 1.14d clients) when custom difficulty scaling is active.
+        if let Some(n) = custom {
+            let notice = format!("Players set to {n}.");
+            self.send_system_chat(Some(joining), notice.as_bytes());
+        }
+    }
+
+    fn notify_difficulty_scaling_on_leave(&mut self) {
+        let (custom, effective) = self.difficulty_scaling();
+        if custom.is_none() {
+            self.broadcast_difficulty_scaling_event(None, custom, effective);
+        }
     }
 
     /// Server disconnects announce the account before cleanup. Dropped connections send event 0
@@ -3137,6 +3221,7 @@ impl LiveWorld {
         self.game.update_list.retain(|&unit| unit != index);
         self.game.clients[index] = Client { client_no: index as i32 + 1, party_id: crate::egress::frame::NO_PARTY, ..Client::default() };
         self.slots[index] = None;
+        self.notify_difficulty_scaling_on_leave();
         if let Err(error) = self.apply_quest_requests(leave_requests) {
             eprintln!("live world: leave quest requests failed: {error}");
         }

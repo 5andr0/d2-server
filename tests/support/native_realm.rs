@@ -116,6 +116,7 @@ fn observe_message(peer: &mut Inbound<TcpStream>, mut observe: impl FnMut(d2r::T
                 | d2r::WARLOCK_SKILL_SUCCESS
                 | d2r::MONSTER_STATUS
                 | d2r::HIRELING_SPEEDS
+                | d2r::DIFFICULTY_SCALING
         ) {
             let mut frame = first.to_vec();
             while d2r::frame_len(&frame).unwrap().is_none() {

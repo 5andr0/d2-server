@@ -2302,6 +2302,13 @@ impl<A> Seat<A> {
 }
 
 impl MultiPeerApplication for RealmApplication<'_> {
+    fn difficulty_scaling_request(&mut self, _peer: Peer, custom: Option<u8>) -> io::Result<()> {
+        if let Some(world) = self.live.as_mut().and_then(LiveRealm::installed) {
+            world.set_difficulty_scaling(custom, true);
+        }
+        Ok(())
+    }
+
     fn stash_request(&mut self, peer: Peer, request: d2_gs::stash::Request) -> io::Result<()> {
         let hero = self.attached[seat_index(peer.identity)?].as_mut()
             .filter(|c| c.peer == peer && c.saves.is_some() && c.sale.is_none())

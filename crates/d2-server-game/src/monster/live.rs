@@ -1207,6 +1207,8 @@ pub(crate) struct State {
     terror_zone: Option<(ActiveZone, i32)>,
     pub(crate) colossal: combat::colossal::Encounter,
     heralds: herald::Encounters,
+    /// Optional custom difficulty scaling (`1..=8`); `None` scales automatically by actual players.
+    pub(crate) custom_players: Option<u8>,
     /// The player combat state (`combat`); its rules stay `None` until installed.
     pub(crate) combat: combat::CombatState,
     /// The live AI hooks' state (`ai_view`).
@@ -1444,9 +1446,21 @@ impl State {
         true
     }
 
-    /// Monster initialization applies its own minimum to the current living count.
-    fn monster_player_count(&self) -> usize {
-        dead_state::count_living_players(self) as usize
+    /// Monster initialization applies its own minimum to the current living count,
+    /// unless a custom difficulty scaling override (`1..=8`) is active.
+    pub(crate) fn monster_player_count(&self) -> usize {
+        match self.custom_players {
+            Some(n) => usize::from(n.clamp(1, 8)),
+            None => dead_state::count_living_players(self) as usize,
+        }
+    }
+
+    /// Effective player count used for treasure/NoDrop scaling.
+    pub(crate) fn effective_drop_players(&self) -> i32 {
+        match self.custom_players {
+            Some(n) => i32::from(n.clamp(1, 8)),
+            None => dead_state::count_living_players(self),
+        }
     }
 }
 
@@ -1874,6 +1888,7 @@ impl Area {
             terror_zone: None,
             colossal: combat::colossal::Encounter::default(),
             heralds: herald::Encounters::default(),
+            custom_players: None,
             combat: combat::CombatState::default(),
             ai: ai_view::AiExt::default(),
             link_marks: std::collections::HashMap::new(),
@@ -1952,8 +1967,13 @@ impl Area {
         if spawns.is_empty() {
             return;
         }
-        // A single slot always scales as one player, even while that player is dead.
-        let player_count = if player_slots <= 1 { 1 } else { self.st.monster_player_count() };
+        // A single slot scales as one player in Auto mode, even while that player is dead.
+        // An explicit custom scaling override (1..=8) always takes precedence.
+        let player_count = match self.st.custom_players {
+            Some(n) => usize::from(n.clamp(1, 8)),
+            None if player_slots <= 1 => 1,
+            None => self.st.monster_player_count(),
+        };
         for spawn in spawns {
             let record = restored.iter().find(|record| record.guid == spawn.guid);
             if record.is_some_and(|record| record.expired_colossal_participant(&self.st.colossal)) {
@@ -6721,11 +6741,12 @@ impl Ctx<'_> {
             }
         });
         let rules = self.st.class_rules(unit);
+        let player_count = self.st.effective_drop_players();
         let game = crate::item::ground::DropGame {
             expansion: rules.expansion,
             difficulty: rules.difficulty,
-            player_count: dead_state::count_living_players(self.st),
-            party_in_level: party_in_level.unwrap_or(1),
+            player_count,
+            party_in_level: party_in_level.unwrap_or(1).min(player_count.max(1)),
             closed_non_ladder: self.st.closed_non_ladder(),
         };
         let u = self.u(unit);

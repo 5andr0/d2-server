@@ -1339,6 +1339,13 @@ impl MultiPeerApplication for TcpIpApplication<'_> {
         Ok(())
     }
 
+    fn difficulty_scaling_request(&mut self, _peer: Peer, custom: Option<u8>) -> io::Result<()> {
+        if let Some(world) = self.live.installed() {
+            world.set_difficulty_scaling(custom, true);
+        }
+        Ok(())
+    }
+
     fn stash_request(&mut self, peer: Peer, request: d2_gs::stash::Request) -> io::Result<()> {
         let seat = self.seats.iter_mut().find(|s| s.peer == peer && s.loaded && !s.native_save_failed)
             .ok_or_else(unknown_peer)?;

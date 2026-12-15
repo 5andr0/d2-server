@@ -294,6 +294,11 @@ pub trait MultiPeerApplication {
         Err(io::Error::other("shared request unsupported"))
     }
 
+    /// Apply a native D2R difficulty scaling request (`None` = Auto, `Some(1..=8)` = Custom).
+    fn difficulty_scaling_request(&mut self, _peer: Peer, _custom: Option<u8>) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Only this connection receives the batch. A final checkpoint is mandatory.
     fn stash_output(&mut self, peer: Peer, final_save: bool) -> io::Result<Vec<Vec<u8>>> {
         let _ = (peer, final_save);
@@ -2041,6 +2046,8 @@ fn admit(
         return Admission::Closed;
     };
     connection.shared_stash = profile.is_some_and(d2_gs::d2r::Profile::shared_stash);
+    connection.difficulty_scaling =
+        profile.is_some_and(|p| p.supports(d2_gs::d2r::CAP_DIFFICULTY_SCALING));
     while Instant::now() < deadline {
         if stop.is_requested() {
             return Admission::Stopped(connection);
@@ -2590,7 +2597,7 @@ impl Session<'_> {
                 }
                 Input::Stamp(received_at, _) => self.idle.refresh(received_at),
                 Input::Pending => break,
-                Input::Closed | Input::Packet(_) | Input::Stash(..) => {
+                Input::Closed | Input::Packet(_) | Input::Stash(..) | Input::DifficultyScaling(..) => {
                     self.close(false);
                     break;
                 }
@@ -2901,6 +2908,7 @@ impl Session<'_> {
             }
         }
         let mut stash = None;
+        let mut difficulty_scaling = None;
         let departure = drain_active_inputs(
             policy,
             &mut self.deferred_inputs,
@@ -2909,9 +2917,11 @@ impl Session<'_> {
             || self.io.try_input(),
             undecoded,
             &mut stash,
+            &mut difficulty_scaling,
             dispatch,
         );
         self.io.pending_stash = stash;
+        self.io.pending_difficulty_scaling = difficulty_scaling;
         #[cfg(feature = "test-support")]
         if matches!(departure, Some(Departure::Leave))
             && let Some((start, report)) = batch
@@ -2941,6 +2951,7 @@ fn drain_active_inputs(
     mut read: impl FnMut() -> Input,
     undecoded: &mut Vec<u8>,
     stash: &mut Option<d2_gs::stash::Request>,
+    difficulty_scaling: &mut Option<Option<u8>>,
     mut dispatch: impl FnMut(peer::Packet),
 ) -> Option<Departure> {
     for _ in 0..FRAME_INPUTS {
@@ -2976,7 +2987,11 @@ fn drain_active_inputs(
             Input::Packet(packet) if fresh => {
                 idle.refresh_for_command(&packet.message, || packet.received_at);
             }
-            Input::Stamp(received_at, _) | Input::Stash(received_at, _) if fresh => {
+            Input::Stamp(received_at, _)
+            | Input::Stash(received_at, _)
+            | Input::DifficultyScaling(received_at, _)
+                if fresh =>
+            {
                 idle.refresh(*received_at);
             }
             _ => {}
@@ -2992,6 +3007,10 @@ fn drain_active_inputs(
         if let Input::Stash(_, request) = input {
             *stash = Some(request);
             break;
+        }
+        if let Input::DifficultyScaling(_, custom) = input {
+            *difficulty_scaling = Some(custom);
+            continue;
         }
         if let Input::Stamp(_, id) = input {
             undecoded.push(id);
@@ -3388,6 +3407,11 @@ fn advance_frame_with(
     let mut addressed: BTreeMap<ConnectionId, Vec<ServerMessage>> = BTreeMap::new();
     let mut saturated = Vec::new();
     let advance = crate::stall_profile::span("advance");
+    for session in sessions.values_mut().filter(|s| s.active() && s.loaded) {
+        if let Some(custom) = session.io.pending_difficulty_scaling.take() {
+            application.difficulty_scaling_request(session.peer, custom)?;
+        }
+    }
     let replies = application.advance_with_clock(frame, &inputs, elapsed_millis)?;
     drop(advance);
     for session in sessions.values_mut().filter(|s| s.active() && s.loaded && s.io.shared_stash) {
@@ -8551,6 +8575,7 @@ mod tests {
                 Input::SetupTurn(_) => panic!("unexpected armed setup turn"),
                 Input::Stamp(..) => false,
                 Input::Stash(..) => panic!("unexpected stash request"),
+                Input::DifficultyScaling(..) => panic!("unexpected difficulty scaling request"),
             });
         }
         assert!(io.bootstrap(ApplicationLoad::Ready(Vec::new()), queue_active_pongs));

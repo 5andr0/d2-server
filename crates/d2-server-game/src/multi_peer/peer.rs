@@ -183,6 +183,7 @@ pub(super) struct PeerIo<'scope> {
     pub(super) native_d2r: bool,
     pub(super) shared_stash: bool,
     pub(super) pending_stash: Option<Request>,
+    pub(super) pending_difficulty_scaling: Option<Option<u8>>,
     inputs: Receiver<Input>,
     writer: Option<Sender<Job>>,
     state: Arc<WriterState>,
@@ -221,6 +222,7 @@ impl SetupTurn {
 pub(super) enum Input {
     Packet(Packet),
     Stash(u64, Request),
+    DifficultyScaling(u64, Option<u8>),
     /// A sized in-game frame rejected by the typed codec. Preserve its ID so the client and
     /// game activity stamps still advance for a status-only handler.
     Stamp(u64, u8),
@@ -300,6 +302,7 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
         native_d2r: catalogue.open_d2r_profile.is_some(),
         shared_stash,
         pending_stash: None,
+        pending_difficulty_scaling: None,
         inputs,
         writer: Some(write),
         state,
@@ -992,6 +995,21 @@ fn run_io<const NONBLOCKING_READS: bool>(
                     }
                     _ => return Err(invalid_stash("stash frame out of phase")),
                 }
+                Ok(Receive::Pending)
+            }
+            Ok(PeerReceive::DifficultyScaling) => {
+                let frame = connection.received_frame();
+                if !matches!(join, JoinStage::Active) {
+                    return Err(PeerError::Read(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "difficulty scaling request before active phase",
+                    )));
+                }
+                let custom = d2_gs::d2r::decode_difficulty_scaling_request(frame)
+                    .map_err(PeerError::Read)?;
+                inputs
+                    .try_send(Input::DifficultyScaling(elapsed_millis(), custom))
+                    .map_err(|error| PeerError::Read(io::Error::other(error)))?;
                 Ok(Receive::Pending)
             }
             Err(error) => Err(error),
