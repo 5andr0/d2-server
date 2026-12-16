@@ -1,87 +1,199 @@
-//! Built-in opt-in server companion plugin for `ragdoll-physics`.
+//! Built-in opt-in server companion plugin for `ragdoll-physics`
+//! (Author: Idea by 4Spartah, <https://www.nexusmods.com/diablo2resurrected/mods/1402>).
 //!
 //! Activates only when a `ragdoll-physics` mod package (with `builtin_plugin = "ragdoll-physics"`)
-//! is enabled in `--mods-dir` (offline TCP/IP or modded D2R 3.4 Realms). Keeps unmodded servers
-//! completely untouched.
+//! is enabled in `--mods-dir` (offline TCP/IP or modded D2R 3.4 Realms). Keeps unmodded / vanilla
+//! servers completely untouched via a single relaxed-atomic [`is_ragdoll_active`] check.
 //!
-//! ## Wire sub-protocol on the `ragdoll-physics` dynamic `0xEC` channel
-//! - `0x01` **S2C `CorpseAirborne`** (`8` bytes): `[0x01][unit_id: u32 LE][impulse_kind: u8][flight_ticks: u16 LE]`
-//!   - `impulse_kind`: `1` = Whirlwind, `2` = Tornado/Twister/Hurricane, `3` = Blast/Knockback
-//! - `0x02` **S2C `CorpseLanded`** (`13` bytes): `[0x02][unit_id: u32 LE][x: i32 LE][y: i32 LE]`
-//!   - Broadcast ONCE when the corpse lands on its authoritative walkable tile (`airborne = false`).
-//! - `0x03` **C2S `RequestCorpseTransport`** (`15` bytes):
-//!   `[0x03][unit_id: u32 LE][target_x: i32 LE][target_y: i32 LE][flight_ticks: u16 LE]`
-//!   - Optional bounded client sync request (`flight_ticks <= 75`, displacement `<= 25` subtiles).
+//! ## Wire sub-protocol on the `ragdoll-physics` dynamic `0xEC` channel (canonical LE binary)
+//! - `0x01` **S2C `CorpseGrab`** (`15` bytes):
+//!   `[0x01][corpse_id: u32 LE][caster_id: u32 LE][skill_id: u16 LE][missile_id: u32 LE]`
+//!   - Exclusively locks a grounded corpse to `(caster_id, skill_id, missile_id)` for vortex
+//!     skills: Whirlwind (`151`), Twister (`240`), Tornado (`245`), Hurricane (`250`).
+//!   - `missile_id` is `0` for caster-centered vortexes (Whirlwind, Hurricane) or the server's
+//!     active missile GUID for moving vortex missiles (Tornado, Twister).
+//!   - Marks the corpse `airborne = true` (unclickable/untargetable on server) with zero per-frame
+//!     position spam while carried.
+//! - `0x02` **S2C `CorpseLaunch`** (`15` bytes):
+//!   `[0x02][corpse_id: u32 LE][origin_x: f32 LE][origin_y: f32 LE][skill_id: u16 LE]`
+//!   - Launches nearby grounded, unlocked corpses for Corpse Explosion (`74`, excluding the
+//!     detonated corpse), Leap (`132`), Leap Attack (`143`), and War Cry (`154`), marking them
+//!     `airborne = true` during flight.
+//! - `0x03` **S2C `CorpseLand`** (`13` bytes):
+//!   `[0x03][corpse_id: u32 LE][target_x: f32 LE][target_y: f32 LE]`
+//!   - Broadcast once when the grabbing vortex ends or the launched corpse lands, after snapping
+//!     to the nearest walkable tile, updating the corpse's authoritative `(x, y)` + room + `0x69`
+//!     position sync, and clearing `airborne = false`.
+//! - `0x04` **C2S `RequestCorpseTransport`** (`15` bytes, optional bounded client sync):
+//!   `[0x04][corpse_id: u32 LE][target_x: f32 LE][target_y: f32 LE][flight_ticks: u16 LE]`
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use d2_mod::{
     HookFlow, LifecycleFrameTick, ModContext, ModNetTarget, ModPlugin, ModResult, Phase,
-    PluginMetadata, SerializedHookOutcome,
+    PluginMetadata,
 };
 
 pub const RAGDOLL_BUILTIN_NAME: &str = "ragdoll-physics";
-pub const SUB_OP_CORPSE_AIRBORNE: u8 = 0x01;
-pub const SUB_OP_CORPSE_LANDED: u8 = 0x02;
-pub const SUB_OP_REQUEST_TRANSPORT: u8 = 0x03;
 
-const IMPULSE_WHIRLWIND: u8 = 1;
-const IMPULSE_TORNADO: u8 = 2;
-const IMPULSE_BLAST: u8 = 3;
+/// S2C sub-opcode `0x01`: exclusive vortex corpse grab (`15` bytes).
+pub const SUB_OP_CORPSE_GRAB: u8 = 0x01;
+/// S2C sub-opcode `0x02`: radial explosion/stomp corpse launch (`15` bytes).
+pub const SUB_OP_CORPSE_LAUNCH: u8 = 0x02;
+/// S2C sub-opcode `0x03`: authoritative corpse landing on walkable tile (`13` bytes).
+pub const SUB_OP_CORPSE_LAND: u8 = 0x03;
+/// C2S sub-opcode `0x04`: optional bounded client transport request (`15` bytes).
+pub const SUB_OP_REQUEST_TRANSPORT: u8 = 0x04;
 
+pub const SKILL_CORPSE_EXPLOSION: u16 = 74;
+pub const SKILL_LEAP: u16 = 132;
+pub const SKILL_LEAP_ATTACK: u16 = 143;
+pub const SKILL_WHIRLWIND: u16 = 151;
+pub const SKILL_WAR_CRY: u16 = 154;
+pub const SKILL_TWISTER: u16 = 240;
+pub const SKILL_TORNADO: u16 = 245;
+pub const SKILL_HURRICANE: u16 = 250;
+
+const LAUNCH_THROW_DIST: i32 = 5;
+const LAUNCH_FLIGHT_TICKS: u16 = 16;
 const MAX_CLIENT_FLIGHT_TICKS: u16 = 75;
 const MAX_CLIENT_DISPLACEMENT: i32 = 25;
 
-#[derive(Clone, Copy, Debug)]
-struct ImpulseSpec {
-    kind: u8,
-    radius: i32,
-    throw_dist: i32,
-    flight_ticks: u16,
-    swirl: bool,
+static RAGDOLL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free ~1 ns check for whether the optional `ragdoll-physics` server companion is enabled.
+#[inline]
+pub fn is_ragdoll_active() -> bool {
+    RAGDOLL_ACTIVE.load(Ordering::Relaxed)
 }
 
-fn classify_skill_impulse(skill_id: i32) -> Option<ImpulseSpec> {
-    match skill_id {
-        // Whirlwind
-        151 => Some(ImpulseSpec {
-            kind: IMPULSE_WHIRLWIND,
-            radius: 6,
-            throw_dist: 5,
-            flight_ticks: 18,
-            swirl: true,
-        }),
-        // Twister (240), Tornado (245), Hurricane (250)
-        240 | 245 | 250 => Some(ImpulseSpec {
-            kind: IMPULSE_TORNADO,
-            radius: 7,
-            throw_dist: 6,
-            flight_ticks: 22,
-            swirl: true,
-        }),
-        // Corpse Explosion (74), Smite (97), Bash (126), Leap (132), Leap Attack (143),
-        // War Cry (154), Molten Boulder (229), Shock Wave (243), Mind Blast (273)
-        74 | 97 | 126 | 132 | 143 | 154 | 229 | 243 | 273 => Some(ImpulseSpec {
-            kind: IMPULSE_BLAST,
-            radius: 6,
-            throw_dist: 5,
-            flight_ticks: 16,
-            swirl: false,
-        }),
-        _ => None,
+/// Exclusive owner key for a vortex effect carrying grabbed corpses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VortexKey {
+    pub caster_id: u32,
+    pub skill_id: u16,
+    pub missile_id: u32,
+}
+
+/// Live vortex snapshot supplied by the game loop on each frame when [`is_ragdoll_active`] is true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveVortex {
+    pub caster_id: u32,
+    pub skill_id: u16,
+    pub missile_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub radius: i32,
+}
+
+impl ActiveVortex {
+    pub const fn key(&self) -> VortexKey {
+        VortexKey {
+            caster_id: self.caster_id,
+            skill_id: self.skill_id,
+            missile_id: self.missile_id,
+        }
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PendingImpulse {
-    origin_x: i32,
-    origin_y: i32,
-    spec: ImpulseSpec,
+/// Authoritative explosion / stomp launch impulse supplied by game skill handlers when
+/// [`is_ragdoll_active`] is true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RagdollBlast {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub skill_id: u16,
+    pub radius: i32,
+    /// Corpse GUID to exclude (e.g. the detonated corpse itself on Corpse Explosion `74`).
+    pub exclude_corpse_id: Option<u32>,
+}
+
+thread_local! {
+    static FRAME_ACTIVE_VORTEXES: RefCell<Vec<ActiveVortex>> = const { RefCell::new(Vec::new()) };
+    static FRAME_PENDING_BLASTS: RefCell<Vec<RagdollBlast>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Publish the current frame's active vortexes (`Whirlwind`, `Hurricane`, `Tornado`, `Twister`)
+/// on the game frame thread before dispatching `lifecycle.frame_tick`.
+pub fn set_active_vortexes(vortexes: Vec<ActiveVortex>) {
+    FRAME_ACTIVE_VORTEXES.with(|cell| {
+        *cell.borrow_mut() = vortexes;
+    });
+}
+
+/// Queue a radial corpse-launch impulse (`Corpse Explosion`, `Leap`, `Leap Attack`, `War Cry`)
+/// on the game frame thread.
+pub fn record_ragdoll_blast(blast: RagdollBlast) {
+    if !is_ragdoll_active() {
+        return;
+    }
+    FRAME_PENDING_BLASTS.with(|cell| {
+        cell.borrow_mut().push(blast);
+    });
+}
+
+fn take_frame_vortexes() -> Vec<ActiveVortex> {
+    FRAME_ACTIVE_VORTEXES.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+fn take_pending_blasts() -> Vec<RagdollBlast> {
+    FRAME_PENDING_BLASTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+/// Encode S2C `0x01 CorpseGrab` (`15` bytes) for the `ragdoll-physics` dynamic `0xEC` channel.
+pub fn encode_corpse_grab(
+    corpse_id: u32,
+    caster_id: u32,
+    skill_id: u16,
+    missile_id: u32,
+) -> [u8; 15] {
+    let mut out = [0u8; 15];
+    out[0] = SUB_OP_CORPSE_GRAB;
+    out[1..5].copy_from_slice(&corpse_id.to_le_bytes());
+    out[5..9].copy_from_slice(&caster_id.to_le_bytes());
+    out[9..11].copy_from_slice(&skill_id.to_le_bytes());
+    out[11..15].copy_from_slice(&missile_id.to_le_bytes());
+    out
+}
+
+/// Encode S2C `0x02 CorpseLaunch` (`15` bytes) for the `ragdoll-physics` dynamic `0xEC` channel.
+pub fn encode_corpse_launch(
+    corpse_id: u32,
+    origin_x: f32,
+    origin_y: f32,
+    skill_id: u16,
+) -> [u8; 15] {
+    let mut out = [0u8; 15];
+    out[0] = SUB_OP_CORPSE_LAUNCH;
+    out[1..5].copy_from_slice(&corpse_id.to_le_bytes());
+    out[5..9].copy_from_slice(&origin_x.to_le_bytes());
+    out[9..13].copy_from_slice(&origin_y.to_le_bytes());
+    out[13..15].copy_from_slice(&skill_id.to_le_bytes());
+    out
+}
+
+/// Encode S2C `0x03 CorpseLand` (`13` bytes) for the `ragdoll-physics` dynamic `0xEC` channel.
+pub fn encode_corpse_land(corpse_id: u32, target_x: f32, target_y: f32) -> [u8; 13] {
+    let mut out = [0u8; 13];
+    out[0] = SUB_OP_CORPSE_LAND;
+    out[1..5].copy_from_slice(&corpse_id.to_le_bytes());
+    out[5..9].copy_from_slice(&target_x.to_le_bytes());
+    out[9..13].copy_from_slice(&target_y.to_le_bytes());
+    out
 }
 
 #[derive(Clone, Copy, Debug)]
-struct InFlightCorpse {
+struct GrabbedCorpse {
+    owner: VortexKey,
+    last_x: i32,
+    last_y: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LaunchedCorpse {
     land_frame: u64,
     target_x: i32,
     target_y: i32,
@@ -90,28 +202,45 @@ struct InFlightCorpse {
 #[derive(Default)]
 struct RagdollState {
     last_frame: u64,
-    pending_impulses: Vec<PendingImpulse>,
-    in_flight: BTreeMap<u32, InFlightCorpse>,
+    /// Corpses exclusively locked to an active vortex `(caster_id, skill_id, missile_id)`.
+    grabbed: BTreeMap<u32, GrabbedCorpse>,
+    /// Corpses currently flying from a radial explosion / stomp launch.
+    launched: BTreeMap<u32, LaunchedCorpse>,
 }
 
-/// Encode `0x01 CorpseAirborne` payload for the `ragdoll-physics` dynamic `0xEC` channel.
-pub fn encode_corpse_airborne(unit_id: u32, impulse_kind: u8, flight_ticks: u16) -> [u8; 8] {
-    let mut out = [0u8; 8];
-    out[0] = SUB_OP_CORPSE_AIRBORNE;
-    out[1..5].copy_from_slice(&unit_id.to_le_bytes());
-    out[5] = impulse_kind;
-    out[6..8].copy_from_slice(&flight_ticks.to_le_bytes());
-    out
+fn project_launch_landing(
+    corpse_x: i32,
+    corpse_y: i32,
+    origin_x: i32,
+    origin_y: i32,
+    throw_dist: i32,
+    corpse_id: u32,
+) -> (i32, i32) {
+    let mut dx = corpse_x - origin_x;
+    let mut dy = corpse_y - origin_y;
+    if dx == 0 && dy == 0 {
+        dx = if corpse_id & 1 == 0 { 1 } else { -1 };
+        dy = if corpse_id & 2 == 0 { 1 } else { -1 };
+    }
+    let norm = ((dx * dx + dy * dy) as f64).sqrt().max(1.0);
+    let tx = corpse_x + ((dx as f64 / norm) * f64::from(throw_dist)).round() as i32;
+    let ty = corpse_y + ((dy as f64 / norm) * f64::from(throw_dist)).round() as i32;
+    (tx, ty)
 }
 
-/// Encode `0x02 CorpseLanded` payload for the `ragdoll-physics` dynamic `0xEC` channel.
-pub fn encode_corpse_landed(unit_id: u32, x: i32, y: i32) -> [u8; 13] {
-    let mut out = [0u8; 13];
-    out[0] = SUB_OP_CORPSE_LANDED;
-    out[1..5].copy_from_slice(&unit_id.to_le_bytes());
-    out[5..9].copy_from_slice(&x.to_le_bytes());
-    out[9..13].copy_from_slice(&y.to_le_bytes());
-    out
+fn project_vortex_release(last_x: i32, last_y: i32, corpse_id: u32) -> (i32, i32) {
+    const OFFSETS: [(i32, i32); 8] = [
+        (2, 0),
+        (1, 1),
+        (0, 2),
+        (-1, 1),
+        (-2, 0),
+        (-1, -1),
+        (0, -2),
+        (1, -1),
+    ];
+    let (ox, oy) = OFFSETS[(corpse_id as usize) % OFFSETS.len()];
+    (last_x + ox, last_y + oy)
 }
 
 /// Server-side built-in companion plugin for `ragdoll-physics`.
@@ -125,9 +254,7 @@ impl RagdollPhysicsPlugin {
         let mut meta = PluginMetadata::new(RAGDOLL_BUILTIN_NAME, "Ragdoll Physics", "1.0.0");
         meta.min_version = "1.0.0".to_owned();
         meta.required = false;
-        meta.description =
-            "Authoritative corpse airborne transport and walkable landing sync for ragdoll-physics."
-                .to_owned();
+        meta.description = "Authoritative multiplayer corpse grab, launch, and walkable landing sync for ragdoll-physics.".to_owned();
         Self {
             meta,
             state: Arc::new(Mutex::new(RagdollState::default())),
@@ -141,31 +268,10 @@ impl Default for RagdollPhysicsPlugin {
     }
 }
 
-fn project_landing(
-    corpse_x: i32,
-    corpse_y: i32,
-    origin_x: i32,
-    origin_y: i32,
-    spec: ImpulseSpec,
-    unit_id: u32,
-) -> (i32, i32) {
-    let mut dx = corpse_x - origin_x;
-    let mut dy = corpse_y - origin_y;
-    if dx == 0 && dy == 0 {
-        // Deterministic direction when corpse sits directly on cast origin.
-        dx = if unit_id & 1 == 0 { 1 } else { -1 };
-        dy = if unit_id & 2 == 0 { 1 } else { -1 };
+impl Drop for RagdollPhysicsPlugin {
+    fn drop(&mut self) {
+        RAGDOLL_ACTIVE.store(false, Ordering::Relaxed);
     }
-    if spec.swirl {
-        // Tangential swirl + slight outward fling: rotate (dx, dy) ~60 deg.
-        let (rx, ry) = (dx - dy, dx + dy);
-        dx = rx;
-        dy = ry;
-    }
-    let norm = ((dx * dx + dy * dy) as f64).sqrt().max(1.0);
-    let tx = corpse_x + ((dx as f64 / norm) * f64::from(spec.throw_dist)).round() as i32;
-    let ty = corpse_y + ((dy as f64 / norm) * f64::from(spec.throw_dist)).round() as i32;
-    (tx, ty)
 }
 
 impl ModPlugin for RagdollPhysicsPlugin {
@@ -174,113 +280,195 @@ impl ModPlugin for RagdollPhysicsPlugin {
     }
 
     fn on_enable(&mut self, ctx: &mut ModContext) -> ModResult<()> {
-        let state_cast = Arc::clone(&self.state);
-        ctx.register_serialized_hook("server.skill.cast", Phase::After, 0, move |payload_json| {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload_json)
-                && let Some(skill_id) = val.get("skill_id").and_then(serde_json::Value::as_i64)
-                && let Some(spec) = classify_skill_impulse(skill_id as i32)
-            {
-                let origin_x = val
-                    .get("caster_x")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(0) as i32;
-                let origin_y = val
-                    .get("caster_y")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(0) as i32;
-                if origin_x != 0 || origin_y != 0 {
-                    let mut st = state_cast.lock().unwrap_or_else(|e| e.into_inner());
-                    st.pending_impulses.push(PendingImpulse {
-                        origin_x,
-                        origin_y,
-                        spec,
-                    });
-                }
-            }
-            Ok(SerializedHookOutcome::Unchanged(HookFlow::Continue))
-        });
-
+        RAGDOLL_ACTIVE.store(true, Ordering::Relaxed);
         let state_tick = Arc::clone(&self.state);
         let plugin_id = ctx.plugin_id().clone();
+
         ctx.register_hook::<LifecycleFrameTick, _>(Phase::After, 0, move |payload| {
             let frame = payload.frame_index;
-            let (impulses, due_landings) = {
-                let mut st = state_tick.lock().unwrap_or_else(|e| e.into_inner());
-                st.last_frame = frame;
-                let impulses = std::mem::take(&mut st.pending_impulses);
-                let due: Vec<(u32, i32, i32)> = st
-                    .in_flight
-                    .iter()
-                    .filter(|(_, f)| f.land_frame <= frame)
-                    .map(|(&id, f)| (id, f.target_x, f.target_y))
-                    .collect();
-                for (id, _, _) in &due {
-                    st.in_flight.remove(id);
-                }
-                (impulses, due)
-            };
-
+            let active_vortexes = take_frame_vortexes();
+            let pending_blasts = take_pending_blasts();
             let channel_id = crate::mods::channel_for_mod(plugin_id.as_str());
 
-            // 1. Apply any skill impulses to nearby dead, grounded corpses.
-            if !impulses.is_empty()
-                && let Ok(units) = crate::mods::query_active_world_units()
+            let Ok(units) = crate::mods::query_active_world_units() else {
+                let mut st = state_tick.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_frame = frame;
+                return HookFlow::Continue;
+            };
+
+            let live_corpses: BTreeMap<u32, d2_mod::WorldUnitSnapshot> = units
+                .into_iter()
+                .filter(|u| u.is_corpse)
+                .map(|u| (u.unit_id, u))
+                .collect();
+
+            let vortex_map: BTreeMap<VortexKey, ActiveVortex> = active_vortexes
+                .iter()
+                .copied()
+                .map(|v| (v.key(), v))
+                .collect();
+
+            let mut to_land: Vec<(u32, i32, i32)> = Vec::new();
+            let mut grabbed_events: Vec<(u32, VortexKey)> = Vec::new();
+            let mut launched_events: Vec<(u32, i32, i32, u16)> = Vec::new();
+
             {
                 let mut st = state_tick.lock().unwrap_or_else(|e| e.into_inner());
-                for impulse in impulses {
-                    let r2 = impulse.spec.radius * impulse.spec.radius;
-                    for unit in &units {
-                        if !unit.is_corpse
-                            || unit.airborne
-                            || st.in_flight.contains_key(&unit.unit_id)
+                st.last_frame = frame;
+
+                // Drop stale state for corpses that were removed/despawned from the area.
+                st.grabbed.retain(|id, _| live_corpses.contains_key(id));
+                st.launched.retain(|id, _| live_corpses.contains_key(id));
+
+                // 1. Update grabbed corpses whose owning vortex is still alive; release any whose
+                //    owning vortex ended.
+                let mut released = Vec::new();
+                for (&corpse_id, entry) in &mut st.grabbed {
+                    if let Some(v) = vortex_map.get(&entry.owner) {
+                        entry.last_x = v.x;
+                        entry.last_y = v.y;
+                    } else {
+                        let (tx, ty) =
+                            project_vortex_release(entry.last_x, entry.last_y, corpse_id);
+                        released.push((corpse_id, tx, ty));
+                    }
+                }
+                for (corpse_id, tx, ty) in released {
+                    st.grabbed.remove(&corpse_id);
+                    to_land.push((corpse_id, tx, ty));
+                }
+
+                // 2. Collect due landings from radial launch flights.
+                let due_launches: Vec<(u32, i32, i32)> = st
+                    .launched
+                    .iter()
+                    .filter(|(_, l)| l.land_frame <= frame)
+                    .map(|(&id, l)| (id, l.target_x, l.target_y))
+                    .collect();
+                for (corpse_id, tx, ty) in due_launches {
+                    st.launched.remove(&corpse_id);
+                    to_land.push((corpse_id, tx, ty));
+                }
+
+                // 3. Exclusive vortex grab pass: only grounded, unlocked corpses may be picked up.
+                for v in &active_vortexes {
+                    if !matches!(
+                        v.skill_id,
+                        SKILL_WHIRLWIND | SKILL_TWISTER | SKILL_TORNADO | SKILL_HURRICANE
+                    ) {
+                        continue;
+                    }
+                    let r2 = v.radius * v.radius;
+                    let key = v.key();
+                    for unit in live_corpses.values() {
+                        if unit.airborne
+                            || st.grabbed.contains_key(&unit.unit_id)
+                            || st.launched.contains_key(&unit.unit_id)
                         {
                             continue;
                         }
-                        let dx = unit.x - impulse.origin_x;
-                        let dy = unit.y - impulse.origin_y;
+                        let dx = unit.x - v.x;
+                        let dy = unit.y - v.y;
                         if dx * dx + dy * dy <= r2
                             && crate::mods::set_active_corpse_airborne(unit.unit_id, true)
                                 .unwrap_or(false)
                         {
-                            let (tx, ty) = project_landing(
+                            st.grabbed.insert(
+                                unit.unit_id,
+                                GrabbedCorpse {
+                                    owner: key,
+                                    last_x: v.x,
+                                    last_y: v.y,
+                                },
+                            );
+                            grabbed_events.push((unit.unit_id, key));
+                        }
+                    }
+                }
+
+                // 4. Radial explosion/stomp launch pass: Corpse Explosion (74), Leap (132),
+                //    Leap Attack (143), War Cry (154).
+                for blast in pending_blasts {
+                    if !matches!(
+                        blast.skill_id,
+                        SKILL_CORPSE_EXPLOSION | SKILL_LEAP | SKILL_LEAP_ATTACK | SKILL_WAR_CRY
+                    ) {
+                        continue;
+                    }
+                    let r2 = blast.radius * blast.radius;
+                    for unit in live_corpses.values() {
+                        if Some(unit.unit_id) == blast.exclude_corpse_id
+                            || unit.airborne
+                            || st.grabbed.contains_key(&unit.unit_id)
+                            || st.launched.contains_key(&unit.unit_id)
+                        {
+                            continue;
+                        }
+                        let dx = unit.x - blast.origin_x;
+                        let dy = unit.y - blast.origin_y;
+                        if dx * dx + dy * dy <= r2
+                            && crate::mods::set_active_corpse_airborne(unit.unit_id, true)
+                                .unwrap_or(false)
+                        {
+                            let (tx, ty) = project_launch_landing(
                                 unit.x,
                                 unit.y,
-                                impulse.origin_x,
-                                impulse.origin_y,
-                                impulse.spec,
+                                blast.origin_x,
+                                blast.origin_y,
+                                LAUNCH_THROW_DIST,
                                 unit.unit_id,
                             );
-                            st.in_flight.insert(
+                            st.launched.insert(
                                 unit.unit_id,
-                                InFlightCorpse {
-                                    land_frame: frame.saturating_add(u64::from(impulse.spec.flight_ticks)),
+                                LaunchedCorpse {
+                                    land_frame: frame.saturating_add(u64::from(LAUNCH_FLIGHT_TICKS)),
                                     target_x: tx,
                                     target_y: ty,
                                 },
                             );
-                            if let Some(ch) = channel_id {
-                                let msg = encode_corpse_airborne(
-                                    unit.unit_id,
-                                    impulse.spec.kind,
-                                    impulse.spec.flight_ticks,
-                                );
-                                let _ = crate::mods::enqueue_active_mod_message(
-                                    ModNetTarget::Broadcast,
-                                    ch,
-                                    &msg,
-                                );
-                            }
+                            launched_events.push((
+                                unit.unit_id,
+                                blast.origin_x,
+                                blast.origin_y,
+                                blast.skill_id,
+                            ));
                         }
                     }
                 }
             }
 
-            // 2. Land every airborne corpse whose flight timer completed and notify clients ONCE.
-            for (unit_id, tx, ty) in due_landings {
-                if let Ok(Some((lx, ly))) = crate::mods::land_active_corpse(unit_id, tx, ty)
+            // Broadcast 0x01 CorpseGrab events.
+            if let Some(ch) = channel_id {
+                for (corpse_id, key) in grabbed_events {
+                    let msg = encode_corpse_grab(
+                        corpse_id,
+                        key.caster_id,
+                        key.skill_id,
+                        key.missile_id,
+                    );
+                    let _ = crate::mods::enqueue_active_mod_message(
+                        ModNetTarget::Broadcast,
+                        ch,
+                        &msg,
+                    );
+                }
+                // Broadcast 0x02 CorpseLaunch events.
+                for (corpse_id, ox, oy, skill_id) in launched_events {
+                    let msg = encode_corpse_launch(corpse_id, ox as f32, oy as f32, skill_id);
+                    let _ = crate::mods::enqueue_active_mod_message(
+                        ModNetTarget::Broadcast,
+                        ch,
+                        &msg,
+                    );
+                }
+            }
+
+            // Land every released/completed corpse on its authoritative walkable tile + emit 0x03.
+            for (corpse_id, tx, ty) in to_land {
+                if let Ok(Some((lx, ly))) = crate::mods::land_active_corpse(corpse_id, tx, ty)
                     && let Some(ch) = channel_id
                 {
-                    let msg = encode_corpse_landed(unit_id, lx, ly);
+                    let msg = encode_corpse_land(corpse_id, lx as f32, ly as f32);
                     let _ = crate::mods::enqueue_active_mod_message(
                         ModNetTarget::Broadcast,
                         ch,
@@ -294,6 +482,14 @@ impl ModPlugin for RagdollPhysicsPlugin {
         Ok(())
     }
 
+    fn on_disable(&mut self, _ctx: &mut ModContext) -> ModResult<()> {
+        RAGDOLL_ACTIVE.store(false, Ordering::Relaxed);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.grabbed.clear();
+        st.launched.clear();
+        Ok(())
+    }
+
     fn on_net_message(
         &mut self,
         ctx: &mut ModContext,
@@ -302,39 +498,56 @@ impl ModPlugin for RagdollPhysicsPlugin {
         payload: &[u8],
     ) -> ModResult<()> {
         if payload.len() == 15 && payload[0] == SUB_OP_REQUEST_TRANSPORT {
-            let unit_id = u32::from_le_bytes(payload[1..5].try_into().unwrap());
-            let target_x = i32::from_le_bytes(payload[5..9].try_into().unwrap());
-            let target_y = i32::from_le_bytes(payload[9..13].try_into().unwrap());
+            let corpse_id = u32::from_le_bytes(payload[1..5].try_into().unwrap());
+            let target_x = f32::from_le_bytes(payload[5..9].try_into().unwrap());
+            let target_y = f32::from_le_bytes(payload[9..13].try_into().unwrap());
             let flight_ticks = u16::from_le_bytes(payload[13..15].try_into().unwrap())
                 .min(MAX_CLIENT_FLIGHT_TICKS);
+            if !target_x.is_finite() || !target_y.is_finite() {
+                return Ok(());
+            }
 
             let units = ctx.query_monsters_and_corpses()?;
-            let Some(corpse) = units.iter().find(|u| u.unit_id == unit_id && u.is_corpse) else {
+            let Some(corpse) = units.iter().find(|u| u.unit_id == corpse_id && u.is_corpse) else {
                 return Ok(());
             };
-            // Clamp client-requested target within bounded displacement around current corpse pos.
-            let dx = (target_x - corpse.x).clamp(-MAX_CLIENT_DISPLACEMENT, MAX_CLIENT_DISPLACEMENT);
-            let dy = (target_y - corpse.y).clamp(-MAX_CLIENT_DISPLACEMENT, MAX_CLIENT_DISPLACEMENT);
+            // Never let a client steal a corpse currently locked by an active vortex.
+            {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.grabbed.contains_key(&corpse_id) {
+                    return Ok(());
+                }
+            }
+            let req_x = target_x.round() as i32;
+            let req_y = target_y.round() as i32;
+            let dx = (req_x - corpse.x).clamp(-MAX_CLIENT_DISPLACEMENT, MAX_CLIENT_DISPLACEMENT);
+            let dy = (req_y - corpse.y).clamp(-MAX_CLIENT_DISPLACEMENT, MAX_CLIENT_DISPLACEMENT);
             let clamped_x = corpse.x + dx;
             let clamped_y = corpse.y + dy;
 
             if flight_ticks == 0 {
-                if let Some((lx, ly)) = ctx.land_corpse(unit_id, clamped_x, clamped_y)? {
-                    let msg = encode_corpse_landed(unit_id, lx, ly);
-                    let _ = ctx.send_mod_message_on_channel(ModNetTarget::Broadcast, channel_id, &msg);
+                if let Some((lx, ly)) = ctx.land_corpse(corpse_id, clamped_x, clamped_y)? {
+                    let msg = encode_corpse_land(corpse_id, lx as f32, ly as f32);
+                    let _ =
+                        ctx.send_mod_message_on_channel(ModNetTarget::Broadcast, channel_id, &msg);
                 }
-            } else if ctx.set_corpse_airborne(unit_id, true)? {
+            } else if !corpse.airborne && ctx.set_corpse_airborne(corpse_id, true)? {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let land_frame = st.last_frame.saturating_add(u64::from(flight_ticks));
-                st.in_flight.insert(
-                    unit_id,
-                    InFlightCorpse {
+                st.launched.insert(
+                    corpse_id,
+                    LaunchedCorpse {
                         land_frame,
                         target_x: clamped_x,
                         target_y: clamped_y,
                     },
                 );
-                let msg = encode_corpse_airborne(unit_id, IMPULSE_BLAST, flight_ticks);
+                let msg = encode_corpse_launch(
+                    corpse_id,
+                    corpse.x as f32,
+                    corpse.y as f32,
+                    SKILL_WAR_CRY,
+                );
                 let _ = ctx.send_mod_message_on_channel(ModNetTarget::Broadcast, channel_id, &msg);
             }
         }
@@ -406,20 +619,24 @@ mod tests {
         }
     }
 
+    fn corpse(unit_id: u32, x: i32, y: i32) -> WorldUnitSnapshot {
+        WorldUnitSnapshot {
+            unit_id,
+            class_id: 1,
+            x,
+            y,
+            hp: 0,
+            alive: false,
+            is_corpse: true,
+            airborne: false,
+            rarity: 0,
+        }
+    }
+
     #[test]
-    fn whirlwind_impulse_and_client_transport_lifecycle() {
+    fn vortex_exclusive_grab_prevents_steal_and_lands_on_vortex_end() {
         let world = Arc::new(MockWorld {
-            units: Mutex::new(vec![WorldUnitSnapshot {
-                unit_id: 777,
-                class_id: 1,
-                x: 103,
-                y: 101,
-                hp: 0,
-                alive: false,
-                is_corpse: true,
-                airborne: false,
-                rarity: 0,
-            }]),
+            units: Mutex::new(vec![corpse(777, 102, 101)]),
         });
         let sent = Arc::new(Mutex::new(Vec::<OutboundModMessage>::new()));
 
@@ -430,71 +647,148 @@ mod tests {
         mgr.register_plugin(Box::new(RagdollPhysicsPlugin::new()))
             .unwrap();
         mgr.enable_all().unwrap();
-
-        // 1. Trigger Whirlwind (skill_id = 151) near corpse 777 at (100, 100).
-        let mut cast_json =
-            br#"{"caster_unit_id":1,"skill_id":151,"skill_level":1,"caster_x":100,"caster_y":100}"#
-                .to_vec();
-        let _ = hooks.dispatch_serialized("server.skill.cast", &mut cast_json);
+        assert!(is_ragdoll_active());
+        let _guard = crate::mods::ServerMods::from_enabled_manager(mgr).unwrap();
+        let ch = crate::mods::channel_for_mod(RAGDOLL_BUILTIN_NAME).unwrap();
 
         let mut outbox = Vec::new();
         let mut injections = Vec::new();
         let bridge: Arc<dyn ModWorldBridge> = Arc::clone(&world) as Arc<dyn ModWorldBridge>;
-        crate::mods::with_mod_frame_io(&mut outbox, &mut injections, Some(bridge), || {
-            // Frame 10: picks up pending impulse -> corpse becomes airborne.
+
+        // Frame 10: Tornado A (missile_id = 55) sweeps over corpse 777 -> grabs exclusively.
+        set_active_vortexes(vec![ActiveVortex {
+            caster_id: 1,
+            skill_id: SKILL_TORNADO,
+            missile_id: 55,
+            x: 100,
+            y: 100,
+            radius: 4,
+        }]);
+        crate::mods::with_mod_frame_io(&mut outbox, &mut injections, Some(Arc::clone(&bridge)), || {
             hooks.dispatch::<LifecycleFrameTick>(&mut LifecycleFrameTickPayload {
                 frame_index: 10,
                 dt_seconds: 0.04,
             });
-            assert!(world.units.lock().unwrap()[0].airborne);
-            // Frames 11..27: in-flight, remains airborne.
-            for f in 11..28 {
-                hooks.dispatch::<LifecycleFrameTick>(&mut LifecycleFrameTickPayload {
-                    frame_index: f,
-                    dt_seconds: 0.04,
-                });
-            }
-            assert!(world.units.lock().unwrap()[0].airborne);
-            // Frame 28 (10 + 18): corpse lands and airborne clears.
+        });
+        assert!(world.units.lock().unwrap()[0].airborne);
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(outbox[0].channel_id, ch);
+        assert_eq!(
+            outbox[0].payload,
+            encode_corpse_grab(777, 1, SKILL_TORNADO, 55)
+        );
+        outbox.clear();
+
+        // Frame 11: Tornado A moves to (115, 112), while Tornado B (missile_id = 99) and
+        // Whirlwind (caster 2, skill 151, missile 0) overlap the corpse -> NO steal, NO spam!
+        set_active_vortexes(vec![
+            ActiveVortex {
+                caster_id: 1,
+                skill_id: SKILL_TORNADO,
+                missile_id: 55,
+                x: 115,
+                y: 112,
+                radius: 4,
+            },
+            ActiveVortex {
+                caster_id: 2,
+                skill_id: SKILL_TORNADO,
+                missile_id: 99,
+                x: 102,
+                y: 101,
+                radius: 4,
+            },
+            ActiveVortex {
+                caster_id: 3,
+                skill_id: SKILL_WHIRLWIND,
+                missile_id: 0,
+                x: 102,
+                y: 101,
+                radius: 5,
+            },
+        ]);
+        crate::mods::with_mod_frame_io(&mut outbox, &mut injections, Some(Arc::clone(&bridge)), || {
             hooks.dispatch::<LifecycleFrameTick>(&mut LifecycleFrameTickPayload {
-                frame_index: 28,
+                frame_index: 11,
                 dt_seconds: 0.04,
             });
-            let u = &world.units.lock().unwrap()[0];
-            assert!(!u.airborne);
-            assert_ne!((u.x, u.y), (103, 101));
+        });
+        assert!(world.units.lock().unwrap()[0].airborne);
+        assert!(outbox.is_empty(), "no per-frame spam or steal allowed: {outbox:?}");
+
+        // Frame 12: Tornado A ends (no longer in active vortexes) -> corpse 777 lands near (115, 112)
+        // and broadcasts 0x03 CorpseLand ONCE!
+        set_active_vortexes(vec![]);
+        crate::mods::with_mod_frame_io(&mut outbox, &mut injections, Some(Arc::clone(&bridge)), || {
+            hooks.dispatch::<LifecycleFrameTick>(&mut LifecycleFrameTickPayload {
+                frame_index: 12,
+                dt_seconds: 0.04,
+            });
+        });
+        let landed = world.units.lock().unwrap()[0].clone();
+        assert!(!landed.airborne);
+        assert!((landed.x - 115).abs() <= 2 && (landed.y - 112).abs() <= 2);
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(
+            outbox[0].payload,
+            encode_corpse_land(777, landed.x as f32, landed.y as f32)
+        );
+    }
+
+    #[test]
+    fn corpse_explosion_launches_nearby_non_detonated_corpses_and_lands_them() {
+        let world = Arc::new(MockWorld {
+            units: Mutex::new(vec![corpse(500, 200, 200), corpse(501, 203, 200)]),
         });
 
-        // 2. Client 0x03 RequestCorpseTransport with huge target (9999, 9999) and flight_ticks = 0
-        //    must clamp displacement to <= 25 tiles and emit 0x02 CorpseLanded once.
-        let before_pos = {
-            let u = &world.units.lock().unwrap()[0];
-            (u.x, u.y)
-        };
-        let mut req = Vec::with_capacity(15);
-        req.push(SUB_OP_REQUEST_TRANSPORT);
-        req.extend_from_slice(&777u32.to_le_bytes());
-        req.extend_from_slice(&9999i32.to_le_bytes());
-        req.extend_from_slice(&9999i32.to_le_bytes());
-        req.extend_from_slice(&0u16.to_le_bytes());
-        mgr.dispatch_net_message(RAGDOLL_BUILTIN_NAME, 1, 1, &req)
+        let hooks = Arc::new(HookRegistry::new());
+        let mut mgr = ModManager::new(Arc::clone(&hooks));
+        mgr.register_plugin(Box::new(RagdollPhysicsPlugin::new()))
             .unwrap();
-        let after_pos = {
-            let u = &world.units.lock().unwrap()[0];
-            (u.x, u.y)
-        };
-        assert_eq!(after_pos, (before_pos.0 + 25, before_pos.1 + 25));
-        let msgs = sent.lock().unwrap();
-        assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].payload.len(), 13);
-        assert_eq!(msgs[0].payload[0], SUB_OP_CORPSE_LANDED);
+        mgr.enable_all().unwrap();
+        let _guard = crate::mods::ServerMods::from_enabled_manager(mgr).unwrap();
+
+        let mut outbox = Vec::new();
+        let mut injections = Vec::new();
+        let bridge: Arc<dyn ModWorldBridge> = Arc::clone(&world) as Arc<dyn ModWorldBridge>;
+
+        // Detonate corpse 500 at (200, 200) -> excludes 500, launches nearby corpse 501.
+        record_ragdoll_blast(RagdollBlast {
+            origin_x: 200,
+            origin_y: 200,
+            skill_id: SKILL_CORPSE_EXPLOSION,
+            radius: 6,
+            exclude_corpse_id: Some(500),
+        });
+        crate::mods::with_mod_frame_io(&mut outbox, &mut injections, Some(Arc::clone(&bridge)), || {
+            hooks.dispatch::<LifecycleFrameTick>(&mut LifecycleFrameTickPayload {
+                frame_index: 100,
+                dt_seconds: 0.04,
+            });
+        });
+        {
+            let u = world.units.lock().unwrap();
+            assert!(!u[0].airborne, "detonated corpse 500 must be excluded");
+            assert!(u[1].airborne, "nearby corpse 501 must be launched");
+        }
+        assert_eq!(outbox.len(), 1);
         assert_eq!(
-            i32::from_le_bytes(msgs[0].payload[5..9].try_into().unwrap()),
-            after_pos.0
+            outbox[0].payload,
+            encode_corpse_launch(501, 200.0, 200.0, SKILL_CORPSE_EXPLOSION)
         );
-        assert_eq!(
-            i32::from_le_bytes(msgs[0].payload[9..13].try_into().unwrap()),
-            after_pos.1
-        );
+        outbox.clear();
+
+        // Advance to frame 116 (100 + LAUNCH_FLIGHT_TICKS) -> corpse 501 lands at (208, 200).
+        crate::mods::with_mod_frame_io(&mut outbox, &mut injections, Some(Arc::clone(&bridge)), || {
+            hooks.dispatch::<LifecycleFrameTick>(&mut LifecycleFrameTickPayload {
+                frame_index: 116,
+                dt_seconds: 0.04,
+            });
+        });
+        let u501 = world.units.lock().unwrap()[1].clone();
+        assert!(!u501.airborne);
+        assert_eq!((u501.x, u501.y), (208, 200));
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(outbox[0].payload, encode_corpse_land(501, 208.0, 200.0));
     }
 }

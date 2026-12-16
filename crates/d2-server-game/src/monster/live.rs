@@ -4820,13 +4820,21 @@ impl Area {
 
     /// Snapshot all live monsters and corpses in this area for on-demand mod queries.
     pub(crate) fn query_monsters_and_corpses(&self) -> Vec<d2_mod::WorldUnitSnapshot> {
+        const M2_CORPSE_SEL: u32 = 7;
+        const STATES_FLAG_UDEAD: u32 = 0x21;
+        let state_rules = &self.st.rules.states;
         self.st
             .units
             .iter()
             .filter(|u| u.kind == UNIT_MONSTER)
             .map(|u| {
                 let alive = !matches!(u.mode, mode::DEATH | mode::DEAD);
-                let is_corpse = u.mode == mode::DEAD;
+                let has_udead = u.state(combat::skill_bar::STATE_CORPSE_NODRAW)
+                    || (0..state_rules.flags.len() as u32)
+                        .any(|s| u.state(s) && state_rules.flag(s, STATES_FLAG_UDEAD));
+                let is_corpse = u.mode == mode::DEAD
+                    && !has_udead
+                    && self.st.class_rules(u.id).class.flag2(M2_CORPSE_SEL);
                 d2_mod::WorldUnitSnapshot {
                     unit_id: u.guid,
                     class_id: u.class_id as u16,
@@ -4840,6 +4848,82 @@ impl Area {
                 }
             })
             .collect()
+    }
+
+    /// Snapshot all active vortex effects (Whirlwind `151`, Hurricane `250`, Tornado `245`,
+    /// Twister `240`) for the opt-in `ragdoll-physics` companion plugin.
+    pub(crate) fn active_ragdoll_vortexes(&self) -> Vec<d2_server_drlg::ragdoll_mod::ActiveVortex> {
+        let mut out = self.st.combat.active_vortex_missiles(&self.st.units);
+        // 1. Whirlwind (151): active while unit is in `combat.barb.moving` with MOVE flag.
+        for &uid in &self.st.combat.barb.moving {
+            if self
+                .st
+                .combat
+                .barb
+                .skills
+                .get(&(uid, 151))
+                .is_some_and(|s| s.flags & combat::skill_bar::sflag::MOVE != 0)
+                && let Some(u) = self.st.units.get(uid as usize)
+                && !u.dead()
+            {
+                out.push(d2_server_drlg::ragdoll_mod::ActiveVortex {
+                    caster_id: u.guid,
+                    skill_id: d2_server_drlg::ragdoll_mod::SKILL_WHIRLWIND,
+                    missile_id: 0,
+                    x: u.pos.0,
+                    y: u.pos.1,
+                    radius: 5,
+                });
+            }
+        }
+        // 2. Hurricane (250): active on living units outside town with Hurricane's `aurastate`.
+        let hurricane_state = self
+            .st
+            .combat
+            .rules
+            .as_ref()
+            .and_then(|r| r.skills.get(250))
+            .map(|s| s.aurastate)
+            .filter(|&s| s >= 0)
+            .unwrap_or(144) as u32;
+        for u in &self.st.units {
+            if !u.dead()
+                && u.state(hurricane_state)
+                && !self.st.map.room_in_town(u.room.map(|r| r as usize))
+            {
+                out.push(d2_server_drlg::ragdoll_mod::ActiveVortex {
+                    caster_id: u.guid,
+                    skill_id: d2_server_drlg::ragdoll_mod::SKILL_HURRICANE,
+                    missile_id: 0,
+                    x: u.pos.0,
+                    y: u.pos.1,
+                    radius: 6,
+                });
+            }
+        }
+        out
+    }
+
+    fn apply_landed_corpse(&mut self, guid: u32, x: i32, y: i32, room: Option<usize>) {
+        let Some(idx) = self
+            .st
+            .units
+            .iter()
+            .position(|u| u.kind == UNIT_MONSTER && u.guid == guid && u.mode == mode::DEAD)
+        else {
+            return;
+        };
+        self.st.units[idx].pos = (x, y);
+        if let Some(r) = room {
+            self.st.units[idx].room = Some(r as u32);
+        }
+        if let Some(path) = self.st.units[idx].path.dynamic.as_mut() {
+            let fixed = [((x as u32) << 16) | 0x8000, ((y as u32) << 16) | 0x8000];
+            path.set_path_position(&self.st.map, fixed);
+        }
+        self.st.units[idx].airborne = false;
+        // Mark `do_update` so the server emits standard 1.14d S2C 0x69 NpcState (Dead) at (x, y).
+        self.st.units[idx].do_update = true;
     }
 
     /// Mark or clear the authoritative `airborne` state on dead monster corpse `guid`.
@@ -4858,7 +4942,7 @@ impl Area {
     }
 
     /// Snap `(target_x, target_y)` to the nearest walkable tile, update corpse `guid`'s
-    /// authoritative position and room, and clear `airborne = false`.
+    /// authoritative position and room, queue normal `0x69` position sync, and clear `airborne`.
     pub(crate) fn land_corpse(&mut self, guid: u32, target_x: i32, target_y: i32) -> Option<(i32, i32)> {
         let idx = self
             .st
@@ -4869,11 +4953,7 @@ impl Area {
         let room_hint = self.st.units[idx].room.map(|r| r as usize);
         let (lx, ly, lroom) =
             snap_walkable_tile(&self.st.map, room_hint, fallback, target_x, target_y);
-        self.st.units[idx].pos = (lx, ly);
-        if let Some(r) = lroom {
-            self.st.units[idx].room = Some(r as u32);
-        }
-        self.st.units[idx].airborne = false;
+        self.apply_landed_corpse(guid, lx, ly, lroom);
         Some((lx, ly))
     }
 
@@ -4937,18 +5017,7 @@ impl Area {
                     let _ = self.set_corpse_airborne(unit_id, airborne);
                 }
                 CorpseBridgeOp::Land { unit_id, x, y, room } => {
-                    if let Some(u) = self
-                        .st
-                        .units
-                        .iter_mut()
-                        .find(|u| u.kind == UNIT_MONSTER && u.guid == unit_id && u.mode == mode::DEAD)
-                    {
-                        u.pos = (x, y);
-                        if let Some(r) = room {
-                            u.room = Some(r as u32);
-                        }
-                        u.airborne = false;
-                    }
+                    self.apply_landed_corpse(unit_id, x, y, room);
                 }
             }
         }
@@ -8170,11 +8239,16 @@ mod corpse_airborne_tests {
         assert!((landed.0 - 25).abs().max((landed.1 - 25).abs()) == 1, "snaps to nearest walkable neighbor: {landed:?}");
         assert_eq!(area.st.units[uid as usize].pos, landed);
         assert!(!area.st.units[uid as usize].airborne);
+        assert!(area.st.units[uid as usize].do_update, "landing queues normal 0x69 corpse position sync");
         let (sel_after, cons_after) = area.with_game_ctx(Some(&mut game), |ctx| {
             (ctx.is_selectable_corpse(uid), ctx.corpse_consumable(uid, false))
         });
         assert!(sel_after);
         assert!(cons_after);
+        // Consumed corpses (STATE_CORPSE_NODRAW) are no longer reported as grabbable corpses.
+        area.with_ctx(|ctx| ctx.set_state(uid, combat::skill_bar::STATE_CORPSE_NODRAW, true));
+        let snap_consumed = area.query_monsters_and_corpses();
+        assert!(!snap_consumed[0].is_corpse);
     }
 
     #[test]

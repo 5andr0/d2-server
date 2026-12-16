@@ -1086,6 +1086,19 @@ impl Ctx<'_> {
             self.creating_missile(player, &args(missile, skill_id, level, Some(at), aim));
         }
         self.apply_war_cry_buff(player, player, skill_id, level);
+        if skill_id == i32::from(d2_server_drlg::ragdoll_mod::SKILL_WAR_CRY)
+            && d2_server_drlg::ragdoll_mod::is_ragdoll_active()
+        {
+            d2_server_drlg::ragdoll_mod::record_ragdoll_blast(
+                d2_server_drlg::ragdoll_mod::RagdollBlast {
+                    origin_x: at.0,
+                    origin_y: at.1,
+                    skill_id: d2_server_drlg::ragdoll_mod::SKILL_WAR_CRY,
+                    radius: 6,
+                    exclude_corpse_id: None,
+                },
+            );
+        }
         true
     }
 
@@ -1892,6 +1905,17 @@ impl Ctx<'_> {
         self.finish_skill_movement(player, skill_id);
         let frame = self.now();
         self.barb_log(BarbEvent::Land { frame, unit: player, pos: (x, y) });
+        if matches!(skill_id, 132 | 143) && d2_server_drlg::ragdoll_mod::is_ragdoll_active() {
+            d2_server_drlg::ragdoll_mod::record_ragdoll_blast(
+                d2_server_drlg::ragdoll_mod::RagdollBlast {
+                    origin_x: x,
+                    origin_y: y,
+                    skill_id: skill_id as u16,
+                    radius: 6,
+                    exclude_corpse_id: None,
+                },
+            );
+        }
         true
     }
 

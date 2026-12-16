@@ -878,6 +878,19 @@ impl Ctx<'_> {
         damage.result_flags |= result_flags;
         let frame = self.now();
         self.nec_log(NecEvent::CorpseExplosion { frame, caster, corpse, damage: total, phys });
+        if skill_id == i32::from(d2_server_drlg::ragdoll_mod::SKILL_CORPSE_EXPLOSION)
+            && d2_server_drlg::ragdoll_mod::is_ragdoll_active()
+        {
+            d2_server_drlg::ragdoll_mod::record_ragdoll_blast(
+                d2_server_drlg::ragdoll_mod::RagdollBlast {
+                    origin_x: at.0,
+                    origin_y: at.1,
+                    skill_id: d2_server_drlg::ragdoll_mod::SKILL_CORPSE_EXPLOSION,
+                    radius: elem_range.max(6),
+                    exclude_corpse_id: Some(self.u(corpse).guid),
+                },
+            );
+        }
         let flags = if row.aurafilter == 0 { DEFAULT_AREA_FLAGS } else { row.aurafilter as u32 };
         if elem_range <= 0 {
             return true;

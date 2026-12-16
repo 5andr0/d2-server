@@ -1168,6 +1168,30 @@ impl CombatState {
         self.flights.get(&guid).map(|flight| flight.target_xy)
     }
 
+    /// Snapshot active Tornado (`245`) and Twister (`240`) missiles for the opt-in
+    /// `ragdoll-physics` companion plugin.
+    pub(crate) fn active_vortex_missiles(
+        &self,
+        units: &[Unit],
+    ) -> Vec<d2_server_drlg::ragdoll_mod::ActiveVortex> {
+        self.flights
+            .iter()
+            .filter(|(_, f)| matches!(f.skill, 240 | 245))
+            .filter_map(|(&missile_id, f)| {
+                let caster_id = units.get(f.owner as usize)?.guid;
+                let (x, y) = cell(f.fixed);
+                Some(d2_server_drlg::ragdoll_mod::ActiveVortex {
+                    caster_id,
+                    skill_id: f.skill as u16,
+                    missile_id,
+                    x,
+                    y,
+                    radius: 4,
+                })
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn flight_snapshots(&self) -> Vec<FlightSnapshot> {
         self.flights

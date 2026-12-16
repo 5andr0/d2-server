@@ -4194,6 +4194,9 @@ impl LiveWorld {
         if d2_mod::has_global_hooks() {
             let mut outbox = std::mem::take(&mut self.mod_outbox);
             let mut injections = std::mem::take(&mut self.packet_injections);
+            if d2_server_drlg::ragdoll_mod::is_ragdoll_active() {
+                d2_server_drlg::ragdoll_mod::set_active_vortexes(self.area.active_ragdoll_vortexes());
+            }
             // Run `lifecycle.frame_tick` with the live authoritative world bridge bound so
             // corpse transport / world-query mods can synchronously inspect and land corpses
             // before this frame's skills, combat, and AI run.
