@@ -3191,7 +3191,7 @@ impl LiveWorld {
         if !self.packet_injections.is_empty() {
             let pending = std::mem::take(&mut self.packet_injections);
             for inj in pending {
-                let Some(encoded) = d2_server_drlg::mods::encode_s2c_injection_bytes(&inj.packet_json)
+                let Some(encoded) = d2_server_drlg::mods::encode_s2c_injection_bytes(&inj.packet_bin)
                 else {
                     continue;
                 };

@@ -21,7 +21,7 @@ use d2_mod::{
     ModChannelMap, ModManager, ModNetSender, ModNetTarget, ModWorldBridge, OpcodeMask,
     OutboundModMessage, OutboundPacketInjection, PacketDirection, PacketVerdict, TableParseTsv,
     TableParseTsvPayload, TsvTable, WorldUnitSnapshot, MAX_MOD_MESSAGE_PAYLOAD,
-    MAX_MOD_PACKET_JSON,
+    MAX_MOD_PACKET_BIN,
 };
 
 /// Result of running on-demand decoded packet hooks on a C2S or S2C frame.
@@ -208,36 +208,33 @@ pub fn enqueue_active_mod_message(
     })
 }
 
-/// Encode a validated S2C packet injection JSON payload back into raw D2GS wire bytes.
-pub fn encode_s2c_injection_bytes(packet_json: &[u8]) -> Option<Vec<u8>> {
-    let value: serde_json::Value = serde_json::from_slice(packet_json).ok()?;
+/// Encode a validated S2C canonical binary packet injection payload back into raw D2GS wire bytes.
+pub fn encode_s2c_injection_bytes(packet_bin: &[u8]) -> Option<Vec<u8>> {
     let tables = active_packet_tables();
     let (_, encoded) =
-        mod_packets::encode_s2c_bytes_from_json_with_tables(&value, tables.as_deref()).ok()?;
+        mod_packets::encode_s2c_bytes_from_bin_with_tables(packet_bin, tables.as_deref()).ok()?;
     Some(encoded)
 }
 
-/// Enqueue a validated structured D2GS packet injection into the current thread's active queue.
+/// Enqueue a validated canonical binary D2GS packet injection into the current thread's active queue.
 pub fn enqueue_active_packet_injection(
     target: ModNetTarget,
     opcode: u8,
-    packet_json: &[u8],
+    packet_bin: &[u8],
 ) -> Result<(), String> {
-    if packet_json.len() > MAX_MOD_PACKET_JSON {
+    if packet_bin.len() > MAX_MOD_PACKET_BIN {
         return Err(format!(
-            "injected packet JSON ({} bytes) exceeds limit ({MAX_MOD_PACKET_JSON})",
-            packet_json.len()
+            "injected packet binary ({} bytes) exceeds limit ({MAX_MOD_PACKET_BIN})",
+            packet_bin.len()
         ));
     }
-    let value: serde_json::Value =
-        serde_json::from_slice(packet_json).map_err(|e| format!("invalid packet JSON: {e}"))?;
     // Validate and verify opcode against d2-gs's official typed codec immediately.
     let tables = active_packet_tables();
     let (decoded_op, _) = match target {
         ModNetTarget::Player(_) | ModNetTarget::Broadcast => {
-            mod_packets::encode_s2c_bytes_from_json_with_tables(&value, tables.as_deref())?
+            mod_packets::encode_s2c_bytes_from_bin_with_tables(packet_bin, tables.as_deref())?
         }
-        ModNetTarget::Server => mod_packets::encode_c2s_bytes_from_json(&value)?,
+        ModNetTarget::Server => mod_packets::encode_c2s_bytes_from_bin(packet_bin)?,
     };
     if decoded_op != opcode {
         return Err(format!(
@@ -252,7 +249,7 @@ pub fn enqueue_active_packet_injection(
         queue.push(OutboundPacketInjection {
             target,
             opcode,
-            packet_json: packet_json.to_vec(),
+            packet_bin: packet_bin.to_vec(),
         });
         Ok(())
     })
@@ -311,9 +308,9 @@ impl ModNetSender for ServerModNetSender {
         &self,
         target: ModNetTarget,
         opcode: u8,
-        packet_json: &[u8],
+        packet_bin: &[u8],
     ) -> Result<(), String> {
-        enqueue_active_packet_injection(target, opcode, packet_json)
+        enqueue_active_packet_injection(target, opcode, packet_bin)
     }
 }
 
@@ -515,21 +512,23 @@ fn intercept_c2s_frame_slow(peer_id: u32, opcode: u8, frame: &[u8]) -> Intercept
     let Some(runtime) = current_runtime() else {
         return InterceptedPacket::Allow;
     };
-    let Ok((decoded_op, mut json)) = mod_packets::decode_c2s_frame_to_json(frame) else {
+    let Ok((decoded_op, mut packet_bin)) = mod_packets::decode_c2s_frame_to_bin(frame) else {
         return InterceptedPacket::Allow;
     };
     debug_assert_eq!(decoded_op, opcode);
     let verdict = {
         let mut manager = runtime.manager.lock().unwrap_or_else(|e| e.into_inner());
-        manager.dispatch_packet(PacketDirection::C2S, peer_id, opcode, &mut json)
+        manager.dispatch_packet(PacketDirection::C2S, peer_id, opcode, &mut packet_bin)
     };
     match verdict {
         PacketVerdict::Allow => InterceptedPacket::Allow,
         PacketVerdict::Block => InterceptedPacket::Block,
-        PacketVerdict::Modify => match mod_packets::encode_c2s_bytes_from_json(&json) {
+        PacketVerdict::Modify => match mod_packets::encode_c2s_bytes_from_bin(&packet_bin) {
             Ok((_, bytes)) => InterceptedPacket::Modify(bytes),
             Err(err) => {
-                eprintln!("d2-mod: invalid modified C2S 0x{opcode:02X} JSON ({err}); keeping original");
+                eprintln!(
+                    "d2-mod: invalid modified C2S 0x{opcode:02X} binary packet ({err}); keeping original"
+                );
                 InterceptedPacket::Allow
             }
         },
@@ -555,25 +554,26 @@ fn intercept_s2c_frame_slow(peer_id: u32, opcode: u8, frame: &[u8]) -> Intercept
         return InterceptedPacket::Allow;
     };
     let tables = active_packet_tables();
-    let Ok((decoded_op, mut json)) =
-        mod_packets::decode_s2c_frame_to_json_with_tables(frame, tables.as_deref())
+    let Ok((decoded_op, mut packet_bin)) =
+        mod_packets::decode_s2c_frame_to_bin_with_tables(frame, tables.as_deref())
     else {
         return InterceptedPacket::Allow;
     };
     debug_assert_eq!(decoded_op, opcode);
     let verdict = {
         let mut manager = runtime.manager.lock().unwrap_or_else(|e| e.into_inner());
-        manager.dispatch_packet(PacketDirection::S2C, peer_id, opcode, &mut json)
+        manager.dispatch_packet(PacketDirection::S2C, peer_id, opcode, &mut packet_bin)
     };
     match verdict {
         PacketVerdict::Allow => InterceptedPacket::Allow,
         PacketVerdict::Block => InterceptedPacket::Block,
         PacketVerdict::Modify => {
-            match mod_packets::encode_s2c_bytes_from_json_with_tables(&json, tables.as_deref()) {
+            match mod_packets::encode_s2c_bytes_from_bin_with_tables(&packet_bin, tables.as_deref())
+            {
                 Ok((_, bytes)) => InterceptedPacket::Modify(bytes),
                 Err(err) => {
                     eprintln!(
-                        "d2-mod: invalid modified S2C 0x{opcode:02X} JSON ({err}); keeping original"
+                        "d2-mod: invalid modified S2C 0x{opcode:02X} binary packet ({err}); keeping original"
                     );
                     InterceptedPacket::Allow
                 }

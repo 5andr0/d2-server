@@ -847,20 +847,22 @@ fn on_demand_decoded_packet_hooks_block_mutate_and_inject_over_tcp() {
             dir: PacketDirection,
             _peer_id: u32,
             opcode: u8,
-            packet: &mut serde_json::Value,
+            packet_bin: &mut Vec<u8>,
         ) -> d2_mod::ModResult<PacketVerdict> {
             match (dir, opcode) {
-                // Mutate C2S 0x01 Walk coordinates to (333, 444).
+                // Mutate C2S 0x01 Walk coordinates [1, 0, 0x01, x_lo, x_hi, y_lo, y_hi] to (333, 444).
                 (PacketDirection::C2S, 0x01) => {
-                    packet["Move"]["Walk"]["x"] = serde_json::json!(333);
-                    packet["Move"]["Walk"]["y"] = serde_json::json!(444);
+                    assert_eq!(packet_bin.len(), 7);
+                    packet_bin[3..5].copy_from_slice(&333u16.to_le_bytes());
+                    packet_bin[5..7].copy_from_slice(&444u16.to_le_bytes());
                     Ok(PacketVerdict::Modify)
                 }
                 // Block C2S 0x03 Run completely.
                 (PacketDirection::C2S, 0x03) => Ok(PacketVerdict::Block),
-                // Mutate S2C 0x0C UnitHit life from 64 -> 17.
+                // Mutate S2C 0x0C UnitHit life at byte 10 from 64 -> 17.
                 (PacketDirection::S2C, 0x0C) => {
-                    packet["Cast"]["UnitHit"]["life"] = serde_json::json!(17);
+                    assert_eq!(packet_bin.len(), 11);
+                    packet_bin[10] = 17;
                     Ok(PacketVerdict::Modify)
                 }
                 // Block S2C 0x11 Overlay completely.
@@ -961,20 +963,19 @@ fn on_demand_decoded_packet_hooks_block_mutate_and_inject_over_tcp() {
                             hit_class: 2,
                             life: 99,
                         });
-                        let json = d2_gs::mod_packets::encode_s2c_json(&injected_msg).unwrap();
-                        let bytes = serde_json::to_vec(&json).unwrap();
+                        let (_, bin) =
+                            d2_gs::mod_packets::decode_s2c_frame_to_bin(&injected_msg.encode())
+                                .unwrap();
                         d2_server::mods::enqueue_active_packet_injection(
                             ModNetTarget::Player(1),
                             0x0C,
-                            &bytes,
+                            &bin,
                         )
                         .unwrap();
                     });
                     for inj in pkt_queue {
-                        let val: serde_json::Value =
-                            serde_json::from_slice(&inj.packet_json).unwrap();
                         let (_, raw) =
-                            d2_gs::mod_packets::encode_s2c_bytes_from_json(&val).unwrap();
+                            d2_gs::mod_packets::encode_s2c_bytes_from_bin(&inj.packet_bin).unwrap();
                         self.injected.entry(input.peer).or_default().push(raw);
                     }
                 }
@@ -1215,31 +1216,63 @@ fn bitstream_packet_hooks_decode_and_reencode_items_npc_and_states() {
             dir: PacketDirection,
             _peer_id: u32,
             opcode: u8,
-            packet: &mut serde_json::Value,
+            packet_bin: &mut Vec<u8>,
         ) -> d2_mod::ModResult<PacketVerdict> {
+            use d2_gs::mod_packets::binary::{
+                deserialize_from_reader, read_decoded_assign, read_decoded_item,
+                read_decoded_state_stats, serialize_into, write_decoded_assign, write_decoded_item,
+                write_decoded_state_stats, BinReader, BinWriter, DIR_S2C, MOD_BIN_ABI_VERSION,
+            };
             if dir != PacketDirection::S2C {
                 return Ok(PacketVerdict::Allow);
             }
             match opcode {
                 0x9C => {
-                    assert_eq!(packet["ItemWorld"]["decoded"]["code"], "cap");
-                    assert_eq!(packet["ItemWorld"]["decoded"]["defense"], 15);
-                    packet["ItemWorld"]["decoded"]["defense"] = serde_json::json!(77);
-                    packet["ItemWorld"]["decoded"]["stats"][0]["value"] = serde_json::json!(25);
+                    let mut r = BinReader::new(&packet_bin[3..]);
+                    let pkt: s2c::ItemWorld = deserialize_from_reader(&mut r).unwrap();
+                    let mut item = r.read_opt(read_decoded_item).unwrap().unwrap();
+                    r.finish().unwrap();
+                    assert_eq!(item.code.as_deref(), Some("cap"));
+                    assert_eq!(item.defense, Some(15));
+                    item.defense = Some(77);
+                    item.stats[0].value = 25;
+                    let mut out = vec![MOD_BIN_ABI_VERSION, DIR_S2C, 0x9C];
+                    serialize_into(&pkt, &mut out).unwrap();
+                    let mut w = BinWriter::new();
+                    w.write_opt(&Some(item), write_decoded_item).unwrap();
+                    out.extend_from_slice(w.as_slice());
+                    *packet_bin = out;
                     Ok(PacketVerdict::Modify)
                 }
                 0xAC => {
-                    assert_eq!(
-                        packet["AssignNpc"]["decoded"]["unique"]["umods"],
-                        serde_json::json!([5])
-                    );
-                    packet["AssignNpc"]["decoded"]["unique"]["umods"] =
-                        serde_json::json!([5, 17]);
+                    let mut r = BinReader::new(&packet_bin[3..]);
+                    let pkt: s2c::AssignNpc = deserialize_from_reader(&mut r).unwrap();
+                    let mut assign = r.read_opt(read_decoded_assign).unwrap().unwrap();
+                    r.finish().unwrap();
+                    assert_eq!(assign.unique.as_ref().unwrap().umods, vec![5]);
+                    assign.unique.as_mut().unwrap().umods.push(17);
+                    let mut out = vec![MOD_BIN_ABI_VERSION, DIR_S2C, 0xAC];
+                    serialize_into(&pkt, &mut out).unwrap();
+                    let mut w = BinWriter::new();
+                    w.write_opt(&Some(assign), write_decoded_assign).unwrap();
+                    out.extend_from_slice(w.as_slice());
+                    *packet_bin = out;
                     Ok(PacketVerdict::Modify)
                 }
                 0xA8 => {
-                    assert_eq!(packet["SetState"]["decoded_stats"][0]["value"], -10);
-                    packet["SetState"]["decoded_stats"][0]["value"] = serde_json::json!(50);
+                    let mut r = BinReader::new(&packet_bin[3..]);
+                    let pkt: s2c::SetState = deserialize_from_reader(&mut r).unwrap();
+                    let mut stats = r.read_opt(read_decoded_state_stats).unwrap().unwrap();
+                    r.finish().unwrap();
+                    assert_eq!(stats[0].value, -10);
+                    stats[0].value = 50;
+                    let mut out = vec![MOD_BIN_ABI_VERSION, DIR_S2C, 0xA8];
+                    serialize_into(&pkt, &mut out).unwrap();
+                    let mut w = BinWriter::new();
+                    w.write_opt(&Some(stats), |w, l| write_decoded_state_stats(w, l))
+                        .unwrap();
+                    out.extend_from_slice(w.as_slice());
+                    *packet_bin = out;
                     Ok(PacketVerdict::Modify)
                 }
                 _ => Ok(PacketVerdict::Allow),
@@ -1305,10 +1338,13 @@ fn bitstream_packet_hooks_decode_and_reencode_items_npc_and_states() {
     let InterceptedPacket::Modify(mod_9c) = intercept_s2c_frame(1, &raw_9c) else {
         panic!("expected Modify for 0x9C");
     };
-    let (_, out_9c) =
-        mod_packets::decode_s2c_frame_to_json_with_tables(&mod_9c, Some(tables.as_ref())).unwrap();
-    assert_eq!(out_9c["ItemWorld"]["decoded"]["defense"], 77);
-    assert_eq!(out_9c["ItemWorld"]["decoded"]["stats"][0]["value"], 25);
+    let (_, bin_9c) =
+        mod_packets::decode_s2c_frame_to_bin_with_tables(&mod_9c, Some(tables.as_ref())).unwrap();
+    let mut r_9c = mod_packets::BinReader::new(&bin_9c[3..]);
+    let _: s2c::ItemWorld = mod_packets::binary::deserialize_from_reader(&mut r_9c).unwrap();
+    let out_9c = r_9c.read_opt(mod_packets::binary::read_decoded_item).unwrap().unwrap();
+    assert_eq!(out_9c.defense, Some(77));
+    assert_eq!(out_9c.stats[0].value, 25);
 
     // 2. 0xAC AssignNpc
     let assign = AssignBits {
@@ -1342,12 +1378,12 @@ fn bitstream_packet_hooks_decode_and_reencode_items_npc_and_states() {
     let InterceptedPacket::Modify(mod_ac) = intercept_s2c_frame(1, &raw_ac) else {
         panic!("expected Modify for 0xAC");
     };
-    let (_, out_ac) =
-        mod_packets::decode_s2c_frame_to_json_with_tables(&mod_ac, Some(tables.as_ref())).unwrap();
-    assert_eq!(
-        out_ac["AssignNpc"]["decoded"]["unique"]["umods"],
-        serde_json::json!([5, 17])
-    );
+    let (_, bin_ac) =
+        mod_packets::decode_s2c_frame_to_bin_with_tables(&mod_ac, Some(tables.as_ref())).unwrap();
+    let mut r_ac = mod_packets::BinReader::new(&bin_ac[3..]);
+    let _: s2c::AssignNpc = mod_packets::binary::deserialize_from_reader(&mut r_ac).unwrap();
+    let out_ac = r_ac.read_opt(mod_packets::binary::read_decoded_assign).unwrap().unwrap();
+    assert_eq!(out_ac.unique.unwrap().umods, vec![5, 17]);
 
     // 3. 0xA8 SetState
     let raw_a8 = StateMessage::Set {
@@ -1366,7 +1402,13 @@ fn bitstream_packet_hooks_decode_and_reencode_items_npc_and_states() {
     let InterceptedPacket::Modify(mod_a8) = intercept_s2c_frame(1, &raw_a8) else {
         panic!("expected Modify for 0xA8");
     };
-    let (_, out_a8) =
-        mod_packets::decode_s2c_frame_to_json_with_tables(&mod_a8, Some(tables.as_ref())).unwrap();
-    assert_eq!(out_a8["SetState"]["decoded_stats"][0]["value"], 50);
+    let (_, bin_a8) =
+        mod_packets::decode_s2c_frame_to_bin_with_tables(&mod_a8, Some(tables.as_ref())).unwrap();
+    let mut r_a8 = mod_packets::BinReader::new(&bin_a8[3..]);
+    let _: s2c::SetState = mod_packets::binary::deserialize_from_reader(&mut r_a8).unwrap();
+    let out_a8 = r_a8
+        .read_opt(mod_packets::binary::read_decoded_state_stats)
+        .unwrap()
+        .unwrap();
+    assert_eq!(out_a8[0].value, 50);
 }
