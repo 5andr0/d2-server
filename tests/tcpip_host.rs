@@ -2416,6 +2416,53 @@ mod debug_commands {
         host.expect("host-ended", |event| event["event"] == "host-ended");
         host.finish();
     }
+
+    #[test]
+    #[ignore = "requires an installed Legacy Diablo II directory in D2_SERVER_TEST_DATA"]
+    fn spawn_corpse_places_selectable_dead_corpses_around_player() {
+        let mut host = ControlHost::start();
+        let address = host.host(json!({"name": "CorpseGame"}));
+        let mut alpha = Client::connect("alpha", address);
+        alpha.join("Alpha", 0);
+        alpha.expect("0x01", SOCKET_TIMEOUT, |message| matches!(message, ServerMessage::GameFlags(_)));
+        alpha.expect("0x02", SOCKET_TIMEOUT, |message| matches!(message, ServerMessage::LoadSuccessful(_)));
+        alpha.set_pinging(true);
+        alpha.upload(&character_save_with("Alpha", 0, &vitals(50, 0), &[]));
+        alpha.join_act();
+        alpha.expect_player("Alpha");
+        alpha.settle(Duration::from_secs(1));
+
+        let warped = host.ok(json!({"op": "warp", "name": "Alpha", "level": BLOOD_MOOR}));
+        assert_eq!(number(&warped, "level"), BLOOD_MOOR);
+        let spawned = host.ok(json!({"op": "spawn-corpse", "name": "Alpha", "class": ZOMBIE1, "dx": 2, "dy": 0, "count": 3}));
+        assert_eq!(number(&spawned, "class"), ZOMBIE1);
+        assert_eq!(number(&spawned, "mode"), MONSTER_MODE_DEAD);
+        assert_eq!(number(&spawned, "life"), 0);
+        assert!(number(&spawned, "max_life") > 0, "corpse keeps max_life for Corpse Explosion: {spawned}");
+        assert_eq!(number(&spawned, "corpse_selectable"), 1);
+        assert_eq!(number(&spawned, "count"), 3);
+        let guids: Vec<u32> = spawned["guids"]
+            .as_array()
+            .expect("guids array")
+            .iter()
+            .map(|v| v.as_u64().expect("guid u64") as u32)
+            .collect();
+        assert_eq!(guids.len(), 3);
+        for id in guids {
+            let msg = alpha.expect(&format!("the 0xAC of corpse {id}"), SOCKET_TIMEOUT, |message| {
+                matches!(message, ServerMessage::AssignNpc(npc) if npc.unit_id == id)
+            });
+            let ServerMessage::AssignNpc(npc) = msg else { unreachable!() };
+            assert_eq!(npc.life, 0, "corpse 0xAC must have 0 life");
+            assert_eq!(npc.bits[0] & 0x0F, MONSTER_MODE_DEAD as u8, "corpse 0xAC must start in mode::DEAD (12)");
+        }
+
+        alpha.leave();
+        alpha.expect_save("the leave save", SOCKET_TIMEOUT);
+        alpha.expect_closed("the closed connection");
+        host.expect("host-ended", |event| event["event"] == "host-ended");
+        host.finish();
+    }
 }
 
 /// Selling a unique Stone of Jordan in a Hell TCP/IP game announces both the sale count

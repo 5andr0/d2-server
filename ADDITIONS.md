@@ -548,7 +548,8 @@ Start `d2-server serve-control --data-dir PATH --debug-commands` and host a game
 
 | `op` | Fields | Effect | Fields of the `debug` event |
 | --- | --- | --- | --- |
-| `spawn-monster` | `class`, `dx`, `dy` (default 0) | places a monster of MonStats row `class` at a free spot near the player's subtile moved by (`dx`, `dy`) | `guid class mode x y level life max_life` |
+| `spawn-monster` | `class`, `dx`, `dy` (default 0), `dead` (optional bool, default false) | places a monster of MonStats row `class` at a free spot near the player's subtile moved by (`dx`, `dy`); when `dead` is true, places it in `mode::DEAD` (12) as a corpse | `guid class mode x y level life max_life` (plus `corpse_selectable count guids` when `dead` is true) |
+| `spawn-corpse` | `class` (default 5 `zombie1`), `dx`/`dy` (default 0) or absolute `x`/`y`, `count` (1 to 64, default 1) | spawns `count` grounded dead monster corpses (`mode::DEAD` = 12, `life` = 0, full `max_life`, live collision removed) scattered around the target subtile | `guid class mode x y level life max_life corpse_selectable count guids` |
 | `spawn-item` | `code` (1 to 4 letters or digits), `quality` (`low`, `normal`, `superior`, `magic`, `set`, `rare`, `unique`, `crafted` or 1 to 8; default `normal`), `level` (default 0: the area's monster level) | drops the item at the player | `guid code x y` |
 | `warp` | `level` | moves the player to the level the way a waypoint does: the same act at once, another act at the next act change | `guid act level x y life max_life` |
 | `player` | | reports the player | `guid act level x y life max_life` |

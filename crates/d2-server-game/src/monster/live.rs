@@ -4877,6 +4877,31 @@ impl Area {
         Some((lx, ly))
     }
 
+    /// Place a freshly spawned monster `guid` directly into `mode::DEAD` (12) as a grounded,
+    /// non-blocking corpse with `HITPOINTS = 0` (preserving `MAXHP` for Corpse Explosion) and no
+    /// active AI/regen timers. Returns `Some(is_selectable_corpse)` when the monster exists.
+    pub(crate) fn make_dead_corpse(&mut self, guid: u32) -> Option<bool> {
+        let uid = self
+            .st
+            .units
+            .iter()
+            .position(|u| u.kind == UNIT_MONSTER && u.guid == guid)? as UnitId;
+        let selectable = self.with_ctx(|ctx| {
+            ctx.place_dead_monster(uid);
+            ctx.um(uid).set(stat::HITPOINTS, 0);
+            ctx.um(uid).airborne = false;
+            ctx.um(uid).do_update = false;
+            ctx.um(uid).upgrade_life = false;
+            ctx.remove_kind(uid, EVENT_AI_THINK);
+            ctx.remove_kind(uid, EVENT_STAT_REGEN);
+            ctx.remove_kind(uid, combat::aura::EVENT_PERIODIC_STATS);
+            ctx.remove_kind(uid, EVENT_END_ANIM);
+            ctx.remove_kind(uid, EVENT_MODE_CHANGE);
+            ctx.is_selectable_corpse(uid)
+        });
+        Some(selectable)
+    }
+
     /// Run `f` with a live, safe [`d2_mod::ModWorldBridge`] backed by this area's real collision
     /// map (moved via `std::mem::take` and restored immediately), applying any corpse state or
     /// landing mutations back onto `self.st.units`.
@@ -8150,5 +8175,49 @@ mod corpse_airborne_tests {
         });
         assert!(sel_after);
         assert!(cons_after);
+    }
+
+    #[test]
+    fn make_dead_corpse_transitions_fresh_monster_into_selectable_non_blocking_corpse() {
+        let mut rules = crate::monster::live_tests::fixture_rules();
+        rules.class.flags2 |= 1 << 7; // M2_CORPSE_SEL
+        rules.class.velocity = 6;
+        let mut game = Game::default();
+        let grid = crate::path::RoomGrid::new(0, 0, 40, 40, false);
+        let mut map = CollisionMap::default();
+        map.rooms.push(grid);
+        let spawn = SpawnSpec {
+            guid: 600,
+            x: 15,
+            y: 15,
+            seed: (3, 4),
+            room: 0,
+            class: None,
+            creation_level: None,
+        };
+        let mut area = Area::with_map(rules, Vec::new(), &game, &[], &[spawn], MonsterRegion::default(), map);
+        let uid = area.st.units.iter().position(|u| u.guid == 600).unwrap() as UnitId;
+        let max_hp = area.st.units[uid as usize].stat(stat::MAXHP);
+        assert!(max_hp > 0);
+        // Live monster holds COLLIDE_MONSTER before corpse placement.
+        assert_ne!(area.st.map.cell(Some(0), 15, 15).unwrap_or(0) & crate::path::COLLIDE_MONSTER, 0);
+
+        let selectable = area.make_dead_corpse(600).expect("corpse placed");
+        assert!(selectable);
+        let u = &area.st.units[uid as usize];
+        assert_eq!(u.mode, mode::DEAD);
+        assert_eq!(u.stat(stat::HITPOINTS), 0);
+        assert_eq!(u.stat(stat::MAXHP), max_hp);
+        assert!(!u.airborne);
+        assert_eq!(area.st.map.cell(Some(0), 15, 15).unwrap_or(0) & crate::path::COLLIDE_MONSTER, 0);
+        assert_eq!(area.with_ctx(|ctx| ctx.timers.pending(TimerFamily::Monster, uid, EVENT_AI_THINK)), 0);
+        let (sel, cons) = area.with_game_ctx(Some(&mut game), |ctx| {
+            (ctx.is_selectable_corpse(uid), ctx.corpse_consumable(uid, false))
+        });
+        assert!(sel);
+        assert!(cons);
+        let snap = area.query_monsters_and_corpses();
+        assert_eq!(snap.len(), 1);
+        assert!(snap[0].is_corpse && !snap[0].alive && !snap[0].airborne);
     }
 }
