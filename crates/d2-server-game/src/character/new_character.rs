@@ -523,7 +523,7 @@ pub(super) fn create(input: NewCharacter<'_>, rng: &mut GameRng) -> io::Result<P
 
 pub(super) enum StarterMode {
     V96 { expansion: bool },
-    Native,
+    Native { expansion: bool },
 }
 
 /// Roll and place the installed entries in order, leaving serialization to the save format.
@@ -539,11 +539,14 @@ pub(super) fn roll_starters(
         .classes
         .get(usize::from(class_id))
         .ok_or_else(|| invalid("invalid character class"))?;
-    let expansion = !matches!(mode, StarterMode::V96 { expansion: false });
+    let expansion = match mode {
+        StarterMode::V96 { expansion } | StarterMode::Native { expansion } => expansion,
+    };
+    let is_native = matches!(mode, StarterMode::Native { .. });
     let grid = match mode {
         StarterMode::V96 { .. } => tables.grids.for_class(class_id),
-        StarterMode::Native => Layout::Native
-            .class_row(i32::from(class_id), true, false)
+        StarterMode::Native { expansion } => Layout::Native
+            .class_row(i32::from(class_id), expansion, false)
             .and_then(|row| tables.grids.dimensions(row))
             .map(|(width, height)| [width, height]),
     }
@@ -553,11 +556,11 @@ pub(super) fn roll_starters(
         if entry.count == 0 {
             continue;
         }
-        if matches!(mode, StarterMode::Native) && u32::from(entry.quality) != Q_NORMAL {
+        if is_native && u32::from(entry.quality) != Q_NORMAL {
             return Err(unsupported(format!("unsupported native starter quality {}", entry.quality)));
         }
         let Some(facts) = tables.items.get(&entry.code) else {
-            if matches!(mode, StarterMode::Native) {
+            if is_native {
                 return Err(invalid(format!("unknown native starter {}", String::from_utf8_lossy(&entry.code))));
             }
             continue;

@@ -105,14 +105,20 @@ Usage:
   d2-server inspect-realm-character --d2r --data-dir PATH
   d2-server serve-realm [--d2r] [--shared-stash] --data-dir PATH --store ADDR --gsid N --game-id N
       [--data legacy] [--mod-dir PATH]
+      [--realm-proof-cert PATH --realm-proof-key PATH [--realm-proof-bans PATH] [--realm-proof-ttl SECONDS]
+       [--realm-proof-login-limit N] [--realm-proof-require-rotw]]
       [--soj-threshold N] [--game-count N] [--game-slots 1..64 (1..2 with --admission-probe)] [--seats 1..8]
       [--public-d2gs-game ID NAME]...
       [--listen ADDR] [--advertise IPV4:PORT] [--huffman] [--write-saves] [--exit-after SECONDS]
       [--exit-on-input-end] [--live-world | --admission-probe] [--game-seed SEED]
   d2-server serve-tcpip -ip ADDR[:PORT] [--d2r] [--shared-stash] [--data-dir PATH] [--data legacy|d2r] [--mod-dir PATH]
+      [--realm-proof-cert PATH --realm-proof-key PATH [--realm-proof-bans PATH] [--realm-proof-ttl SECONDS]
+       [--realm-proof-login-limit N]]
       [--seats 1..8] [--game-seed SEED] [--exit-on-input-end]
-      [--game-name NAME [--difficulty normal|nightmare|hell] [--hardcore] [--classic] [--terror-zones on|off]]
+      [--game-name NAME [--difficulty normal|nightmare|hell] [--edition 1|2|3] [--hardcore] [--classic] [--terror-zones on|off]]
   d2-server serve-control [--d2r] [--shared-stash] [--data-dir PATH] [--data legacy|d2r] [--mod-dir PATH]
+      [--realm-proof-cert PATH --realm-proof-key PATH [--realm-proof-bans PATH] [--realm-proof-ttl SECONDS]
+       [--realm-proof-login-limit N]]
       [--d2r-unverified-build] [--debug-commands]
 
 --data-dir selects the classic MPQ directory, a D2R installation (.build.info) or a complete
@@ -1181,8 +1187,119 @@ mod stop_signals {
     }
 }
 
+#[derive(Debug, Default)]
+struct RealmProofCliOptions {
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    bans: Option<PathBuf>,
+    ttl_secs: Option<u16>,
+    login_limit: Option<std::num::NonZeroUsize>,
+    require_rotw: bool,
+}
+
+impl RealmProofCliOptions {
+    fn parse_option(
+        &mut self,
+        arg: &OsStr,
+        args: &mut impl Iterator<Item = OsString>,
+        allow_require_rotw: bool,
+    ) -> Result<bool, Box<dyn Error>> {
+        match arg.to_str() {
+            Some("--realm-proof-require-rotw") if allow_require_rotw => {
+                if self.require_rotw {
+                    return Err("--realm-proof-require-rotw may only be specified once".into());
+                }
+                self.require_rotw = true;
+                return Ok(true);
+            }
+            Some(
+                "--realm-proof-cert"
+                | "--realm-proof-key"
+                | "--realm-proof-bans"
+                | "--realm-proof-ttl"
+                | "--realm-proof-login-limit",
+            ) => {}
+            _ => return Ok(false),
+        }
+        let value = args
+            .next()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("missing value for {arg:?}"))?;
+        let text = || value.to_str().ok_or("expected a UTF-8 option value");
+        match arg.to_str() {
+            Some("--realm-proof-cert") => {
+                if self.cert.replace(PathBuf::from(value)).is_some() {
+                    return Err("--realm-proof-cert may only be specified once".into());
+                }
+            }
+            Some("--realm-proof-key") => {
+                if self.key.replace(PathBuf::from(value)).is_some() {
+                    return Err("--realm-proof-key may only be specified once".into());
+                }
+            }
+            Some("--realm-proof-bans") => {
+                if self.bans.replace(PathBuf::from(value)).is_some() {
+                    return Err("--realm-proof-bans may only be specified once".into());
+                }
+            }
+            Some("--realm-proof-ttl") => {
+                let ttl: u16 = text()?.parse()?;
+                if ttl == 0 || ttl > d2_gs::d2r::MAX_PROOF_TTL_SECS {
+                    return Err("--realm-proof-ttl must be 1..=300".into());
+                }
+                if self.ttl_secs.replace(ttl).is_some() {
+                    return Err("--realm-proof-ttl may only be specified once".into());
+                }
+            }
+            Some("--realm-proof-login-limit") => {
+                let limit: std::num::NonZeroUsize = text()?.parse()?;
+                if self.login_limit.replace(limit).is_some() {
+                    return Err("--realm-proof-login-limit may only be specified once".into());
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(true)
+    }
+
+    fn build(
+        &self,
+        default_require_rotw: bool,
+    ) -> Result<Option<std::sync::Arc<d2_server::realm_proof::RealmProofGate>>, Box<dyn Error>> {
+        match (&self.cert, &self.key) {
+            (None, None) => {
+                if self.bans.is_some()
+                    || self.ttl_secs.is_some()
+                    || self.login_limit.is_some()
+                    || self.require_rotw
+                {
+                    return Err(
+                        "realm proof options require both --realm-proof-cert and --realm-proof-key"
+                            .into(),
+                    );
+                }
+                Ok(None)
+            }
+            (Some(cert), Some(key)) => {
+                let gate = d2_server::realm_proof::RealmProofGate::from_pem_files(
+                    cert,
+                    key,
+                    self.bans.as_deref(),
+                    self.require_rotw || default_require_rotw,
+                    self.ttl_secs
+                        .unwrap_or(d2_server::realm_proof::DEFAULT_CHALLENGE_TTL_SECS),
+                    self.login_limit,
+                )?;
+                Ok(Some(std::sync::Arc::new(gate)))
+            }
+            _ => Err("realm proof requires both --realm-proof-cert and --realm-proof-key".into()),
+        }
+    }
+}
+
 fn serve_tcpip(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
-    let (config, exit_on_input_end, shared_stash) = parse_tcpip_config(args)?;
+    let (config, exit_on_input_end, shared_stash, realm_proof_opts) = parse_tcpip_config(args)?;
+    let realm_proof = realm_proof_opts.build(false)?;
     let stop = d2_server::host::StopHandle::default();
     install_stop_handlers(&stop)?;
     if exit_on_input_end {
@@ -1194,14 +1311,22 @@ fn serve_tcpip(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error
                 input_end.request_stop();
             })?;
     }
-    tcpip::serve_until_with_stash(config, &stop, shared_stash)?;
+    tcpip::serve_until_with_options(config, &stop, shared_stash, realm_proof)?;
     Ok(())
 }
 
 fn serve_control(args: impl Iterator<Item = OsString>) -> ExitCode {
     use d2_server::control;
-    let (data_root, debug_commands, shared_stash) = match parse_control_config(args) {
-        Ok(config) => config,
+    let (data_root, debug_commands, shared_stash, realm_proof_opts) =
+        match parse_control_config(args) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::from(control::EXIT_USAGE);
+            }
+        };
+    let realm_proof = match realm_proof_opts.build(false) {
+        Ok(gate) => gate,
         Err(error) => {
             eprintln!("{error}");
             return ExitCode::from(control::EXIT_USAGE);
@@ -1226,7 +1351,14 @@ fn serve_control(args: impl Iterator<Item = OsString>) -> ExitCode {
         debug_commands,
     };
     let input = Box::new(io::BufReader::new(io::stdin()));
-    ExitCode::from(control::run_with_stash(control, events, input, &interrupt, shared_stash))
+    ExitCode::from(control::run_with_options(
+        control,
+        events,
+        input,
+        &interrupt,
+        shared_stash,
+        realm_proof,
+    ))
 }
 
 /// Both TCP/IP hosts select the same data and protocol for the life of the process.
@@ -1294,12 +1426,13 @@ impl TcpipDataOptions {
 
 fn parse_control_config(
     mut args: impl Iterator<Item = OsString>,
-) -> Result<(DataRoot, bool, bool), Box<dyn Error>> {
+) -> Result<(DataRoot, bool, bool, RealmProofCliOptions), Box<dyn Error>> {
     let mut data = TcpipDataOptions::default();
+    let mut realm_proof = RealmProofCliOptions::default();
     let mut unverified_build = false;
     let mut debug_commands = false;
     while let Some(arg) = args.next() {
-        if data.parse_option(&arg, &mut args)? {
+        if data.parse_option(&arg, &mut args)? || realm_proof.parse_option(&arg, &mut args, false)? {
             continue;
         }
         match arg.to_str() {
@@ -1309,7 +1442,7 @@ fn parse_control_config(
         }
     }
     let shared_stash = data.shared_stash;
-    Ok((data.resolve(unverified_build)?, debug_commands, shared_stash))
+    Ok((data.resolve(unverified_build)?, debug_commands, shared_stash, realm_proof))
 }
 
 /// The event lines of serve-control get standard output to themselves: the process keeps a
@@ -1397,9 +1530,10 @@ mod console_close {
 
 fn parse_tcpip_config(
     mut args: impl Iterator<Item = OsString>,
-) -> Result<(tcpip::Config, bool, bool), Box<dyn Error>> {
+) -> Result<(tcpip::Config, bool, bool, RealmProofCliOptions), Box<dyn Error>> {
     const DEFAULT_PORT: u16 = d2_gs::open_game::GAME_PORT;
     let mut data = TcpipDataOptions::default();
+    let mut realm_proof = RealmProofCliOptions::default();
     let mut listen = None;
     let mut seats = multi_peer::MAX_REALM_SEATS;
     let mut game_seed = None;
@@ -1411,7 +1545,7 @@ fn parse_tcpip_config(
     let mut classic = false;
     let mut exit_on_input_end = false;
     while let Some(arg) = args.next() {
-        if data.parse_option(&arg, &mut args)? {
+        if data.parse_option(&arg, &mut args)? || realm_proof.parse_option(&arg, &mut args, false)? {
             continue;
         }
         match arg.to_str() {
@@ -1546,31 +1680,29 @@ fn parse_tcpip_config(
         game_seed,
         hosted,
     };
-    Ok((config, exit_on_input_end, shared_stash))
+    Ok((config, exit_on_input_end, shared_stash, realm_proof))
 }
 
 fn serve_realm(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
-    let (config, shared_stash) = parse_realm_options(args)?;
-    if shared_stash {
-        realm::serve_with_stash(config, true)?;
-    } else {
-        realm::serve(config)?;
-    }
+    let (config, shared_stash, realm_proof_opts) = parse_realm_options(args)?;
+    let realm_proof = realm_proof_opts.build(false)?;
+    realm::serve_with_options(config, shared_stash, realm_proof)?;
     Ok(())
 }
 
 #[cfg(test)]
 fn parse_realm_config(args: impl Iterator<Item = OsString>) -> Result<realm::Config, Box<dyn Error>> {
-    parse_realm_options(args).map(|(config, _)| config)
+    parse_realm_options(args).map(|(config, _, _)| config)
 }
 
 fn parse_realm_options(
     mut args: impl Iterator<Item = OsString>,
-) -> Result<(realm::Config, bool), Box<dyn Error>> {
+) -> Result<(realm::Config, bool, RealmProofCliOptions), Box<dyn Error>> {
     let mut data_dir = None;
     let mut data_kind = None;
     let mut native = false;
     let mut shared_stash = false;
+    let mut realm_proof = RealmProofCliOptions::default();
     let mut mod_dir = None;
     let mut store_addr = None;
     let mut listen = SocketAddr::from(([127, 0, 0, 1], 4000));
@@ -1590,6 +1722,9 @@ fn parse_realm_options(
     let mut admission_probe = false;
     let mut game_seed = None;
     while let Some(arg) = args.next() {
+        if realm_proof.parse_option(&arg, &mut args, true)? {
+            continue;
+        }
         if arg == "--shared-stash" {
             if shared_stash {
                 return Err("serve-realm accepts --shared-stash only once".into());
@@ -1742,7 +1877,7 @@ fn parse_realm_options(
         live_world,
         game_seed,
     };
-    Ok((config, shared_stash))
+    Ok((config, shared_stash, realm_proof))
 }
 
 
@@ -1761,12 +1896,12 @@ mod tests {
         std::fs::create_dir(&base).unwrap();
         std::fs::write(base.join(".build.info"), "").unwrap();
         let path = base.as_os_str();
-        let (control, _, _) = super::parse_control_config(
+        let (control, _, _, _) = super::parse_control_config(
             ["--config-dir".into(), "tables".into(), "--data-dir".into(), path.to_owned()].into_iter(),
         ).unwrap();
         assert_eq!(control.kind, super::DataKind::D2r);
         assert_eq!(control.mod_dir.as_deref(), Some(std::path::Path::new("tables")));
-        let (tcpip, _, _) = super::parse_tcpip_config(
+        let (tcpip, _, _, _) = super::parse_tcpip_config(
             ["-ip".into(), "127.0.0.1".into(), "--data-dir".into(), path.to_owned(),
              "--mod-dir".into(), "tables".into()].into_iter(),
         ).unwrap();

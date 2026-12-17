@@ -22,6 +22,8 @@ struct Starter {
     class: u8,
     hardcore: bool,
     ladder: bool,
+    #[serde(default)]
+    edition: Option<u8>,
 }
 
 pub(super) enum Action {
@@ -73,27 +75,44 @@ pub(super) fn run(args: impl Iterator<Item = OsString>, action: Action) -> Resul
                 return Err("expected one realm character object".into());
             }
             let req: Starter = serde_json::from_slice(&input)?;
+            let edition = req.edition.unwrap_or(d2_save::d2r::game_version::WARLOCK);
             let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-            let mut source = root.open(true)?;
-            native_starter::create(
-                &mut source, &req.name, req.class, req.hardcore, req.ladder,
+            let expansion = edition != d2_save::d2r::game_version::CLASSIC;
+            let mut source = root.for_native_edition(edition).open(expansion)?;
+            native_starter::create_for_edition(
+                &mut source, &req.name, req.class, edition, req.hardcore, req.ladder,
                 FORCED_SEED_SENTINEL, u32::try_from(seconds)?,
             )?
         }
         Action::Inspect => {
-            let mut source = root.open(true)?;
+            use d2_save::{
+                d2r::game_version,
+                layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader},
+            };
+            let head = D2rHead::read(&mut Reader::new(&input), &Params {})
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid native realm character"))?;
+            let HeaderLadder::LadderV104(ladder) = &head.header.ladder else {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native realm character").into());
+            };
+            let edition = ladder.game_version;
+            if !matches!(edition, game_version::CLASSIC | game_version::EXPANSION | game_version::WARLOCK) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native realm character edition").into());
+            }
+            let expansion = edition != game_version::CLASSIC;
+            let mut source = root.for_native_edition(edition).open(expansion)?;
             let tables = NativeTables::read(&mut source)?;
             let save = tables.inspect_realm(&input)?;
             let header = &save.head.header;
             let progression = header.progression & 0x1f;
             // The edition determines expansion. Only the three mode flags
             // below come from the status byte. The gateway packs titles itself.
-            let flags = (header.status & (0x04 | 0x08 | 0x40)) | 0x20;
+            let flags = (header.status & (0x04 | 0x08 | 0x40)) | if expansion { 0x20 } else { 0 };
+            let acts = if expansion { 5 } else { 4 };
             let summary = serde_json::json!({
                 "version": save.version(), "edition": save.game_version(),
                 "name": save.name(), "class": save.class(), "level": save.level(),
                 "flags": flags, "progression": progression,
-                "max_difficulty": (progression / 5).min(2),
+                "max_difficulty": (progression / acts).min(2),
                 "act": confirmed_act(&header.town),
                 "appearance": &header.component[..11], "colors": &header.comp_color[..11],
             });

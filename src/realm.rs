@@ -261,6 +261,7 @@ enum Lifecycle {
         member: Member,
         at: Instant,
         committed: Option<CommittedSave>,
+        verified_entitlements: Option<u32>,
     },
     Save(CapturedSave),
     Death(CapturedSave),
@@ -355,6 +356,7 @@ struct RealmApplication<'a> {
     bank: &'a Mutex<SeatBank<Admission>>,
     promotion: &'a PromotionGate,
     game_id: u16,
+    game_edition: u8,
     catalogue: Option<Arc<Catalogue>>,
     attached: [Option<AttachedCharacter>; MAX_REALM_SEATS],
     /// Player units and their corpses draw GUIDs from the same counter.
@@ -703,13 +705,26 @@ fn lifecycle_capacity(seats: usize) -> usize {
 }
 
 pub fn serve(config: Config) -> io::Result<()> {
-    serve_with_stash(config, false)
+    serve_with_options(config, false, None)
 }
 
 /// Serve an explicitly negotiated 3.4 private realm with paired account storage.
 pub fn serve_with_stash(config: Config, shared_stash: bool) -> io::Result<()> {
+    serve_with_options(config, shared_stash, None)
+}
+
+/// Serve a private realm with optional shared storage and an optional TLS 1.3 + `bnet-crypt-vm`
+/// realm proof gate (`CAP_REALM_PROOF`).
+pub fn serve_with_options(
+    config: Config,
+    shared_stash: bool,
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
+) -> io::Result<()> {
     if shared_stash && (!config.data_root.is_native_d2r() || !config.live_world || !config.write_saves) {
         return Err(invalid_input("shared stash requires a writable native realm"));
+    }
+    if realm_proof.is_some() && !config.live_world {
+        return Err(invalid_input("realm proof requires a live world"));
     }
     if config.soj_threshold.is_some() {
         soj::check_options(config.live_world, config.write_saves)?;
@@ -741,14 +756,23 @@ pub fn serve_with_stash(config: Config, shared_stash: bool) -> io::Result<()> {
         if !config.live_world {
             return Err(invalid_input("native realm requires a live world"));
         }
-        let profile = crate::tcpip::native_profile_with_stash(archives.data_build().map_err(io::Error::other)?, shared_stash)?;
+        let mut profile = crate::tcpip::native_profile_with_stash(
+            archives.data_build().map_err(io::Error::other)?,
+            shared_stash,
+        )?;
+        if realm_proof.is_some() {
+            profile = profile.with_realm_proof();
+        }
         let rotw = Arc::new(NativeTables::read(&mut archives)?);
         let mut base_archives = config.data_root.for_native_edition(1).open(true).map_err(io::Error::other)?;
         let base = Arc::new(NativeTables::read(&mut base_archives)?);
         (Tables::Native { rotw, base }, Some(profile))
     } else {
         let tables = PreparedCharacterTables::read(&mut archives)?.with_carried_items(&mut archives)?;
-        (Tables::Classic(tables), None)
+        let profile = realm_proof
+            .is_some()
+            .then(d2_gs::d2r::Profile::extended_114d_proof);
+        (Tables::Classic(tables), profile)
     };
     drop(archives);
 
@@ -775,7 +799,7 @@ pub fn serve_with_stash(config: Config, shared_stash: bool) -> io::Result<()> {
     };
     let mut control = Control {
         shared_stash,
-        store: if profile.is_some() {
+        store: if config.data_root.is_native_d2r() {
             Store::new_native(config.store_addr)
         } else {
             Store::new(config.store_addr)
@@ -810,11 +834,16 @@ pub fn serve_with_stash(config: Config, shared_stash: bool) -> io::Result<()> {
 
     // Even a single participating game needs the pool's relay for sales from other hosts.
     if config.live_world
-        && (profile.is_some() || config.game_slots > 1 || config.seats == 1 || config.soj_threshold.is_some())
+        && (profile.is_some()
+            || realm_proof.is_some()
+            || config.game_slots > 1
+            || config.seats == 1
+            || config.soj_threshold.is_some())
     {
         return live_pool::serve(
             listener,
             profile,
+            realm_proof,
             config.compression,
             &mut control,
             &tables,
@@ -949,6 +978,7 @@ fn serve_game(
                         bank,
                         promotion,
                         game_id,
+                        game_edition: PRELOADED_EDITION,
                         catalogue,
                         attached: [const { None }; MAX_REALM_SEATS],
                         next_unit_id: Arc::new(AtomicU32::new(1)),
@@ -1074,7 +1104,7 @@ fn run_single(
                     }
                 };
             attached = true;
-            let (ticket, application, saves) = match claim.announce(lifecycle, peer, now) {
+            let (ticket, application, saves) = match claim.announce(lifecycle, peer, now, None) {
                 Ok(announced) => announced,
                 Err(error) => {
                     claim_error = Some(error);
@@ -1145,6 +1175,7 @@ impl ClaimedCharacter<Admission> {
         sender: &SyncSender<Lifecycle>,
         peer: Peer,
         at: Instant,
+        verified_entitlements: Option<u32>,
     ) -> io::Result<(JoinTicket, Admission, Option<CaptureSaves>)> {
         let member = self.fence.identity.clone().member(peer, &self.application);
         let stash = if self.application.stash().is_some() {
@@ -1178,6 +1209,7 @@ impl ClaimedCharacter<Admission> {
                 member,
                 at,
                 committed,
+                verified_entitlements,
             },
         )?;
         Ok((self.ticket, self.application, saves))
@@ -1667,7 +1699,13 @@ impl HostedGame {
                 member,
                 at,
                 committed,
+                verified_entitlements,
             } => {
+                if let Some(entitlements) = verified_entitlements {
+                    let _ = control
+                        .store
+                        .put_account_entitlements(member.account.as_bytes(), entitlements);
+                }
                 let bank = seats.current()?;
                 if !bank.owns_peer(member.peer)? {
                     return Err(io::Error::other("realm attached an unowned connection"));
@@ -2737,7 +2775,17 @@ impl MultiPeerApplication for RealmApplication<'_> {
         request: &JoinGame,
         available: &[PeerIdentity],
     ) -> io::Result<RealmClaim> {
-        self.claim_realm_at(connection, request, available, Instant::now)
+        self.claim_realm_at(connection, request, available, None, Instant::now)
+    }
+
+    fn claim_realm_verified(
+        &mut self,
+        connection: ConnectionId,
+        request: &JoinGame,
+        available: &[PeerIdentity],
+        login: Option<&crate::realm_proof::VerifiedLogin>,
+    ) -> io::Result<RealmClaim> {
+        self.claim_realm_at(connection, request, available, login, Instant::now)
     }
 }
 
@@ -2747,11 +2795,17 @@ impl RealmApplication<'_> {
         connection: ConnectionId,
         request: &JoinGame,
         available: &[PeerIdentity],
+        login: Option<&crate::realm_proof::VerifiedLogin>,
         now: impl FnOnce() -> Instant,
     ) -> io::Result<RealmClaim> {
         // The data thread also retires peers. Reject the generation before trying
         // the bank, which control may still be holding for a previously started ACK.
         if request.game_id != self.game_id || self.promotion.is_sealed() {
+            return Ok(RealmClaim::Rejected);
+        }
+        if let Some(login) = login
+            && !login.allows_native_edition(self.game_edition)
+        {
             return Ok(RealmClaim::Rejected);
         }
         let mut bank = match self.bank.try_lock() {
@@ -2795,7 +2849,9 @@ impl RealmApplication<'_> {
             live.zones.claim(&claim.fence.identity, connection);
         }
         let account = claim.fence.identity.account.clone();
-        let (ticket, application, saves) = claim.announce(&self.lifecycle, peer, now)?;
+        let verified_entitlements = login.map(|l| l.entitlements);
+        let (ticket, application, saves) =
+            claim.announce(&self.lifecycle, peer, now, verified_entitlements)?;
         self.next_unit_id
             .store(unit_id.get().wrapping_add(1), Ordering::Relaxed);
         self.attached[index] = Some(AttachedCharacter {
@@ -3469,6 +3525,7 @@ mod tests {
                     },
                     at: Instant::now(),
                     committed: Some(committed_fixture(capture, baseline.clone())),
+                    verified_entitlements: None,
                 },
             )
             .unwrap();
@@ -4473,6 +4530,7 @@ mod tests {
                 bank: &self.bank,
                 promotion: &self.promotion,
                 game_id: self.game_id,
+                game_edition: PRELOADED_EDITION,
                 catalogue: None,
                 attached: [const { None }; MAX_REALM_SEATS],
                 next_unit_id: Arc::new(AtomicU32::new(1)),
@@ -4559,7 +4617,7 @@ mod tests {
                     .unwrap()
             );
             let RealmClaim::Accepted(authorized) = app
-                .claim_realm_at(connection, &logon, &SEAT_IDENTITIES[..2], || at)
+                .claim_realm_at(connection, &logon, &SEAT_IDENTITIES[..2], None, || at)
                 .unwrap()
             else {
                 panic!("expected an authored admission");
@@ -4568,6 +4626,7 @@ mod tests {
                 member,
                 at: attached_at,
                 committed: Some(committed),
+                ..
             } = self.events.try_recv().unwrap()
             else {
                 panic!("expected one attachment with its saved revision");
@@ -4673,7 +4732,7 @@ mod tests {
             app.retire(first.peer).unwrap();
             assert!(promotion.is_sealed());
             assert!(matches!(
-                app.claim_realm_at(ConnectionId(2), &logon, &SEAT_IDENTITIES[..2], || at)
+                app.claim_realm_at(ConnectionId(2), &logon, &SEAT_IDENTITIES[..2], None, || at)
                     .unwrap(),
                 RealmClaim::Rejected
             ));
@@ -4724,13 +4783,13 @@ mod tests {
         );
         assert!(matches!(
             successor
-                .claim_realm_at(ConnectionId(1), &logon, &SEAT_IDENTITIES[..2], || at)
+                .claim_realm_at(ConnectionId(1), &logon, &SEAT_IDENTITIES[..2], None, || at)
                 .unwrap(),
             RealmClaim::Rejected
         ));
         assert!(matches!(
             successor
-                .claim_realm_at(ConnectionId(2), &next_logon, &SEAT_IDENTITIES[..2], || at)
+                .claim_realm_at(ConnectionId(2), &next_logon, &SEAT_IDENTITIES[..2], None, || at)
                 .unwrap(),
             RealmClaim::Accepted(_)
         ));
@@ -4776,7 +4835,7 @@ mod tests {
         assert!(!bank.lock().unwrap().closed);
         assert!(matches!(bank.lock().unwrap().slots[1], Seat::Pending(_)));
         assert!(matches!(
-            app.claim_realm_at(ConnectionId(2), &logon, &SEAT_IDENTITIES[..2], || at)
+            app.claim_realm_at(ConnectionId(2), &logon, &SEAT_IDENTITIES[..2], None, || at)
                 .unwrap(),
             RealmClaim::Rejected
         ));

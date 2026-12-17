@@ -38,8 +38,9 @@ pub(super) fn valid_name(name: &str) -> bool {
         && name.matches(['-', '_']).count() <= 1
 }
 
-/// Build a complete level-one v105 save. The seed follows the game creation convention
-/// (u32::MAX requests clock seeding). Both character timestamps are Unix seconds.
+/// Build a complete level-one v105 save for Reign of the Warlock (edition 3).
+/// The seed follows the game creation convention (u32::MAX requests clock seeding).
+/// Both character timestamps are Unix seconds.
 pub fn create(
     source: &mut DataSource,
     name: &str,
@@ -49,10 +50,53 @@ pub fn create(
     seed: u32,
     timestamp: u32,
 ) -> io::Result<Vec<u8>> {
+    create_for_edition(
+        source,
+        name,
+        class,
+        game_version::WARLOCK,
+        hardcore,
+        ladder,
+        seed,
+        timestamp,
+    )
+}
+
+/// Build a complete level-one v105 save for native edition `1` (Classic), `2` (Expansion),
+/// or `3` (Reign of the Warlock). `source` must match the edition's excel root (`/excel/base/`
+/// for editions 1 and 2, `/excel/` for edition 3).
+#[allow(clippy::too_many_arguments)]
+pub fn create_for_edition(
+    source: &mut DataSource,
+    name: &str,
+    class: u8,
+    edition: u8,
+    hardcore: bool,
+    ladder: bool,
+    seed: u32,
+    timestamp: u32,
+) -> io::Result<Vec<u8>> {
     if !source.is_native_d2r() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected native D2R data"));
     }
-    if usize::from(class) >= PlayerClasses::RotW.count() || !valid_name(name) {
+    let (expansion, max_class) = match edition {
+        game_version::CLASSIC => (false, 4u8),
+        game_version::EXPANSION => (true, 6u8),
+        game_version::WARLOCK => (true, (PlayerClasses::RotW.count() - 1) as u8),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "native D2R edition must be 1 (classic), 2 (expansion) or 3 (rotw)",
+            ));
+        }
+    };
+    if (edition != game_version::WARLOCK) != source.is_native_base() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "native data source does not match requested edition",
+        ));
+    }
+    if class > max_class || !valid_name(name) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid new character name or class"));
     }
     let tables = NativeTables::read(source)?;
@@ -79,7 +123,7 @@ pub fn create(
     let mut inventory = InventoryImage::default();
     let mut items = Vec::new();
     let (base, right) =
-        roll_starters(&starters, &item_tables, class, StarterMode::Native, &mut rng, |item| {
+        roll_starters(&starters, &item_tables, class, StarterMode::Native { expansion }, &mut rng, |item| {
             inventory.carried.push(item_metadata(&item, None, &item_tables));
             items.push(SavedItem { item, pad_bits: 0, d2r: Default::default(), socketed: Vec::new() });
             Ok(())
@@ -99,7 +143,7 @@ pub fn create(
     header.map_seed = rng.map_seed();
     header.town = vec![0x80, 0, 0];
     header.ladder = HeaderLadder::LadderV104(LadderV104 {
-        game_version: game_version::WARLOCK,
+        game_version: edition,
         save_times: vec![0; 6],
         experiences: vec![0; 6],
         ..Default::default()
@@ -145,12 +189,17 @@ pub fn create(
     head.intro.quest_intro = vec![vec![0; 8]; 3];
     head.intro.npc_intro = vec![vec![0; 8]; 3];
     save.items.player = native_items::list(&items, tables.save_tables())?;
-    save.items.tail.get_or_insert_default().demon = Some(DemonSection { section_version: 1, ..Default::default() });
+    if expansion {
+        let tail = save.items.tail.get_or_insert_default();
+        if edition == game_version::WARLOCK {
+            tail.demon = Some(DemonSection { section_version: 1, ..Default::default() });
+        }
+    }
 
     let bytes =
         save.encode_native(tables.save_tables()).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let game = UploadGameSpec { char_name: name, expansion: true, hardcore, difficulty: 0, ladder, is_bnet: true };
-    NativeAdmission::from_network_save(&bytes, &game, game_version::WARLOCK, &tables)?
+    let game = UploadGameSpec { char_name: name, expansion, hardcore, difficulty: 0, ladder, is_bnet: true };
+    NativeAdmission::from_network_save(&bytes, &game, edition, &tables)?
         .map_err(|code| io::Error::new(io::ErrorKind::InvalidData, format!("native starter refused ({code})")))?;
     Ok(bytes)
 }

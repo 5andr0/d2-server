@@ -367,7 +367,8 @@ impl MultiPeerApplication for PoolApplication<'_> {
             connection,
         };
         let account = character.fence.identity.account.clone();
-        let (ticket, application, saves) = character.announce(&claim.lifecycle, peer, now)?;
+        let (ticket, application, saves) =
+            character.announce(&claim.lifecycle, peer, now, None)?;
         progress.last_unit_id = unit_id.get();
         let character = AttachedCharacter {
             peer,

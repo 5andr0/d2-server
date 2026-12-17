@@ -595,6 +595,7 @@ struct TcpIpApplication<'a> {
     /// The data, which a client's JoinAct waits for.
     preloaded: &'a Loading<Preloaded>,
     profile: Option<Profile>,
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
     events: &'a dyn SessionEvents,
     seats: Vec<Seat>,
     game: Option<OpenGame>,
@@ -622,8 +623,25 @@ pub fn serve_until(config: Config, stop: &StopHandle) -> io::Result<()> {
 }
 
 pub fn serve_until_with_stash(config: Config, stop: &StopHandle, shared_stash: bool) -> io::Result<()> {
+    serve_until_with_options(config, stop, shared_stash, None)
+}
+
+pub fn serve_until_with_options(
+    config: Config,
+    stop: &StopHandle,
+    shared_stash: bool,
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
+) -> io::Result<()> {
     let listener = TcpListener::bind(config.listen)?;
-    serve_on_with_stash(listener, config, stop, &|listener| crate::host::announce(listener), None, shared_stash)
+    serve_on_with_options(
+        listener,
+        config,
+        stop,
+        &|listener| crate::host::announce(listener),
+        None,
+        shared_stash,
+        realm_proof,
+    )
 }
 
 /// [`serve`] on a bound listener, with an optional millisecond clock for the frame loop. The
@@ -637,16 +655,30 @@ pub fn serve_on(
     ready: &(dyn Fn(&TcpListener) -> io::Result<()> + Sync),
     clock: Option<&(dyn Fn() -> u64 + Sync)>,
 ) -> io::Result<()> {
-    serve_on_with_stash(listener, config, stop, ready, clock, false)
+    serve_on_with_options(listener, config, stop, ready, clock, false, None)
 }
 
-fn serve_on_with_stash(
+#[doc(hidden)]
+pub fn serve_on_with_proof(
     listener: TcpListener,
     config: Config,
     stop: &StopHandle,
     ready: &(dyn Fn(&TcpListener) -> io::Result<()> + Sync),
     clock: Option<&(dyn Fn() -> u64 + Sync)>,
     shared_stash: bool,
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
+) -> io::Result<()> {
+    serve_on_with_options(listener, config, stop, ready, clock, shared_stash, realm_proof)
+}
+
+fn serve_on_with_options(
+    listener: TcpListener,
+    config: Config,
+    stop: &StopHandle,
+    ready: &(dyn Fn(&TcpListener) -> io::Result<()> + Sync),
+    clock: Option<&(dyn Fn() -> u64 + Sync)>,
+    shared_stash: bool,
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
 ) -> io::Result<()> {
     let session = Session {
         seats: config.seats,
@@ -687,7 +719,18 @@ fn serve_on_with_stash(
                 }
                 loading.finish(loaded);
             })?;
-        serve_profile(&loading, listener, session, stop, ready, clock, &NoEvents, profile, || None)
+        serve_profile(
+            &loading,
+            listener,
+            session,
+            stop,
+            ready,
+            clock,
+            &NoEvents,
+            profile,
+            realm_proof,
+            || None,
+        )
     });
     if let Some(Err(error)) = loading.poll() {
         return Err(error);
@@ -736,7 +779,17 @@ pub fn serve_session(
     events: &dyn SessionEvents,
     prepared: Option<PreparedWorld>,
 ) -> io::Result<SessionEnd> {
-    serve_session_with_world(loading, listener, session, stop, ready, clock, events, move || prepared)
+    serve_session_with_world(
+        loading,
+        listener,
+        session,
+        stop,
+        ready,
+        clock,
+        events,
+        None,
+        move || prepared,
+    )
 }
 
 /// Wait for a pending world on the builder thread so the listener can greet clients.
@@ -749,11 +802,23 @@ pub(crate) fn serve_session_with_world(
     ready: &(dyn Fn(&TcpListener) -> io::Result<()> + Sync),
     clock: Option<&(dyn Fn() -> u64 + Sync)>,
     events: &dyn SessionEvents,
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
     prepare: impl FnOnce() -> Option<PreparedWorld> + Send,
 ) -> io::Result<SessionEnd> {
     let loaded = loading.wait()?;
     let profile = loaded.profile;
-    serve_profile(loading, listener, session, stop, ready, clock, events, profile, prepare)
+    serve_profile(
+        loading,
+        listener,
+        session,
+        stop,
+        ready,
+        clock,
+        events,
+        profile,
+        realm_proof,
+        prepare,
+    )
 }
 
 fn host_profile(root: &DataRoot, build: Option<u32>, shared_stash: bool) -> io::Result<Option<Profile>> {
@@ -793,16 +858,35 @@ fn serve_profile(
     ready: &(dyn Fn(&TcpListener) -> io::Result<()> + Sync),
     clock: Option<&(dyn Fn() -> u64 + Sync)>,
     events: &dyn SessionEvents,
-    profile: Option<Profile>,
+    base_profile: Option<Profile>,
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
     prepare: impl FnOnce() -> Option<PreparedWorld> + Send,
 ) -> io::Result<SessionEnd> {
     session.check()?;
-    if profile.is_some()
+    let native_mode = base_profile.is_some();
+    if native_mode
         && let Some(game) = &session.hosted
         && (!matches!(game.edition, 1..=3) || (game.edition != 1) != game.expansion)
     {
         return Err(invalid_input("native D2R game edition must be 1 (classic), 2 (expansion) or 3 (rotw)"));
     }
+    let profile = match (base_profile, realm_proof.is_some()) {
+        (Some(p), true) => Some(p.with_realm_proof()),
+        (Some(p), false) => Some(p),
+        (None, true) => Some(Profile::extended_114d_proof()),
+        (None, false) => None,
+    };
+    let realm_proof = realm_proof.map(|gate| {
+        if native_mode {
+            if let Some(hosted) = &session.hosted {
+                Arc::new(gate.with_require_rotw_dlc(hosted.edition == d2_save::d2r::game_version::WARLOCK))
+            } else {
+                gate
+            }
+        } else {
+            Arc::new(gate.with_require_rotw_dlc(false))
+        }
+    });
     let forced_seed = session
         .game_seed
         .unwrap_or(crate::seed::streams::FORCED_SEED_SENTINEL);
@@ -844,6 +928,7 @@ fn serve_profile(
         let mut application = TcpIpApplication {
             preloaded: loading,
             profile,
+            realm_proof,
             events,
             seats: Vec::new(),
             game: None,
@@ -861,7 +946,7 @@ fn serve_profile(
             } else {
                 LiveGameSettings::default_edition(hosted.expansion)
             };
-            let zones = if profile.is_some() && hosted.expansion && hosted.terror_zones {
+            let zones = if native_mode && hosted.expansion && hosted.terror_zones {
                 ZoneChoice::AwaitingLogin(hosted.terror_creator)
             } else {
                 ZoneChoice::Off
@@ -993,18 +1078,36 @@ impl TcpIpApplication<'_> {
             .any(|seat| seat.name.eq_ignore_ascii_case(name))
     }
 
+    fn is_native(&self) -> bool {
+        self.profile.is_some_and(|p| !p.is_extended_114d_proof())
+    }
+
     /// Validate the create request before seating the creator. Invalid requests close silently.
     fn create_from(
         &mut self,
         connection: ConnectionId,
         request: &c2s::NewGame,
         available: &[PeerIdentity],
+        login: Option<&crate::realm_proof::VerifiedLogin>,
     ) -> io::Result<OpenClaim> {
         let Some(name) = terminated(&request.client_name) else {
             return Ok(OpenClaim::Closed);
         };
         let expansion = request.game_flags & ARENA_EXPANSION != 0;
-        let edition = LiveGameSettings::default_edition(expansion);
+        let rotw_allowed = login.is_none_or(crate::realm_proof::VerifiedLogin::has_rotw_dlc);
+        let edition = if !expansion {
+            d2_save::d2r::game_version::CLASSIC
+        } else if rotw_allowed {
+            d2_save::d2r::game_version::WARLOCK
+        } else {
+            d2_save::d2r::game_version::EXPANSION
+        };
+        if self.is_native()
+            && let Some(login) = login
+            && !login.allows_native_edition(edition)
+        {
+            return Ok(OpenClaim::Refused(code::VERSION_MISMATCH));
+        }
         let accepted = self.game.is_none()
             && request.locale <= LAST_CREATE_LOCALE
             && terminated(&request.game_name).is_some()
@@ -1026,7 +1129,7 @@ impl TcpIpApplication<'_> {
         };
         let game_name = terminated(&request.game_name).unwrap_or_default().to_vec();
         // Classic peers can send arbitrary values in both unused settings bytes.
-        let zones = if self.profile.is_some() {
+        let zones = if self.is_native() {
             match request.d2r_terror_zones() {
                 Ok(true) if expansion => ZoneChoice::Creator(connection),
                 Ok(_) => ZoneChoice::Off,
@@ -1047,6 +1150,7 @@ impl TcpIpApplication<'_> {
         connection: ConnectionId,
         request: &c2s::JoinGame,
         available: &[PeerIdentity],
+        login: Option<&crate::realm_proof::VerifiedLogin>,
     ) -> io::Result<OpenClaim> {
         if request.game_id != OPEN_GAME_ID || self.game.is_none() {
             return Ok(OpenClaim::Refused(code::ILLEGAL_JOIN));
@@ -1054,16 +1158,22 @@ impl TcpIpApplication<'_> {
         if request.version != CLIENT_VERSION {
             return Ok(OpenClaim::Refused(code::VERSION_MISMATCH));
         }
+        if self.is_native()
+            && let Some(login) = login
+            && self.game.as_ref().is_some_and(|game| !login.allows_native_edition(game.edition))
+        {
+            return Ok(OpenClaim::Refused(code::VERSION_MISMATCH));
+        }
         let Some(&identity) = available.first() else {
             return Ok(OpenClaim::Refused(code::GAME_FULL));
         };
-        let name = terminated(&request.client_name).filter(|name| self.profile.is_some() || name.len() >= 2);
+        let name = terminated(&request.client_name).filter(|name| self.is_native() || name.len() >= 2);
         let Some(name) = name.filter(|name| !self.name_taken(name)) else {
             return Ok(OpenClaim::Refused(code::ILLEGAL_JOIN));
         };
         if request.locale >= JOIN_LOCALES
             || request.class_id >= self.class_count()
-            || (self.profile.is_none() && !legal_player_name(&request.client_name))
+            || (!self.is_native() && !legal_player_name(&request.client_name))
         {
             return Ok(OpenClaim::Closed);
         }
@@ -1081,7 +1191,7 @@ impl TcpIpApplication<'_> {
     }
 
     fn class_count_for(&self, edition: u8) -> u8 {
-        if self.profile.is_some() {
+        if self.is_native() {
             match edition {
                 1 => 5,
                 2 => 7,
@@ -1093,7 +1203,7 @@ impl TcpIpApplication<'_> {
     }
 
     fn ticket_for(&self, name: &[u8], hardcore: bool) -> io::Result<JoinTicket> {
-        if self.profile.is_some() {
+        if self.is_native() {
             let name = std::str::from_utf8(name).map_err(|_| invalid_input("invalid native name"))?;
             Ok(JoinTicket::for_native_open_game(OPEN_GAME_ID, name)?.with_hardcore(hardcore))
         } else {
@@ -1220,12 +1330,13 @@ impl TcpIpApplication<'_> {
             hero.stash_mut()?.checkpoint();
             return Ok(());
         }
+        let native = self.profile.is_some_and(|p| !p.is_extended_114d_proof());
         let snapshot = snapshot.or_else(|| self.live.installed().map(|world| world.save_state(peer)));
         let encoded = match seat.admission.as_mut() {
             Some(Ok(admission)) => admission.network_save(snapshot),
             _ => Ok(None),
         };
-        seat.arm_save(self.profile.is_some(), reason, encoded)
+        seat.arm_save(native, reason, encoded)
     }
 
     /// A debug command for the loaded player named `name`, after the frame's client input.
@@ -1251,7 +1362,7 @@ impl TcpIpApplication<'_> {
     fn loaded_players(&self) -> Vec<Peer> {
         self.seats
             .iter()
-            .filter(|seat| seat.loaded && !(self.profile.is_some() && seat.departure.is_some()))
+            .filter(|seat| seat.loaded && !(self.is_native() && seat.departure.is_some()))
             .map(|seat| seat.peer)
             .collect()
     }
@@ -1266,7 +1377,7 @@ impl TcpIpApplication<'_> {
             parts.push(part.clone());
             true
         });
-        if self.profile.is_none() && !parts.is_empty() {
+        if !self.is_native() && !parts.is_empty() {
             self.save_sent(peer);
         }
         Ok(parts)
@@ -1292,9 +1403,19 @@ impl MultiPeerApplication for TcpIpApplication<'_> {
         logon: &OpenLogon,
         available: &[PeerIdentity],
     ) -> io::Result<OpenClaim> {
+        self.claim_open_verified(connection, logon, available, None)
+    }
+
+    fn claim_open_verified(
+        &mut self,
+        connection: ConnectionId,
+        logon: &OpenLogon,
+        available: &[PeerIdentity],
+        login: Option<&crate::realm_proof::VerifiedLogin>,
+    ) -> io::Result<OpenClaim> {
         match logon {
-            OpenLogon::Create(request) => self.create_from(connection, request, available),
-            OpenLogon::Join(request) => self.join_from(connection, request, available),
+            OpenLogon::Create(request) => self.create_from(connection, request, available, login),
+            OpenLogon::Join(request) => self.join_from(connection, request, available, login),
         }
     }
 
@@ -1302,8 +1423,12 @@ impl MultiPeerApplication for TcpIpApplication<'_> {
         self.profile
     }
 
+    fn open_realm_proof(&self) -> Option<Arc<crate::realm_proof::RealmProofGate>> {
+        self.realm_proof.clone()
+    }
+
     fn native_save_failed(&self, peer: Peer) -> bool {
-        self.profile.is_some() && self.seat(peer).is_ok_and(|seat| seat.native_save_failed)
+        self.is_native() && self.seat(peer).is_ok_and(|seat| seat.native_save_failed)
     }
 
     fn native_save_queued(&mut self, peer: Peer, delivery: multi_peer::NativeSaveDelivery) {
@@ -1410,7 +1535,7 @@ impl MultiPeerApplication for TcpIpApplication<'_> {
     }
 
     fn receive_d2r_upload(&mut self, peer: Peer, save: &[u8]) -> io::Result<bool> {
-        if self.profile.is_none_or(Profile::shared_stash) || save.is_empty() || save.len() >= D2R_UPLOAD_LIMIT as usize {
+        if !self.is_native() || self.profile.is_some_and(Profile::shared_stash) || save.is_empty() || save.len() >= D2R_UPLOAD_LIMIT as usize {
             return Ok(false);
         }
         let transfer = &mut self.seat_mut(peer)?.transfer;
@@ -1419,7 +1544,7 @@ impl MultiPeerApplication for TcpIpApplication<'_> {
     }
 
     fn receive_save_upload(&mut self, peer: Peer, upload: &c2s::SaveUpload) -> io::Result<bool> {
-        if self.profile.is_some() {
+        if self.is_native() {
             return Ok(false);
         }
         let seat = self.seat_mut(peer)?;
@@ -1440,7 +1565,7 @@ impl MultiPeerApplication for TcpIpApplication<'_> {
         match seat.transfer.send_save_part(|part| send(part)) {
             crate::save_transfer::SavePartStep::Disconnect => true,
             crate::save_transfer::SavePartStep::Sent { last: true } => {
-                if self.profile.is_none() {
+                if !self.is_native() {
                     self.save_sent(peer);
                 }
                 false
@@ -1467,7 +1592,7 @@ impl MultiPeerApplication for TcpIpApplication<'_> {
                     self.buffer_snapshot(peer, SaveReason::Quest, Some(save))?;
                     if !self.profile.is_some_and(Profile::shared_stash) && !self.native_save_failed(peer) {
                         drains.push((peer, self.drain(peer)?));
-                        if self.profile.is_some() {
+                        if self.is_native() {
                             self.seat_mut(peer)?.pending_save = None;
                         }
                     }
@@ -1677,9 +1802,10 @@ impl MultiPeerApplication for TcpIpApplication<'_> {
             .ok_or_else(|| io::Error::other("live world admitted a refused character"))?;
         let player = admission.live_player(unit_id)?;
         let stash = admission.stash().map(|s| s.value.clone());
+        let native = self.profile.is_some_and(|p| !p.is_extended_114d_proof());
         let world = self.live.install(&self.next_unit_id)?;
         world.set_open_host(true);
-        if self.profile.is_some() && let Some(game) = &self.game {
+        if native && let Some(game) = &self.game {
             match &game.zones {
                 ZoneChoice::Off => world.configure_terror_zones(false, None),
                 ZoneChoice::AwaitingLogin(_) => world.configure_terror_zones(true, None),
@@ -1692,7 +1818,7 @@ impl MultiPeerApplication for TcpIpApplication<'_> {
             self.live_remove(peer, multi_peer::LiveDeparture::Dropped);
             return Err(error);
         }
-        if self.profile.is_some() {
+        if native {
             let original = world.save_state(peer);
             let admission = self.seat_mut(peer)?.admission.as_mut()
                 .and_then(|entry| entry.as_mut().ok()).ok_or_else(unknown_peer)?;
@@ -1884,6 +2010,7 @@ mod tests {
         let mut app = TcpIpApplication {
             preloaded: &loading,
             profile: None,
+            realm_proof: None,
             events: &saves,
             seats: Vec::new(),
             game: Some(OpenGame {
@@ -1943,6 +2070,7 @@ mod tests {
             let mut app = TcpIpApplication {
                 preloaded: &loading,
                 profile: Some(Profile::new(95032, ALL_CAPABILITIES)),
+                realm_proof: None,
                 events: &saves,
                 seats: Vec::new(),
                 game: Some(OpenGame {

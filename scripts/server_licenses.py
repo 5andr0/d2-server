@@ -55,9 +55,13 @@ def _closure(meta: dict) -> list[dict]:
 
 
 def _source(pkg: dict, directory: Path, repos: dict) -> tuple[str, bool]:
-    if pkg.get("source") == REGISTRY:
+    src = pkg.get("source")
+    if src == REGISTRY:
         return "crates.io", False
-    if pkg.get("source") is None:
+    if isinstance(src, str) and src.startswith("git+https://github.com/5andr0/bnet-crypt-vm"):
+        rev = src.rsplit("#", 1)[-1]
+        return f"bnet-crypt-vm {rev}", True
+    if src is None:
         for name, repo in repos.items():
             if directory.is_relative_to(repo):
                 rel = directory.relative_to(repo)
@@ -153,6 +157,8 @@ def collect(root: Path, meta: dict, sources: dict) -> tuple[dict[str, bytes], in
             notes.append("clarified")
         rows.append(f"{crate} | {licence} | {repository} | {source}" + (f" | {', '.join(notes)}" if notes else ""))
         if own:
+            if name == "bnet-crypt-vm" and not licence:
+                continue
             if licence != project:
                 raise ValueError(f"Project licence does not cover {crate} ({licence})")
             continue

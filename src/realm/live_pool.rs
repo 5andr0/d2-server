@@ -65,9 +65,11 @@ impl LiveGameShared {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn serve(
     listener: TcpListener,
     profile: Option<d2_gs::d2r::Profile>,
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
     compression: Compression,
     control: &mut Control,
     tables: &Tables,
@@ -106,9 +108,16 @@ pub(super) fn serve(
                 // Each game's own admission limit, for every game at once.
                 let limit = multi_peer::realm_pending_limit(slots * capacity);
                 let mut route = |logon| route_logon(routes, logon);
-                if let Some(profile) = profile {
-                    multi_peer::route_native_realm_logons(
-                        router_listener, compression, catalogue, limit, router_stop, profile, &mut route,
+                if profile.is_some() || realm_proof.is_some() {
+                    multi_peer::route_realm_logons_with_proof(
+                        router_listener,
+                        compression,
+                        catalogue,
+                        limit,
+                        router_stop,
+                        profile,
+                        realm_proof,
+                        &mut route,
                     )
                 } else {
                     multi_peer::route_realm_logons(
@@ -292,6 +301,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
             let shared = Arc::clone(&shared);
             let capacity = self.capacity;
             let compression = self.compression;
+            let game_edition = create.edition;
             thread::Builder::new()
                 .name("d2r-realm-game".into())
                 .spawn_scoped(self.scope, move || {
@@ -299,6 +309,7 @@ impl<'scope, 'env> LivePool<'scope, 'env> {
                         bank: &shared.bank,
                         promotion: &shared.promotion,
                         game_id,
+                        game_edition,
                         catalogue,
                         attached: [const { None }; MAX_REALM_SEATS],
                         next_unit_id: Arc::new(AtomicU32::new(1)),

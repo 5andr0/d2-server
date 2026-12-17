@@ -22,17 +22,21 @@ license = "AGPL-3.0-or-later"
 # server direction only (server-to-client encoders, client-to-server decoders); the dev-dependencies
 # add the client direction for the tests, which also play the client.
 [workspace.dependencies]
-d2-bits = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c" }
-d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c", default-features = false, features = ["server"] }
+d2-bits = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190", default-features = false, features = ["server"] }
 # The rules that fit a later build's files to a 1.14d host (the `d2r` data layout).
-d2-compat = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c" }
-d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c", default-features = false, features = ["client", "server", "serde"] }
-d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c" }
-d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c" }
-d2-mpq = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c" }
-d2-realm = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c" }
-d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c" }
-d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c" }
+d2-compat = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190", default-features = false, features = ["client", "server", "serde"] }
+d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-mpq = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-realm = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-realm-tls = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+# Pure-Rust login proof VM for the opt-in TLS 1.3 CAP_REALM_PROOF handshake.
+bnet-crypt-vm = { git = "https://github.com/5andr0/bnet-crypt-vm", rev = "004dd3cc656eb7e7b421259ad8cac32f2fffe2a9" }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 # The reader of a later build's installed storage; inside the d2/ layout the committed
 # .cargo/config.toml points it at the sibling casc-reader-rs checkout.
 casc-reader = { git = "https://github.com/5andr0/casc-reader-rs", rev = "a8a694f8b15a308418768e1fab620c038dc3fa04" }
@@ -66,8 +70,11 @@ d2-gs = { workspace = true }
 d2-items = { workspace = true }
 d2-mod = { workspace = true }
 d2-realm = { workspace = true }
+d2-realm-tls = { workspace = true }
 d2-save = { workspace = true }
 d2-tables = { workspace = true }
+bnet-crypt-vm = { workspace = true }
+rustls = { workspace = true }
 casc-reader = { workspace = true }
 same-file = { workspace = true }
 serde = { workspace = true }

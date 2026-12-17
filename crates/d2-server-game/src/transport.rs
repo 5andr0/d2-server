@@ -158,6 +158,8 @@ pub struct Connection<S> {
     pub(crate) shared_stash: bool,
     pub(crate) difficulty_scaling: bool,
     pub(crate) mod_protocol: bool,
+    pub(crate) verified_login: Option<crate::realm_proof::VerifiedLogin>,
+    pub(crate) _session_guard: Option<crate::realm_proof::ActiveSessionGuard>,
     // Prefix received before the writer completed the load, including partial frames.
     before_load: usize,
     input: Vec<u8>,
@@ -179,11 +181,18 @@ impl<S: Read + Write> Connection<S> {
             shared_stash: false,
             difficulty_scaling: false,
             mod_protocol: false,
+            verified_login: None,
+            _session_guard: None,
             before_load: 0,
             input: Vec::new(),
             codebook: (compression == Compression::Huffman).then(Codebook::default),
             frame: Vec::new(),
         }
+    }
+
+    /// The verified `bnet-crypt-vm` login attached when `CAP_REALM_PROOF` authenticated this stream.
+    pub fn verified_login(&self) -> Option<&crate::realm_proof::VerifiedLogin> {
+        self.verified_login.as_ref()
     }
 
     /// Receive the next packet. EOF between packets returns None.

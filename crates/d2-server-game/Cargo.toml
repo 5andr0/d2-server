@@ -13,8 +13,11 @@ d2-bits = { workspace = true }
 d2-gs = { workspace = true }
 d2-items = { workspace = true }
 d2-mod = { workspace = true }
+d2-realm-tls = { workspace = true }
 d2-save = { workspace = true }
 d2-tables = { workspace = true }
+bnet-crypt-vm = { workspace = true }
+rustls = { workspace = true }
 same-file = { workspace = true }
 serde = { workspace = true }
 stormlib-rs = { workspace = true }

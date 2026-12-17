@@ -321,8 +321,11 @@ pub(super) fn spawn<'scope, 'env: 'scope>(
             let live = result.is_ok();
             PeerExit { connection, live }
         })?;
+    let native_open = catalogue
+        .open_d2r_profile
+        .is_some_and(|profile| !profile.is_extended_114d_proof());
     Ok(PeerIo {
-        native_d2r: catalogue.open_d2r_profile.is_some(),
+        native_d2r: native_open,
         shared_stash,
         mod_protocol,
         pending_stash: None,
@@ -820,12 +823,16 @@ fn run_io<const NONBLOCKING_READS: bool>(
     let mut join = JoinStage::AwaitingJoin;
     // A native upload may span thousands of parts. Keep the bounded input queue for
     // commands and move one assembled save to the owner when JoinAct arrives.
-    let shared_open = connection.shared_stash && catalogue.open_d2r_profile.is_some();
+    let native_open = catalogue
+        .open_d2r_profile
+        .is_some_and(|profile| !profile.is_extended_114d_proof());
+    let shared_open = connection.shared_stash && native_open;
     let mut stash_upload = shared_open.then(Upload::default);
     let mut snapshot = None;
     let mut last_nonce = 0;
-    let mut native_upload = catalogue.open_d2r_profile
-        .filter(|profile| !profile.shared_stash())
+    let mut native_upload = catalogue
+        .open_d2r_profile
+        .filter(|profile| !profile.is_extended_114d_proof() && !profile.shared_stash())
         .map(|_| UploadAssembler::new_d2r());
     let mut queue_active_pongs = false;
     let mut pending_setup_pongs = 0;
@@ -1165,9 +1172,7 @@ fn run_io<const NONBLOCKING_READS: bool>(
             // Reject leave requests during this stage of loading.
             Ok(Receive::Message(ClientMessage::EndGame(_)))
                 if readiness_written && matches!(join, JoinStage::AwaitingJoin) => {}
-            Ok(Receive::Message(ClientMessage::SaveUpload(part)))
-                if catalogue.open_d2r_profile.is_some() =>
-            {
+            Ok(Receive::Message(ClientMessage::SaveUpload(part))) if native_open => {
                 let Some(upload) = native_upload.as_mut() else {
                     return Err(PeerError::Read(io::Error::new(
                         io::ErrorKind::InvalidData,

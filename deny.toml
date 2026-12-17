@@ -46,8 +46,10 @@ exceptions = [
     { allow = ["AGPL-3.0-or-later"], crate = "d2-compat" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2-gs" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2-items" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-mod" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2-mpq" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2-realm" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-realm-tls" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2-save" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2-tables" },
     # Permissive, not copyleft: the bzip2 1.0.6 licence (BSD-style: keep the notice in source copies, do not

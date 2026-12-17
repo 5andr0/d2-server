@@ -237,6 +237,12 @@ pub trait MultiPeerApplication {
         None
     }
 
+    /// Optional TLS 1.3 + `bnet-crypt-vm` realm proof gate for open (TCP/IP) listeners.
+    /// When `Some`, every accepted connection must authenticate with `CAP_REALM_PROOF`.
+    fn open_realm_proof(&self) -> Option<Arc<crate::realm_proof::RealmProofGate>> {
+        None
+    }
+
     /// An invalid native checkpoint permanently disqualifies this connection's old buffer.
     fn native_save_failed(&self, _peer: Peer) -> bool {
         false
@@ -263,6 +269,18 @@ pub trait MultiPeerApplication {
         Ok(RealmClaim::Rejected)
     }
 
+    /// Like [`Self::claim_realm`], additionally supplying the verified `bnet-crypt-vm` login when
+    /// `CAP_REALM_PROOF` authenticated the connection.
+    fn claim_realm_verified(
+        &mut self,
+        connection: ConnectionId,
+        request: &JoinGame,
+        available: &[PeerIdentity],
+        _login: Option<&crate::realm_proof::VerifiedLogin>,
+    ) -> io::Result<RealmClaim> {
+        self.claim_realm(connection, request, available)
+    }
+
     /// An open host's logon runs on the frame owner. `available` holds the free identities
     /// (possibly none: the application then refuses a join as the game is full).
     fn claim_open(
@@ -272,6 +290,18 @@ pub trait MultiPeerApplication {
         _available: &[PeerIdentity],
     ) -> io::Result<OpenClaim> {
         Ok(OpenClaim::Closed)
+    }
+
+    /// Like [`Self::claim_open`], additionally supplying the verified `bnet-crypt-vm` login when
+    /// `CAP_REALM_PROOF` authenticated the connection.
+    fn claim_open_verified(
+        &mut self,
+        connection: ConnectionId,
+        logon: &OpenLogon,
+        available: &[PeerIdentity],
+        _login: Option<&crate::realm_proof::VerifiedLogin>,
+    ) -> io::Result<OpenClaim> {
+        self.claim_open(connection, logon, available)
     }
 
     /// A complete negotiated native save, delivered once before JoinAct. A refusal closes
@@ -829,7 +859,7 @@ pub fn route_realm_logons(
     route: &mut dyn FnMut(RealmLogon) -> Result<(), RealmLogon>,
 ) -> io::Result<()> {
     route_logons(
-        listener, compression, catalogue, pending_limit, stop, None, route,
+        listener, compression, catalogue, pending_limit, stop, None, None, route,
     )
 }
 
@@ -844,20 +874,69 @@ pub fn route_native_realm_logons(
     profile: d2_gs::d2r::Profile,
     route: &mut dyn FnMut(RealmLogon) -> Result<(), RealmLogon>,
 ) -> io::Result<()> {
-    profile.validate()?;
-    if !profile.shared_stash()
-        && (profile.layout != 2 || profile.capabilities != d2_gs::d2r::ALL_CAPABILITIES)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "native realm requires a complete ordinary or shared profile",
-        ));
-    }
-    route_logons(
-        listener, compression, catalogue, pending_limit, stop, Some(profile), route,
+    route_realm_logons_with_proof(
+        listener,
+        compression,
+        catalogue,
+        pending_limit,
+        stop,
+        Some(profile),
+        None,
+        route,
     )
 }
 
+/// Run a realm listener with an optional negotiated profile (`D2RX`) and optional TLS 1.3 +
+/// `bnet-crypt-vm` realm proof gate (`CAP_REALM_PROOF`).
+#[allow(clippy::too_many_arguments)]
+pub fn route_realm_logons_with_proof(
+    listener: TcpListener,
+    compression: Compression,
+    catalogue: Option<Arc<RealmCatalogue>>,
+    pending_limit: usize,
+    stop: &StopHandle,
+    profile: Option<d2_gs::d2r::Profile>,
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
+    route: &mut dyn FnMut(RealmLogon) -> Result<(), RealmLogon>,
+) -> io::Result<()> {
+    if let Some(profile) = profile {
+        profile.validate()?;
+        let wants_proof = profile.supports(d2_gs::d2r::CAP_REALM_PROOF);
+        if wants_proof != realm_proof.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CAP_REALM_PROOF requires a configured RealmProofGate",
+            ));
+        }
+        let base_caps = profile.capabilities & !d2_gs::d2r::CAP_REALM_PROOF;
+        if !profile.is_extended_114d_proof()
+            && !profile.shared_stash()
+            && (profile.layout != 2 || base_caps != d2_gs::d2r::ALL_CAPABILITIES)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "native realm requires a complete ordinary or shared profile",
+            ));
+        }
+    } else if realm_proof.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "RealmProofGate requires a profile with CAP_REALM_PROOF",
+        ));
+    }
+    route_logons(
+        listener,
+        compression,
+        catalogue,
+        pending_limit,
+        stop,
+        profile,
+        realm_proof,
+        route,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn route_logons(
     listener: TcpListener,
     compression: Compression,
@@ -865,11 +944,13 @@ fn route_logons(
     pending_limit: usize,
     stop: &StopHandle,
     realm_d2r_profile: Option<d2_gs::d2r::Profile>,
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
     route: &mut dyn FnMut(RealmLogon) -> Result<(), RealmLogon>,
 ) -> io::Result<()> {
     let catalogue = Catalogue {
         realm_catalogue: catalogue,
         realm_d2r_profile,
+        realm_proof,
         ..Catalogue::default()
     };
     listener.set_nonblocking(true)?;
@@ -1114,17 +1195,29 @@ fn run_configured(
             (None, application.realm_catalogue())
         }
     };
-    let open_d2r_profile = match policy {
-        AdmissionPolicy::Open(_) => application.open_d2r_profile(),
-        _ => None,
+    let (open_d2r_profile, realm_proof) = match policy {
+        AdmissionPolicy::Open(_) => (application.open_d2r_profile(), application.open_realm_proof()),
+        _ => (None, None),
     };
     if let Some(profile) = open_d2r_profile {
         profile.validate()?;
+        if profile.supports(d2_gs::d2r::CAP_REALM_PROOF) != realm_proof.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CAP_REALM_PROOF requires a configured RealmProofGate",
+            ));
+        }
+    } else if realm_proof.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "RealmProofGate requires a profile with CAP_REALM_PROOF",
+        ));
     }
     let catalogue = Catalogue {
         ticket,
         realm_catalogue,
         open_d2r_profile,
+        realm_proof,
         ..Catalogue::default()
     };
     crate::frame_pacing::raise_priority();
@@ -1167,6 +1260,8 @@ struct Catalogue<'a> {
     /// The listener advertises the same profile to every visitor. Admission and the
     /// subsequent peer worker must agree on the upload format for the entire connection.
     open_d2r_profile: Option<d2_gs::d2r::Profile>,
+    /// Optional TLS 1.3 + `bnet-crypt-vm` realm proof gate.
+    realm_proof: Option<Arc<crate::realm_proof::RealmProofGate>>,
     ticket: Option<&'a JoinTicket>,
     realm_catalogue: Option<Arc<RealmCatalogue>>,
     occupied: AtomicU16,
@@ -1705,7 +1800,12 @@ fn run_loop<'scope, 'env: 'scope>(
                         .copied()
                         .filter(|&identity| !occupied(identity))
                         .collect();
-                    match application.claim_open(id, &logon, &available) {
+                    match application.claim_open_verified(
+                        id,
+                        &logon,
+                        &available,
+                        connection.verified_login(),
+                    ) {
                         Ok(OpenClaim::Accepted(authorized)) => {
                             if !available.contains(&authorized.identity) {
                                 let peer = Peer {
@@ -1761,7 +1861,12 @@ fn run_loop<'scope, 'env: 'scope>(
                     if available.is_empty() {
                         continue;
                     }
-                    match application.claim_realm(id, &request, &available) {
+                    match application.claim_realm_verified(
+                        id,
+                        &request,
+                        &available,
+                        connection.verified_login(),
+                    ) {
                         Ok(RealmClaim::Accepted(authorized)) => {
                             let peer = Peer {
                                 identity: authorized.identity,
@@ -2059,17 +2164,33 @@ fn admit(
         AdmissionPolicy::Open(_) => catalogue.open_d2r_profile,
         AdmissionPolicy::Fixed(_) => None,
     };
-    if let Some(profile) = profile
-        && negotiation::negotiate(&socket, profile, stop, deadline).is_err()
-    {
-        return Admission::Closed;
-    }
+    let (socket, verified_login, session_guard) = if let Some(gate) = catalogue.realm_proof.as_deref() {
+        let Some(profile) = profile else {
+            return Admission::Closed;
+        };
+        let manifest = crate::mods::active_mod_manifest();
+        let Ok((bridged, login, guard)) =
+            gate.authenticate_and_bridge(socket, profile, &manifest, stop, deadline)
+        else {
+            return Admission::Closed;
+        };
+        (bridged, Some(login), Some(guard))
+    } else {
+        if let Some(profile) = profile
+            && negotiation::negotiate(&socket, profile, stop, deadline).is_err()
+        {
+            return Admission::Closed;
+        }
+        (socket, None, None)
+    };
     if socket.set_nonblocking(false).is_err() {
         return Admission::Closed;
     }
     let Ok(mut connection) = greet_connection(socket, compression, Some(deadline)) else {
         return Admission::Closed;
     };
+    connection.verified_login = verified_login;
+    connection._session_guard = session_guard;
     connection.shared_stash = profile.is_some_and(d2_gs::d2r::Profile::shared_stash);
     connection.difficulty_scaling =
         profile.is_some_and(|p| p.supports(d2_gs::d2r::CAP_DIFFICULTY_SCALING));

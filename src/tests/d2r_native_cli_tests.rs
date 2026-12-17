@@ -9,10 +9,10 @@ fn host_roots(options: &[&str]) -> [Result<DataRoot, String>; 2] {
     let listen = ["-ip", "127.0.0.1"].map(OsString::from);
     [
         parse_tcpip_config(listen.into_iter().chain(args()))
-            .map(|(config, _, _)| config.data_root)
+            .map(|(config, _, _, _)| config.data_root)
             .map_err(|error| error.to_string()),
         parse_control_config(args())
-            .map(|(root, _, _)| root)
+            .map(|(root, _, _, _)| root)
             .map_err(|error| error.to_string()),
     ]
 }
@@ -79,7 +79,7 @@ fn native_hosts_keep_their_own_options_and_support_all_three_editions() {
         "-ip", "127.0.0.1", "--data-dir", "Game Files", "--game-name", "Native",
         "--hardcore", "--d2r", "--exit-on-input-end",
     ];
-    let (config, exit, _) = parse_tcpip_config(args.into_iter().map(OsString::from)).unwrap();
+    let (config, exit, _, _) = parse_tcpip_config(args.into_iter().map(OsString::from)).unwrap();
     assert!(exit);
     assert_eq!(config.data_root, DataRoot::native_d2r("Game Files"));
     let hosted = config.hosted.unwrap();
@@ -95,7 +95,7 @@ fn native_hosts_keep_their_own_options_and_support_all_three_editions() {
         (&["--edition", "3"], 3, true),
         (&["--edition", "rotw"], 3, true),
     ] {
-        let (config, _, _) =
+        let (config, _, _, _) =
             parse_tcpip_config(args.into_iter().chain(extra.iter().copied()).map(OsString::from)).unwrap();
         let hosted = config.hosted.unwrap();
         assert_eq!((hosted.edition, hosted.expansion), (expected_edition, expected_expansion), "{extra:?}");
@@ -113,7 +113,7 @@ fn native_hosts_keep_their_own_options_and_support_all_three_editions() {
     }
 
     let args = ["--debug-commands", "--d2r", "--data-dir", "Game Files"];
-    let (root, debug, _) = parse_control_config(args.into_iter().map(OsString::from)).unwrap();
+    let (root, debug, _, _) = parse_control_config(args.into_iter().map(OsString::from)).unwrap();
     assert!(debug);
     assert_eq!(root, config.data_root);
 }
@@ -133,7 +133,7 @@ fn terror_zones_default_on_for_named_games_and_accept_native_choices() {
         ("--terror-zones off --game-name Game --d2r", false),
         ("--data d2r --game-name Game", true),
     ] {
-        let (config, _, _) = parse_tcpip_config(tcpip_args(options)).unwrap();
+        let (config, _, _, _) = parse_tcpip_config(tcpip_args(options)).unwrap();
         assert_eq!(config.hosted.unwrap().terror_zones, expected, "{options}");
     }
 }
@@ -160,10 +160,10 @@ fn terror_zones_reject_invalid_repeated_or_misplaced_choices() {
 #[test]
 fn compatibility_options_still_apply_without_native_mode() {
     let args = ["--data", "d2r", "--data-dir", "base", "--d2r-unverified-build"];
-    let (root, _, _) = parse_control_config(args.into_iter().map(OsString::from)).unwrap();
+    let (root, _, _, _) = parse_control_config(args.into_iter().map(OsString::from)).unwrap();
     assert_eq!(root, DataRoot::new(DataKind::D2r, "base").with_unverified_build(true));
     let args = ["-ip", "127.0.0.1", "--data-dir", "base", "--game-name", "Game", "--classic"];
-    let (config, _, _) = parse_tcpip_config(args.into_iter().map(OsString::from)).unwrap();
+    let (config, _, _, _) = parse_tcpip_config(args.into_iter().map(OsString::from)).unwrap();
     assert!(!config.hosted.unwrap().expansion);
 }
 
@@ -245,11 +245,11 @@ fn realm_without_native_flag_keeps_legacy_data_rules() {
 fn shared_stash_is_explicit_for_each_native_host() {
     for (flag, expected) in [("", false), ("--shared-stash", true)] {
         let options = format!("{flag} --d2r --data-dir base");
-        let (_, exit, stash) = parse_tcpip_config(tcpip_args(&format!("--d2r {flag}"))).unwrap();
+        let (_, exit, stash, _) = parse_tcpip_config(tcpip_args(&format!("--d2r {flag}"))).unwrap();
         assert_eq!((exit, stash), (false, expected));
-        let (_, debug, stash) = parse_control_config(options.split_whitespace().map(OsString::from)).unwrap();
+        let (_, debug, stash, _) = parse_control_config(options.split_whitespace().map(OsString::from)).unwrap();
         assert_eq!((debug, stash), (false, expected));
-        let (config, stash) = parse_realm_options(realm_args(&format!("--write-saves {options}"))).unwrap();
+        let (config, stash, _) = parse_realm_options(realm_args(&format!("--write-saves {options}"))).unwrap();
         assert!(config.write_saves);
         assert_eq!(stash, expected);
     }
@@ -281,7 +281,7 @@ fn shared_stash_rejects_missing_native_mode_duplicates_and_conflicts() {
     ] {
         let line = format!("--d2r --shared-stash --game-name Game {extra}");
         let args = tcpip_args(&line);
-        let (config, _, shared_stash) = parse_tcpip_config(args).unwrap();
+        let (config, _, shared_stash, _) = parse_tcpip_config(args).unwrap();
         assert!(shared_stash);
         let hosted = config.hosted.unwrap();
         assert_eq!(hosted.edition, expected_edition);

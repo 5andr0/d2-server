@@ -567,3 +567,24 @@ The TCP/IP tests that drive it (the game clients over TCP/IP, the commands on st
 ```
 D2_SERVER_TEST_DATA=... cargo test --release --locked --test tcpip_host debug_commands:: -- --ignored --test-threads=1
 ```
+
+## Realm login proof
+
+Pass `--realm-proof-cert PATH` and `--realm-proof-key PATH` to `serve-realm`, `serve-tcpip`, or `serve-control`
+to require a TLS 1.3 (`ALPN = "d2-realm-proof/1"`) `D2RX` (`CAP_REALM_PROOF`) + v2 `0xED` login proof
+verified by the embedded `bnet-crypt-vm` before any D2GS `0xAF` greeting or `0x68` join. Without those
+switches, stock 1.14d and standard native connections remain byte-identical.
+
+| Option | Meaning |
+| --- | --- |
+| `--realm-proof-cert PATH` | PEM certificate chain for the TLS 1.3 listener (paired with `--realm-proof-key`). |
+| `--realm-proof-key PATH` | PEM private key for the TLS 1.3 listener. |
+| `--realm-proof-bans PATH` | Optional text file of 64-hex-character `user_hash` entries (one per line, `#` comments allowed) refused at login. |
+| `--realm-proof-ttl SECS` | Challenge lifetime in seconds (default `30`). |
+| `--realm-proof-login-limit N` | Maximum concurrent in-flight proof handshakes (default `16`). |
+| `--realm-proof-require-rotw` | (`serve-realm` only) Reject logins lacking the `ROTW_DLC` entitlement at the `0xED` handshake. |
+
+Each verified `user_hash` holds at most one active session on the host; a duplicate login while a session
+is active is rejected with `DuplicateIdentity`. In native D2R mode, Classic (edition 1) and Expansion
+(edition 2) games remain accessible without `ROTW_DLC`, while Reign of the Warlock (edition 3) games
+require `ROTW_DLC` (both at `0xED` on hosted edition-3 TCP/IP games and at game claim on `serve-realm`).

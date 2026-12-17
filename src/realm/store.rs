@@ -139,6 +139,23 @@ impl Store {
         self.command(&[b"SET", key.as_bytes(), packet, b"PX", b"30000"], read_ok)
     }
 
+    /// Persist the server-verified `bnet-crypt-vm` entitlement bitmask for `account` so the
+    /// realm gateway can enforce `ROTW_DLC` on character creation, upgrades, and game entry.
+    pub(super) fn put_account_entitlements(
+        &mut self,
+        account: &[u8],
+        entitlements: u32,
+    ) -> io::Result<()> {
+        if !valid_identity(account, b"a") {
+            return Err(invalid_input("invalid realm account name"));
+        }
+        let mut key = Vec::with_capacity(b"realmd:entitlements:".len() + account.len());
+        key.extend_from_slice(b"realmd:entitlements:");
+        key.extend(account.iter().map(u8::to_ascii_lowercase));
+        let value = entitlements.to_string();
+        self.command(&[b"SET", &key, value.as_bytes()], read_ok)
+    }
+
     pub(super) fn load_character(
         &mut self,
         account: &[u8],
