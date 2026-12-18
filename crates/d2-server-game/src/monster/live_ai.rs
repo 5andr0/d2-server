@@ -618,9 +618,14 @@ pub(super) fn unit_flags(ctx: &mut Ctx<'_>, unit: UnitId) -> u32 {
 
 /// Apply skill flag changes such as clearing a raven's attackability.
 pub(super) fn set_unit_flag(ctx: &mut Ctx<'_>, unit: UnitId, mask: u32, on: bool) {
-    let mut view = AiView { ctx, unit };
-    let flags = view.unit_flags(ai_id(unit));
-    view.set_unit_flags(ai_id(unit), if on { flags | mask } else { flags & !mask });
+    if (unit as usize) >= ctx.st.units.len() {
+        return;
+    }
+    if on {
+        set_unit_flag_bits(ctx.st, unit, mask);
+    } else {
+        clear_unit_flags(ctx.st, unit, mask);
+    }
 }
 
 /// Live index -> AI id.
@@ -806,11 +811,6 @@ impl AiView<'_, '_> {
 
     fn opt(&self, id: Option<UnitId>) -> Option<UnitId> {
         id.and_then(|id| self.live(id))
-    }
-
-    /// Derive flags from unit type, class and death state.
-    fn derived_flags(&self, unit: &Unit) -> u32 {
-        derived_flags(self.st(), unit)
     }
 
     fn collides_to(&self, unit: UnitId, x: i32, y: i32, mask: u32) -> bool {
@@ -2391,12 +2391,20 @@ impl AiHost for AiView<'_, '_> {
     }
     fn unit_flags(&self, unit: UnitId) -> u32 {
         let Some(u) = self.live(unit) else { return 0 };
-        let delta = self.st().ai.flag_delta.get(&u).copied().unwrap_or(0);
-        self.derived_flags(&self.st().units[u as usize]) ^ delta
+        let st = self.st();
+        let mut flags = raw_unit_flags(st, u);
+        if st.is_arrival_protected(st.attack_target_owner(u)) {
+            flags &= !UNITFLAG_CANBEATTACKED;
+        }
+        flags
     }
-    fn set_unit_flags(&mut self, unit: UnitId, flags: u32) {
+    fn set_unit_flags(&mut self, unit: UnitId, mut flags: u32) {
         let Some(u) = self.live(unit) else { return };
-        store_unit_flags(self.ctx.st, u, flags);
+        let st = &mut *self.ctx.st;
+        if st.is_arrival_protected(st.attack_target_owner(u)) && (flags & UNITFLAG_CANBEATTACKED) == 0 {
+            flags |= raw_unit_flags(st, u) & UNITFLAG_CANBEATTACKED;
+        }
+        store_unit_flags(st, u, flags);
     }
     // Pet movement uses only the teleport bit. Relocation already marks the monster,
     // so the follow-up write must share the same pending warp for all recipients.
@@ -2772,23 +2780,28 @@ fn derived_flags(st: &State, unit: &Unit) -> u32 {
     }
 }
 
+fn raw_unit_flags(st: &State, unit: UnitId) -> u32 {
+    let delta = st.ai.flag_delta.get(&unit).copied().unwrap_or(0);
+    derived_flags(st, &st.units[unit as usize]) ^ delta
+}
+
 /// Check attackability after applying AI edits to derived flags.
 pub(super) fn can_be_attacked(st: &State, unit: UnitId) -> bool {
-    let delta = st.ai.flag_delta.get(&unit).copied().unwrap_or(0);
-    (derived_flags(st, &st.units[unit as usize]) ^ delta) & UNITFLAG_CANBEATTACKED != 0
+    if st.is_arrival_protected(st.attack_target_owner(unit)) {
+        return false;
+    }
+    raw_unit_flags(st, unit) & UNITFLAG_CANBEATTACKED != 0
 }
 
 /// Clear unit flags outside an AI decision.
 pub(super) fn clear_unit_flags(st: &mut State, unit: UnitId, mask: u32) {
-    let derived = derived_flags(st, &st.units[unit as usize]);
-    let flags = (derived ^ st.ai.flag_delta.get(&unit).copied().unwrap_or(0)) & !mask;
+    let flags = raw_unit_flags(st, unit) & !mask;
     store_unit_flags(st, unit, flags);
 }
 
 /// Set unit flags outside an AI decision.
 pub(super) fn set_unit_flag_bits(st: &mut State, unit: UnitId, mask: u32) {
-    let derived = derived_flags(st, &st.units[unit as usize]);
-    let flags = (derived ^ st.ai.flag_delta.get(&unit).copied().unwrap_or(0)) | mask;
+    let flags = raw_unit_flags(st, unit) | mask;
     store_unit_flags(st, unit, flags);
 }
 
@@ -2832,13 +2845,13 @@ pub(super) fn execute(ctx: &mut Ctx<'_>, unit: UnitId, monster: &mut AiMonster) 
     const TARGET_FLAGS: u32 = UNITFLAG_TARGETABLE | UNITFLAG_CANBEATTACKED | UNITFLAG_ISVALIDTARGET;
     let flight = matches!(monster.stats.ai, 23 | 52);
     if flight {
-        monster.flags = (monster.flags & !TARGET_FLAGS) | (unit_flags(ctx, unit) & TARGET_FLAGS);
+        monster.flags = (monster.flags & !TARGET_FLAGS) | (raw_unit_flags(ctx.st, unit) & TARGET_FLAGS);
     }
     let before = monster.flags;
     let outcome = ai::execute_ai(&mut AiView { ctx, unit }, monster);
     let changed = (before ^ monster.flags) & TARGET_FLAGS;
     if flight && changed != 0 {
-        let flags = (unit_flags(ctx, unit) & !changed) | (monster.flags & changed);
+        let flags = (raw_unit_flags(ctx.st, unit) & !changed) | (monster.flags & changed);
         store_unit_flags(ctx.st, unit, flags);
     }
     monster.id = unit;

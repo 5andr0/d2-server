@@ -1325,6 +1325,7 @@ fn interact_object(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game,
             let slot = state.slots[index].as_mut().expect("checked above");
             let target = object.position.map(|v| v as u16);
             if start_move(&mut slot.walker, area, game, index, pmode::RUN, target, Some((world, &object))) {
+                area.clear_arrival_protection(index);
                 slot.walker.target = Some(guid);
             }
             // Even a refused mode change replaces the interaction, leaving the old path intact.
@@ -1358,6 +1359,7 @@ fn interact_warp(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game, i
             }
             let slot = state.slots[index].as_mut().expect("checked above");
             if start_move(&mut slot.walker, area, game, index, pmode::RUN, target.map(|v| v as u16), None) {
+                area.clear_arrival_protection(index);
                 crate::item::walk::cancel(&mut area.st, index);
                 slot.walker.warp_target = Some(guid);
             }
@@ -1404,6 +1406,7 @@ fn take_stairs_now(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game,
     }) {
         return Ok(());
     }
+    area.clear_arrival_protection(index);
     relocate(state, area, game, index, base + landing.room, landing.point)?;
     let final_x = (landing.point[0] + landing.exit_walk[0]) as u16;
     let final_y = (landing.point[1] + landing.exit_walk[1]) as u16;
@@ -1531,6 +1534,14 @@ fn operate_world_object(state: &mut FrameState<'_>, area: &mut Area, game: &mut 
     area.set_object_interaction(index, world.interact_info(index).is_some());
     if outcome.portal {
         return operate_portal(state, area, game, index, guid);
+    }
+    if outcome.result
+        || !outcome.sounds.is_empty()
+        || !outcome.packets.is_empty()
+        || outcome.kick.is_some()
+        || outcome.player_move.is_some()
+    {
+        area.clear_arrival_protection(index);
     }
     if outcome.kick.is_some() {
         state.act_slot(act).world.push_rooms(area);
@@ -1711,6 +1722,15 @@ fn relocate(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game, index:
     }
     area.record_player_relocation(index, (target[0], target[1]));
     area.teleport_player_pets(Some(game), index, (i32::from(x), i32::from(y)), new as u32);
+    let old_level = old.and_then(|r| state.room_level(r));
+    let new_level = state.room_level(new);
+    if old_level != new_level {
+        if !area.map().room_in_town(Some(new)) {
+            area.arm_arrival_protection(index);
+        } else {
+            area.clear_arrival_protection(index);
+        }
+    }
     Ok(())
 }
 
@@ -1890,6 +1910,7 @@ fn operate_portal(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game, 
         eprintln!("live world: portal {guid} has no free destination");
         return Ok(());
     };
+    area.clear_arrival_protection(index);
     relocate(state, area, game, index, free, point)?;
     area.attach_player_event_sound(game, index, portal::SOUND_ENTER, false);
     // Walk five subtiles along each axis and send 0x0D to the traveler.
@@ -2793,6 +2814,11 @@ impl LiveWorld {
         // the area has not run its first frame yet.
         self.area.st.frame = self.game.frame;
         let unit = self.area.add_player(&self.game, &spec, &[]);
+        if !self.area.map().room_in_town(Some(global_room)) {
+            self.area.arm_arrival_protection(index);
+        } else {
+            self.area.clear_arrival_protection(index);
+        }
         // Queue the new player's alignment change before populating the room. Updates run newest
         // first, so newly spawned units appear before the player's 0xA8.
         frame::link_unit(&mut self.game, index);
@@ -3694,6 +3720,7 @@ impl LiveWorld {
                     _ => return,
                 };
                 if self.accept_point(index, target) {
+                    self.area.clear_arrival_protection(index);
                     self.move_to(index, mode, [target.x, target.y]);
                 }
             }
@@ -4510,6 +4537,7 @@ impl LiveWorld {
             transition::update_player_path_visibility(&mut self.game, Some(&self.area), &players, index, path);
         }
         self.area.record_player_relocation(index, (start[0], start[1]));
+        self.area.clear_arrival_protection(index);
         Ok(())
     }
 

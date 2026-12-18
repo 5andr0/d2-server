@@ -782,6 +782,11 @@ impl LiveWorld {
         transition::update_player_path_visibility(&mut self.game, Some(&self.area), &unit_players, index, path);
         // Observers see the player arrive before followers join in pet-type order.
         let pets_moved = self.area.teleport_player_pets(Some(&mut self.game), index, (at[0], at[1]), global_room as u32);
+        if !self.area.map().room_in_town(Some(global_room)) {
+            self.area.arm_arrival_protection(index);
+        } else {
+            self.area.clear_arrival_protection(index);
+        }
         // The player's quest level and room follow the destination act; all loaded acts keep
         // their room levels in `quests.room_levels`.
         let dest_level = self.act_slot(dest_act).world.rooms[local_room].level;

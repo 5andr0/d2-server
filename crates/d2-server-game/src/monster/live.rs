@@ -63,6 +63,9 @@ mod elemental_tests;
 mod damage_town_tests;
 
 #[cfg(test)]
+mod arrival_protection_tests;
+
+#[cfg(test)]
 mod walk_timer_tests;
 
 #[cfg(test)]
@@ -861,6 +864,7 @@ pub(crate) struct Unit {
     pub(crate) level: Option<i32>,
     /// The original inputs to MonLvl scaling, retained across zone rotations.
     terror: Option<TerrorStats>,
+    pub(crate) arrival_protect_until: Option<u32>,
 }
 
 impl Unit {
@@ -1254,7 +1258,22 @@ fn pick_rules<'r>(rules: &'r Rules, classes: &'r [Rules], class_id: i32) -> &'r 
     classes.iter().find(|r| r.class.id == class_id).unwrap_or(rules)
 }
 
+pub(crate) const ARRIVAL_GRACE_FRAMES: u32 = 300;
+
+pub(crate) fn arrival_grace_frames() -> u32 {
+    std::env::var("D2_SERVER_ARRIVAL_GRACE_FRAMES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(ARRIVAL_GRACE_FRAMES)
+}
+
 impl State {
+    pub(crate) fn is_arrival_protected(&self, unit: UnitId) -> bool {
+        self.units
+            .get(unit as usize)
+            .is_some_and(|u| u.kind == UNIT_PLAYER && u.arrival_protect_until.is_some_and(|until| self.frame < until))
+    }
+
     /// Whether this game is a closed non-ladder realm game.
     pub(crate) fn closed_non_ladder(&self) -> bool {
         !self.ladder && !self.quests.as_ref().is_some_and(|quests| quests.open_host)
@@ -2185,6 +2204,20 @@ impl Area {
     pub(crate) fn record_player_step(&mut self, client: usize, at: [u16; 2]) {
         if let Some(unit) = self.st.units.iter().find(|u| u.client == Some(client) && u.kind == UNIT_PLAYER) {
             self.st.ai.record_player_history(unit.id, (i32::from(at[0]), i32::from(at[1])));
+        }
+    }
+
+    pub(crate) fn arm_arrival_protection(&mut self, client: usize) {
+        let grace = arrival_grace_frames();
+        let until = (grace > 0).then(|| self.st.frame.saturating_add(grace));
+        if let Some(unit) = self.st.units.iter_mut().find(|u| u.client == Some(client) && u.kind == UNIT_PLAYER) {
+            unit.arrival_protect_until = until;
+        }
+    }
+
+    pub(crate) fn clear_arrival_protection(&mut self, client: usize) {
+        if let Some(unit) = self.st.units.iter_mut().find(|u| u.client == Some(client) && u.kind == UNIT_PLAYER) {
+            unit.arrival_protect_until = None;
         }
     }
 
@@ -4686,6 +4719,7 @@ fn blank_unit(id: UnitId, kind: u32, guid: u32, class_id: i32, seed: Seed) -> Un
         terror: None,
         send_enchants: false,
         airborne: false,
+        arrival_protect_until: None,
     }
 }
 
@@ -6619,6 +6653,12 @@ impl Ctx<'_> {
             damage.result_flags &= !3;
             return;
         }
+        if self.st.is_arrival_protected(self.st.attack_target_owner(victim))
+            || self.st.is_arrival_protected(self.st.attack_target_owner(attacker))
+        {
+            damage.result_flags &= !3;
+            return;
+        }
         // Only monsters allowed in town can deal damage there.
         if self.unit_in_town(victim) && (self.u(attacker).kind != UNIT_MONSTER || !self.st.class_rules(attacker).class.flag(flag::IN_TOWN)) {
             damage.result_flags &= !2;
@@ -7233,6 +7273,7 @@ impl Ctx<'_> {
                 _ => false,
             };
             if approach {
+                self.um(player).arrival_protect_until = None;
                 return Some(WalkRequest { client, unit_type: unit_type as u8, guid, action: WalkAction::Skill { id: skill_id, left } });
             }
         }
@@ -7260,6 +7301,7 @@ impl Ctx<'_> {
         if !self.can_start_skill_command(player, skill_id) {
             return;
         }
+        self.um(player).arrival_protect_until = None;
         if !self.bow_attack_with_hand(player, target, left, skill_id) {
             self.melee_attack1(player, target);
         }

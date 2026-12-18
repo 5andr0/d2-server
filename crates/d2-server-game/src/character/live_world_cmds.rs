@@ -436,6 +436,7 @@ impl LiveWorld {
         if self.area.player_mode_mut(index).is_none() || !self.area.player_move_gate(index, mode) {
             return Status::Ok;
         }
+        self.area.clear_arrival_protection(index);
         live_world_approach::start_entity(&mut slot.walker, &mut self.area, &mut self.game, index, mode, (unit_type, guid), target);
         Status::Ok
     }

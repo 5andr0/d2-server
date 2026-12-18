@@ -191,6 +191,7 @@ pub(crate) struct BeltUse {
     pub(crate) merc_regen: Option<u32>,
     /// Mark the player's current skill action as executed.
     pub(crate) do_done: bool,
+    pub(crate) used: bool,
 }
 
 /// Scale life restoration by player class (`charstats.txt` `HealthPotionPercent`).
@@ -238,6 +239,7 @@ impl Loot {
             return out;
         }
         let (result, bad) = self.use_item_at_coords(client, drinker, index, use_merc, &mut out);
+        out.used |= result != 0;
         out.status = Some(if result == 0 && bad { Status::BadParams } else { Status::Ok });
         out
     }
@@ -284,6 +286,7 @@ impl Loot {
         if self.dispatch_item_spell(client, drinker, index, out) == 0 {
             return self.use_quest_consumable(client, drinker, index, class_id, out);
         }
+        out.used = true;
         if is_book {
             self.use_tome_charge(client, drinker.guid, guid, out);
             return (1, false);
@@ -319,6 +322,7 @@ impl Loot {
                     out.base_stat_adds.push((STAT_NEWSKILLS, 1));
                     out.packets.push(crate::egress::quests::quest_state(QUESTINT_RADAMENTS_LAIR, 2, 0, 0));
                     self.consume_item(client, drinker.guid, index, &mut out.packets);
+                    out.used = true;
                     return (1, false);
                 }
             }
@@ -329,6 +333,7 @@ impl Loot {
                     out.base_stat_adds.push((unit_stat::MAXHP as u32, POTION_OF_LIFE_MAXHP));
                     out.packets.push(crate::egress::quests::quest_state(QUESTINT_THE_GOLDEN_BIRD, 2, 0, 0));
                     self.consume_item(client, drinker.guid, index, &mut out.packets);
+                    out.used = true;
                     return (1, false);
                 }
             }
@@ -344,12 +349,14 @@ impl Loot {
                     out.packets.extend(updates.map(|message| message.encode()));
                     out.packets.push(crate::egress::quests::quest_state(QUESTINT_PRISON_OF_ICE, 2, 0, 0));
                     self.consume_item(client, drinker.guid, index, &mut out.packets);
+                    out.used = true;
                     return (1, false);
                 }
             }
             Some(b"toa ") => {
                 clear_cursor_flags(&mut self.inventory(client).items, &mut out.packets);
                 out.respec = true;
+                out.used = true;
                 return (1, false);
             }
             _ => return (0, false),
@@ -614,6 +621,7 @@ impl Loot {
         inventory.rebuild_book_scroll_skill_quantities(&data.tables, &data.skill_rules, player_guid, &mut unported);
         out.packets.extend(inventory.direct.drain(before..));
         self.unported.extend(unported);
+        out.used = true;
         false
     }
 }
@@ -1167,6 +1175,9 @@ fn use_in_area_with(
         }
     }
     let player = &mut st.units[index];
+    if outcome.used {
+        player.arrival_protect_until = None;
+    }
     let client_rec = &mut game.clients[client];
     let vitals = client_rec.unit.as_mut()?;
     if vitals.stamina != stamina {

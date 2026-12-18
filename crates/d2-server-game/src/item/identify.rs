@@ -91,6 +91,7 @@ impl Loot {
         if !self.dispatch_on_item(client, drinker, si, ti, out) {
             return (true, false);
         }
+        out.used = true;
         let inventory = self.inventory(client);
         let Some(si) = inventory.items.iter().position(|i| i.guid == scroll) else { return (true, false) };
         let cast_skill = super::stack::item_skill_id(tables, &inventory.items[si]);

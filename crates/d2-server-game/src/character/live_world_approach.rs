@@ -26,13 +26,20 @@ pub(super) fn start_entity(
 pub(super) fn interact(state: &mut FrameState<'_>, area: &mut Area, game: &mut Game, request: WalkRequest) {
     let index = request.client;
     let expansion = area.st.rules.expansion;
-    let (_, movement) = area.interact_or_approach(
+    let (status, movement) = area.interact_or_approach(
         game, index, u32::from(request.unit_type), request.guid, request.to_cursor(),
         |class| state.npc.hire_list(state.npc_seed, expansion, class),
     );
     match movement {
-        InteractionMove::Keep => {}
+        InteractionMove::Keep => {
+            if u32::from(request.unit_type) != crate::monster::ai::UNIT_MONSTER
+                && status == Some(crate::item::pickup::Status::Ok)
+            {
+                area.clear_arrival_protection(index);
+            }
+        }
         InteractionMove::Stop => {
+            area.clear_arrival_protection(index);
             // Let the movement callback enter idle and publish the stop.
             if let Some(slot) = state.slots[index].as_mut() {
                 slot.walker.path.zero_path_points_size();
@@ -44,6 +51,7 @@ pub(super) fn interact(state: &mut FrameState<'_>, area: &mut Area, game: &mut G
             if let Some(target) = live_world_cmds::resolve_entity_target(world, area, order.unit_type, order.guid)
                 && area.interaction_move_gate(index)
             {
+                area.clear_arrival_protection(index);
                 // A teleport or knockback can have changed cells. Otherwise retain
                 // the entire dynamic path, including the fractional origin.
                 sync_walker_position(state, area, game, index);

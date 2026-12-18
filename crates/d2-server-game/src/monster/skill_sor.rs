@@ -1685,6 +1685,7 @@ impl crate::monster::live::Area {
                 return;
             }
             let Some(arms) = ctx.st.combat.arms.get(&player).cloned() else { return };
+            ctx.um(player).arrival_protect_until = None;
             if skill_id == skill::ATTACK {
                 ctx.start_attack_at_xy(player, x, y, &arms);
                 return;
