@@ -35,7 +35,7 @@ d2-realm-tls = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea
 d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
 d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
 # Pure-Rust login proof VM for the opt-in TLS 1.3 CAP_REALM_PROOF handshake.
-bnet-crypt-vm = { git = "https://github.com/5andr0/bnet-crypt-vm", rev = "004dd3cc656eb7e7b421259ad8cac32f2fffe2a9" }
+bnet-crypt-vm = { git = "https://github.com/5andr0/bnet-crypt-vm", rev = "96e7a214d3f0045e78b83444143362ba996cf1da" }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 # The reader of a later build's installed storage; inside the d2/ layout the committed
 # .cargo/config.toml points it at the sibling casc-reader-rs checkout.

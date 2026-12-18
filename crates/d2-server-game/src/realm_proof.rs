@@ -57,8 +57,6 @@ pub const DEFAULT_CHALLENGE_TTL_SECS: u16 = 30;
 pub struct VerifiedLogin {
     /// Entitlement bitmask returned by `bnet-crypt-vm` (`HD = 1`, `BETA = 2`, `ROTW_DLC = 4`).
     pub entitlements: u32,
-    /// Every entitlement name present in the verified token.
-    pub entitlement_names: Vec<String>,
     /// Stable 32-byte account hash returned by `bnet-crypt-vm` (session deduplication and ban key).
     pub user_hash: [u8; 32],
 }
@@ -173,7 +171,6 @@ impl RealmProofVerifier for EmbeddedVmVerifier {
         let mut authorize = |proof: &[u8], token: &[u8], machine_hash: &[u8]| {
             pending.authorize(proof, token, machine_hash).map(|login| VerifiedLogin {
                 entitlements: login.entitlements,
-                entitlement_names: login.entitlement_names,
                 user_hash: login.user_hash,
             })
         };

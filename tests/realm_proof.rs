@@ -223,7 +223,6 @@ fn tls13_v2_proof_end_to_end_accepts_and_bridges_d2gs_logon() {
         *observed_cb_srv.lock().unwrap() = Some(exporter);
         Ok(VerifiedLogin {
             entitlements: HD | ROTW_DLC,
-            entitlement_names: vec!["D2R".into(), "RotW".into()],
             user_hash,
         })
     });
@@ -280,7 +279,6 @@ fn tls13_v2_proof_end_to_end_accepts_and_bridges_d2gs_logon() {
 fn v1_presentation_is_refused_with_version_mismatch_and_zero_fallback() {
     let verifier = ScriptedVerifier::fixed(Ok(VerifiedLogin {
         entitlements: HD | ROTW_DLC,
-        entitlement_names: Vec::new(),
         user_hash: [0x11u8; 32],
     }));
     let server = TestServer::start(
@@ -351,7 +349,6 @@ fn vm_status_codes_map_to_expected_proof_statuses() {
 fn entitlement_policy_refuses_rotw_without_dlc_and_allows_classic_and_expansion() {
     let non_dlc = VerifiedLogin {
         entitlements: HD,
-        entitlement_names: vec!["D2R".into()],
         user_hash: [0x22u8; 32],
     };
     assert!(!non_dlc.has_rotw_dlc());
@@ -399,7 +396,6 @@ fn duplicate_identity_rejects_newcomer_until_first_session_disconnects() {
     let user_hash = [0xAAu8; 32];
     let login = VerifiedLogin {
         entitlements: HD | ROTW_DLC,
-        entitlement_names: Vec::new(),
         user_hash,
     };
     let sessions = Arc::new(SessionRegistry::new());
@@ -470,7 +466,6 @@ fn ban_list_by_user_hash_rejects_banned_and_allows_unbanned() {
     let server = TestServer::start(
         ScriptedVerifier::fixed(Ok(VerifiedLogin {
             entitlements: HD | ROTW_DLC,
-            entitlement_names: Vec::new(),
             user_hash,
         })),
         Arc::new(SessionRegistry::new()),
@@ -505,7 +500,6 @@ fn wrong_alpn_and_cleartext_fail_closed_and_stock_114d_is_unchanged() {
     let server = TestServer::start(
         ScriptedVerifier::fixed(Ok(VerifiedLogin {
             entitlements: HD,
-            entitlement_names: Vec::new(),
             user_hash: [0x33u8; 32],
         })),
         Arc::new(SessionRegistry::new()),
