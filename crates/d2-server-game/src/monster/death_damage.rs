@@ -39,7 +39,7 @@ impl Ctx<'_> {
     pub(crate) fn death_area_damage(&mut self, unit: UnitId) {
         let Some(room) = self.u(unit).room else { return };
         for target in self.room_players(room) {
-            if self.u(target).mode == pmode::DEAD {
+            if self.u(target).mode == pmode::DEAD || self.u(target).god_mode {
                 continue;
             }
             let (a, b) = (self.u(unit), self.u(target));

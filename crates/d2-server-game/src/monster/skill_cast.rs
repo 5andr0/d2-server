@@ -2187,7 +2187,7 @@ impl Ctx<'_> {
     }
 
     /// Only monster attackers with a critical chance can trigger critical damage here.
-    pub(super) fn apply_damage_to_target(&mut self, owner: UnitId, target: UnitId, damage: &mut Damage) {
+    pub(crate) fn apply_damage_to_target(&mut self, owner: UnitId, target: UnitId, damage: &mut Damage) {
         if damage.result_flags == 0 {
             return;
         }

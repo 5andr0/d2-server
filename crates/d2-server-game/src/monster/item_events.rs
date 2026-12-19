@@ -391,6 +391,9 @@ impl Ctx<'_> {
     /// Effect 15 applies Open Wounds.
     fn ie_open_wounds(&mut self, kind: u8, unit: UnitId, other: Other, event: UnitEvent) -> i32 {
         let Other::Unit(target) = other else { return 0 };
+        if self.u(target).kind == UNIT_PLAYER && self.u(target).god_mode {
+            return 0;
+        }
         let chance = self.item_event_stat(unit, event.skill);
         if chance <= 0 {
             return 0;
@@ -426,6 +429,9 @@ impl Ctx<'_> {
     /// Effect 16 applies Crushing Blow.
     fn ie_crushing_blow(&mut self, kind: u8, unit: UnitId, other: Other, damage: Option<&mut Damage>, event: UnitEvent) -> i32 {
         let Other::Unit(target) = other else { return 0 };
+        if self.u(target).kind == UNIT_PLAYER && self.u(target).god_mode {
+            return 0;
+        }
         let chance = self.item_event_stat(unit, event.skill);
         if chance <= 0 {
             return 0;

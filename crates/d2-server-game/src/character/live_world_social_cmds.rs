@@ -2,12 +2,15 @@
 //! transformation.
 
 use crate::egress::{
-    frame::{STATE_IN_GAME, relation},
+    frame::{self, STATE_IN_GAME, relation},
     writers::{self, ChatStart, EventMessage},
 };
 use d2_gs::d2gs_messages::{ServerMessage, s2c};
 
-use super::{LiveWorld, PLAYER_UNIT_TYPE, STAT_LEVEL, live_party};
+use super::{
+    LiveWorld, PLAYER_UNIT_TYPE, STAT_EXPERIENCE, STAT_GOLD, STAT_HITPOINTS, STAT_LEVEL,
+    STAT_MANA, STAT_MAXHP, STAT_MAXMANA, STAT_MAXSTAMINA, live_party,
+};
 use crate::{
     item::{
         drop::quality,
@@ -20,7 +23,7 @@ use crate::{
     },
     monster::{
         ai::{UNIT_MONSTER, UnitId},
-        live::combat::merc_load::PETTYPE_HIREABLE,
+        live::combat::{cstat, merc_load::PETTYPE_HIREABLE},
     },
     quest::{a1q4, a2q6},
     seed::Seed,
@@ -180,7 +183,9 @@ impl LiveWorld {
             .unwrap_or_else(|| i32::from(self.game.clients[index].level)) as u8;
 
         let is_whisper = (1..=15).contains(&target.len());
-        if !is_whisper && self.try_players_chat_command(index, message) {
+        if !is_whisper
+            && (self.try_players_chat_command(index, message) || self.try_dev_chat_command(index, message))
+        {
             return Status::Ok;
         }
         let msg_type = if is_whisper { CHAT_WHISPER } else { CHAT_PUBLIC };
@@ -350,6 +355,311 @@ impl LiveWorld {
         }
         self.send_system_chat(Some(index), b"Usage: /players <1-8|auto|reset|0>");
         true
+    }
+
+    fn try_dev_chat_command(&mut self, index: usize, raw: &[u8]) -> bool {
+        enum DevCmd {
+            God,
+            Gold,
+            Heal,
+            Level,
+            Respec,
+            KillAll,
+            Help,
+        }
+        let Ok(text) = std::str::from_utf8(raw) else {
+            return false;
+        };
+        let trimmed = text.trim();
+        if !trimmed.starts_with('/') {
+            return false;
+        }
+        let (cmd, rest) = match trimmed.find(|c: char| c.is_ascii_whitespace()) {
+            Some(pos) => (&trimmed[..pos], trimmed[pos..].trim()),
+            None => (trimmed, ""),
+        };
+        let parsed = if cmd.eq_ignore_ascii_case("/god") || cmd.eq_ignore_ascii_case("/godmode") {
+            DevCmd::God
+        } else if cmd.eq_ignore_ascii_case("/gold") {
+            DevCmd::Gold
+        } else if cmd.eq_ignore_ascii_case("/heal") {
+            DevCmd::Heal
+        } else if cmd.eq_ignore_ascii_case("/level") {
+            DevCmd::Level
+        } else if cmd.eq_ignore_ascii_case("/respec") {
+            DevCmd::Respec
+        } else if cmd.eq_ignore_ascii_case("/killall") {
+            DevCmd::KillAll
+        } else if cmd.eq_ignore_ascii_case("/devhelp") || cmd.eq_ignore_ascii_case("/debug") {
+            DevCmd::Help
+        } else {
+            return false;
+        };
+        if !self.dev_chat_commands_allowed() {
+            self.send_system_chat(Some(index), b"Dev commands are disabled.");
+            return true;
+        }
+        let sender_guid = self.game.clients.get(index).map(|c| c.guid);
+        if sender_guid.is_none() || self.seated_host() != sender_guid {
+            self.send_system_chat(Some(index), b"Only the session host may use dev commands.");
+            return true;
+        }
+        match parsed {
+            DevCmd::God => self.dev_cmd_god(index, rest),
+            DevCmd::Gold => self.dev_cmd_gold(index, rest),
+            DevCmd::Heal => self.dev_cmd_heal(index, rest),
+            DevCmd::Level => self.dev_cmd_level(index, rest),
+            DevCmd::Respec => self.dev_cmd_respec(index, rest),
+            DevCmd::KillAll => self.dev_cmd_killall(index, rest),
+            DevCmd::Help => self.send_system_chat(
+                Some(index),
+                b"Dev commands: /god, /gold [amount], /heal, /level <n>, /respec, /killall",
+            ),
+        }
+        true
+    }
+
+    fn full_heal_player(&mut self, index: usize) -> bool {
+        let Some(unit_id) = self.player_unit_id(index) else {
+            return false;
+        };
+        if matches!(
+            self.area.st.units[unit_id as usize].mode,
+            super::pmode::DEATH | super::pmode::DEAD
+        ) {
+            return false;
+        }
+        let cured = self.area.with_ctx(|ctx| ctx.cure_harmful_states(unit_id));
+        let (max_hp, max_mana, max_stamina) = {
+            let unit = &mut self.area.st.units[unit_id as usize];
+            let max_hp = unit.stat(STAT_MAXHP).max(0);
+            let max_mana = unit.stat(STAT_MAXMANA).max(0);
+            let max_stamina = unit.stat(STAT_MAXSTAMINA).max(0);
+            for (stat_id, max) in [
+                (STAT_HITPOINTS, max_hp),
+                (STAT_MANA, max_mana),
+                (cstat::STAMINA, max_stamina),
+            ] {
+                let bonus = unit
+                    .stat(stat_id)
+                    .wrapping_sub(unit.base_stats().get(&stat_id).copied().unwrap_or(0));
+                unit.set(stat_id, max.wrapping_sub(bonus));
+            }
+            (max_hp, max_mana, max_stamina)
+        };
+        self.area.sync_players_out(&mut self.game);
+        if let Some(client) = self.game.clients.get_mut(index) {
+            for (stat_id, value) in [
+                (STAT_HITPOINTS, max_hp),
+                (STAT_MANA, max_mana),
+                (cstat::STAMINA, max_stamina),
+            ] {
+                if let Ok(pkt) = writers::set_attribute(stat_id as u16, value as u32) {
+                    client.queue_packet(&pkt);
+                }
+            }
+        }
+        if cured {
+            frame::link_unit(&mut self.game, index);
+        }
+        true
+    }
+
+    fn dev_cmd_god(&mut self, index: usize, rest: &str) {
+        let Some(unit_id) = self.player_unit_id(index) else {
+            return;
+        };
+        let current = self.area.st.units[unit_id as usize].god_mode;
+        let next = if rest.is_empty() {
+            !current
+        } else if rest.eq_ignore_ascii_case("on") {
+            true
+        } else if rest.eq_ignore_ascii_case("off") {
+            false
+        } else {
+            self.send_system_chat(Some(index), b"Usage: /god [on|off]");
+            return;
+        };
+        self.area.st.units[unit_id as usize].god_mode = next;
+        if let Some(vitals) = self.game.clients.get_mut(index).and_then(|c| c.unit.as_mut()) {
+            vitals.god_mode = next;
+        }
+        if next {
+            let _ = self.full_heal_player(index);
+            self.send_system_chat(Some(index), b"God mode ON");
+        } else {
+            self.send_system_chat(Some(index), b"God mode OFF");
+        }
+    }
+
+    fn dev_cmd_gold(&mut self, index: usize, rest: &str) {
+        const GOLD_PER_LEVEL: i32 = 10_000;
+        let Some(unit_id) = self.player_unit_id(index) else {
+            return;
+        };
+        let level = self.area.st.units[unit_id as usize].stat(STAT_LEVEL).max(1);
+        let cap = level.saturating_mul(GOLD_PER_LEVEL);
+        let Some(current) = self
+            .area
+            .st
+            .loot
+            .as_mut()
+            .map(|loot| loot.inventory(index).gold.clamp(0, cap))
+        else {
+            return;
+        };
+        let (new_gold, notice) = if rest.is_empty() {
+            (cap, format!("Gold set to {cap} (max {cap})."))
+        } else {
+            let Ok(amount) = rest.parse::<i64>() else {
+                self.send_system_chat(Some(index), b"Usage: /gold [amount]");
+                return;
+            };
+            if amount <= 0 {
+                self.send_system_chat(Some(index), b"Usage: /gold [amount]");
+                return;
+            }
+            let requested = i64::from(current).saturating_add(amount);
+            let clamped = requested > i64::from(cap);
+            let new_gold = requested.min(i64::from(cap)) as i32;
+            let notice = if clamped {
+                format!("Gold: {new_gold} (clamped to cap {cap}).")
+            } else {
+                format!("Gold: {new_gold}.")
+            };
+            (new_gold, notice)
+        };
+        if let Some(loot) = self.area.st.loot.as_mut() {
+            loot.inventory(index).gold = new_gold;
+        }
+        self.area.sync_vitals_gold(&mut self.game);
+        if let Some(client) = self.game.clients.get_mut(index) {
+            client.basics.gold = new_gold as u32;
+            if let Ok(pkt) = writers::set_attribute(STAT_GOLD as u16, new_gold as u32) {
+                client.queue_packet(&pkt);
+            }
+        }
+        self.send_system_chat(Some(index), notice.as_bytes());
+    }
+
+    fn dev_cmd_heal(&mut self, index: usize, rest: &str) {
+        if !rest.is_empty() {
+            self.send_system_chat(Some(index), b"Usage: /heal");
+            return;
+        }
+        if self.full_heal_player(index) {
+            self.send_system_chat(Some(index), b"Full heal.");
+        } else {
+            self.send_system_chat(Some(index), b"Cannot heal while dead.");
+        }
+    }
+
+    fn dev_cmd_level(&mut self, index: usize, rest: &str) {
+        let Some(unit_id) = self.player_unit_id(index) else {
+            return;
+        };
+        let Ok(target) = rest.parse::<i32>() else {
+            self.send_system_chat(Some(index), b"Usage: /level <n>");
+            return;
+        };
+        let class = self.area.st.units[unit_id as usize].class;
+        let current = self.area.st.units[unit_id as usize].stat(STAT_LEVEL);
+        let max_level = self.area.st.rules.experience.max_level(class);
+        if target < 1 || target > max_level {
+            let notice = format!("Level must be between 1 and {max_level}.");
+            self.send_system_chat(Some(index), notice.as_bytes());
+            return;
+        }
+        if target <= current {
+            let notice = format!("Character is already level {current}; target must be higher.");
+            self.send_system_chat(Some(index), notice.as_bytes());
+            return;
+        }
+        loop {
+            let level = self.area.st.units[unit_id as usize].stat(STAT_LEVEL);
+            if level >= target {
+                break;
+            }
+            let exp_before = self.area.st.units[unit_id as usize].stat(STAT_EXPERIENCE) as u32;
+            let next_threshold = self.area.st.rules.experience.line_level(class, level);
+            let needed = next_threshold.saturating_sub(exp_before);
+            if needed == 0 {
+                break;
+            }
+            self.area
+                .with_game_ctx(Some(&mut self.game), |ctx| ctx.apply_ancients_experience(index, needed));
+            let level_after = self.area.st.units[unit_id as usize].stat(STAT_LEVEL);
+            let exp_after = self.area.st.units[unit_id as usize].stat(STAT_EXPERIENCE) as u32;
+            if level_after == level && exp_after == exp_before {
+                break;
+            }
+        }
+        self.area.sync_players_out(&mut self.game);
+        let actual = self.area.st.units[unit_id as usize].stat(STAT_LEVEL);
+        let notice = format!("Level set to {actual}.");
+        self.send_system_chat(Some(index), notice.as_bytes());
+    }
+
+    fn dev_cmd_respec(&mut self, index: usize, rest: &str) {
+        if !rest.is_empty() {
+            self.send_system_chat(Some(index), b"Usage: /respec");
+            return;
+        }
+        if self.player_unit_id(index).is_none() || self.npc.tables.is_none() {
+            self.send_system_chat(Some(index), b"Cannot reset character right now.");
+            return;
+        }
+        self.respec_player(index);
+        self.send_system_chat(Some(index), b"Character stats and skills reset.");
+    }
+
+    fn dev_cmd_killall(&mut self, index: usize, rest: &str) {
+        if !rest.is_empty() {
+            self.send_system_chat(Some(index), b"Usage: /killall");
+            return;
+        }
+        let Some(player_unit) = self.player_unit_id(index) else {
+            return;
+        };
+        let Some(player_room) = self
+            .slots
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|s| s.walker.path.room)
+            .or_else(|| self.game.clients[index].room.map(|r| r as usize))
+        else {
+            self.send_system_chat(Some(index), b"Killed 0 monsters.");
+            return;
+        };
+        let act = usize::from(self.client_act(index));
+        let rooms: Vec<u32> = if let Some(slot) = self.acts[act].as_ref()
+            && let Some(player_level) = self.room_level(player_room)
+        {
+            slot.world
+                .act
+                .iter()
+                .copied()
+                .filter(|&r| slot.world.rooms[r].level == player_level)
+                .map(|r| slot.world.global_room(r) as u32)
+                .collect()
+        } else if let Some(player_level) = self.area.st.ai.rooms.get(&(player_room as u32)).map(|r| r.level) {
+            self.area
+                .st
+                .ai
+                .rooms
+                .iter()
+                .filter(|(_, info)| info.level == player_level)
+                .map(|(&room, _)| room)
+                .collect()
+        } else {
+            vec![player_room as u32]
+        };
+        let killed = self
+            .area
+            .with_game_ctx(Some(&mut self.game), |ctx| ctx.kill_hostile_level_monsters(rooms, player_unit));
+        self.area.sync_players_out(&mut self.game);
+        let notice = format!("Killed {killed} monsters.");
+        self.send_system_chat(Some(index), notice.as_bytes());
     }
 
     /// Carried items are always in reach. Other targets must exist in the same act and fall within
