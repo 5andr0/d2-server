@@ -423,17 +423,20 @@ impl Ctx<'_> {
         1
     }
 
+    /// A monster without a dynamic path keeps no route to recalculate.
     fn mon_calculate_path(&mut self, unit: UnitId) {
-        super::super::with_dynamic_path(&mut self.st, unit, |path, env| {
+        super::super::try_with_dynamic_path(self.st, unit, |path, env| {
             path.calculate_path(env, false);
         });
     }
 
-    /// Movement returns 1 while advancing and 2 at the end.
+    /// Movement returns 1 while advancing and 2 at the end, or at once without a dynamic path.
     pub(crate) fn mon_process_unit_movement(&mut self, unit: UnitId) -> i32 {
         // A vanished target leaves the route intact but can no longer end pursuit by proximity.
         let _ = self.get_target_ex(unit);
-        let more = super::super::with_dynamic_path(&mut self.st, unit, |path, env| path.advance_unit_along_path(env, 0x400));
+        let Some(more) = super::super::try_with_dynamic_path(self.st, unit, |path, env| path.advance_unit_along_path(env, 0x400)) else {
+            return 2;
+        };
         self.reveal_movement(unit);
         if more { 1 } else { 2 }
     }
