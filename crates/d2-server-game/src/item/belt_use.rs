@@ -18,6 +18,7 @@ use super::ground::Loot;
 use super::pickup::{Status, UNIT_ITEM, UNIT_PLAYER, Update};
 use super::serialize::{self, action};
 use super::tables::item_type;
+use crate::character::LAST_SENT_STAT;
 use crate::egress::frame::Game;
 
 use crate::monster::live::Unit;
@@ -71,10 +72,13 @@ pub(super) mod spell {
     pub(crate) const FIREBALL: i32 = 10;
     pub(crate) const EXPLOSIVE_POTION: i32 = 11;
 }
-/// Skill points, stamina, stamina recovery and item value stats.
+/// Skill points, stamina, experience, gold, stamina recovery and item value stats.
 const STAT_NEWSKILLS: u32 = 5;
 const STAMINA: u32 = 10;
 const MAXSTAMINA: u32 = 11;
+const EXPERIENCE: u32 = 13;
+const GOLD: u32 = 14;
+const GOLDBANK: u32 = 15;
 const STAMINARECOVERYBONUS: u32 = 28;
 const VALUE: u32 = 71;
 /// Monster unit type.
@@ -85,6 +89,9 @@ const BLOOD_GOLEM: i32 = 0x122;
 const SOUND_TOWN_PORTAL_FAILED: u16 = 0x18;
 /// Refusal sound for a quest consumable.
 const SOUND_QUEST_ITEM_REFUSED: u16 = 0x13;
+/// Carried gold limit per character level and the stash gold limit.
+const GOLD_PER_LEVEL: i64 = 10_000;
+const STASH_GOLD_LIMIT: i64 = 2_500_000;
 /// Potion of Life grants 20 maximum life in fixed-point units.
 const POTION_OF_LIFE_MAXHP: i32 = 0x1400;
 /// Quest IDs for 0x5D alerts with flags 2.
@@ -99,6 +106,9 @@ mod unit_stat {
     pub(crate) const MAXHP: i32 = 7;
     pub(crate) const MANA: i32 = 8;
     pub(crate) const MAXMANA: i32 = 9;
+    pub(crate) const STAMINA: i32 = 10;
+    pub(crate) const MAXSTAMINA: i32 = 11;
+    pub(crate) const LEVEL: i32 = 12;
     pub(crate) const MANARECOVERY: i32 = 26;
     pub(crate) const HPREGEN: i32 = 74;
 }
@@ -108,12 +118,12 @@ pub(crate) struct Drinker<'a> {
     pub(crate) guid: u32,
     /// Player class ID.
     pub(crate) class_id: i32,
-    /// Current vitality and energy.
-    pub(crate) vitality: i32,
-    pub(crate) energy: i32,
-    pub(crate) strength: i32,
-    pub(crate) dexterity: i32,
-    pub(crate) level: i32,
+    /// The player's nonzero full and base stats by ID (carried gold included in both). Life, mana,
+    /// stamina and their maxima read `vitals` instead.
+    pub(crate) stats: std::collections::BTreeMap<u32, i32>,
+    pub(crate) base_stats: std::collections::BTreeMap<u32, i32>,
+    /// The most experience the player's class can hold.
+    pub(crate) experience_cap: u32,
     /// Whether expansion rules apply.
     pub(crate) expansion: bool,
     /// Player seed shared by formula draws and the double-potion roll.
@@ -145,19 +155,55 @@ impl ItemCalcContext for Drinker<'_> {
         self.seed
     }
 
-    /// The player's stats without item modifiers, so the base and full values agree.
-    fn stat_by_type(&mut self, stat: i32, _mode: i32) -> i32 {
-        match stat {
-            0 => self.strength,
-            unit_stat::ENERGY => self.energy,
-            2 => self.dexterity,
-            unit_stat::VITALITY => self.vitality,
+    /// Mode 1 (`base`) reads the base stats, mode 2 (`mod`) the modifiers over them, any other mode
+    /// the full stats.
+    fn stat_by_type(&mut self, stat: i32, mode: i32) -> i32 {
+        match mode {
+            1 => self.base_stat(stat),
+            2 => self.stat(stat).wrapping_sub(self.base_stat(stat)),
+            _ => self.stat(stat),
+        }
+    }
+}
+
+impl Drinker<'_> {
+    /// Life, mana, stamina and their maxima from the vitals the use changes, other stats from the
+    /// full snapshot.
+    pub(crate) fn stat(&self, stat: i32) -> i32 {
+        self.vital(stat).unwrap_or_else(|| Self::snapshot(&self.stats, stat))
+    }
+
+    /// Like [`Drinker::stat`], with the base snapshot outside the vitals.
+    pub(crate) fn base_stat(&self, stat: i32) -> i32 {
+        self.vital(stat).unwrap_or_else(|| Self::snapshot(&self.base_stats, stat))
+    }
+
+    fn vital(&self, stat: i32) -> Option<i32> {
+        Some(match stat {
             unit_stat::HITPOINTS => self.vitals.hitpoints,
             unit_stat::MAXHP => self.vitals.max_life,
             unit_stat::MANA => self.vitals.mana,
             unit_stat::MAXMANA => self.vitals.max_mana,
-            12 => self.level,
-            _ => 0,
+            unit_stat::STAMINA => self.vitals.stamina,
+            unit_stat::MAXSTAMINA => self.vitals.max_stamina,
+            _ => return None,
+        })
+    }
+
+    fn snapshot(stats: &std::collections::BTreeMap<u32, i32>, stat: i32) -> i32 {
+        u32::try_from(stat).ok().and_then(|id| stats.get(&id)).copied().unwrap_or(0)
+    }
+
+    /// Record a permanent gain in both snapshots, or in the vitals for a vital maximum.
+    fn add_permanent(&mut self, stat: u32, gain: i32) {
+        match stat as i32 {
+            unit_stat::MAXHP => self.vitals.max_life += gain,
+            unit_stat::MAXMANA => self.vitals.max_mana += gain,
+            unit_stat::MAXSTAMINA => self.vitals.max_stamina += gain,
+            _ => {
+                *self.stats.entry(stat).or_default() += gain;
+                *self.base_stats.entry(stat).or_default() += gain;
+            }
         }
     }
 }
@@ -176,8 +222,11 @@ pub(crate) struct BeltUse {
     pub(crate) link: bool,
     /// Expiration frame for an area state list from spell 6 or 9.
     pub(crate) state_event: Option<u32>,
-    /// Base stat increments from spell 8, the Book of Skill or the Potion of Life.
+    /// Base stat increments from spells 3 and 8, the Book of Skill or the Potion of Life.
     pub(crate) base_stat_adds: Vec<(u32, i32)>,
+    /// Carried gold and experience gained from spell 3.
+    pub(crate) gold: i32,
+    pub(crate) experience: u32,
     /// `(quest, state_bit, set)` updates on the player's current-difficulty quest record
     /// (`ass `, `xyz `, `tr2 `).
     pub(crate) quest_bit_changes: Vec<(usize, u32, bool)>,
@@ -979,6 +1028,8 @@ pub(crate) struct AreaUse {
     pub(crate) merc_regen: Option<u32>,
     /// Consuming a Token of Absolution resets skills and stats and plays sound 2.
     pub(crate) respec: bool,
+    /// Experience the area awards the player, with any level-up.
+    pub(crate) experience: u32,
 }
 
 /// Use a belt item in the area. Queue immediate replies, schedule potion expiration and return area
@@ -1086,8 +1137,16 @@ fn use_in_area_with(
     let unit = player.id;
     let merc_id = merc.as_ref().map(|m| m.id);
     let merc_states_pending = merc.as_ref().is_some_and(|m| m.states.has_changes());
-    let (level, strength, dexterity, vitality, energy) =
-        (player.stat(12), player.stat(0), player.stat(2), player.stat(unit_stat::VITALITY as u32), player.stat(unit_stat::ENERGY as u32));
+    let stat_count = loot.data.tables.stat_save.len() as u32;
+    let mut stats: std::collections::BTreeMap<u32, i32> =
+        (0..stat_count).map(|id| (id, player.stat(id))).filter(|&(_, value)| value != 0).collect();
+    let mut base_stats: std::collections::BTreeMap<u32, i32> =
+        player.base_stats().range(..stat_count).map(|(&id, &value)| (id, value)).collect();
+    // Carried gold lives in the inventory.
+    let gold = loot.inventory(client).gold;
+    stats.insert(GOLD, gold);
+    base_stats.insert(GOLD, gold);
+    let experience_cap = st.rules.experience.max_experience(player.class);
     let frame = game.frame;
     let target = &mut game.clients[client];
     let vitals = target.unit.as_mut()?;
@@ -1095,11 +1154,9 @@ fn use_in_area_with(
     let mut drinker = Drinker {
         guid: player.guid,
         class_id: player.class_id,
-        vitality,
-        energy,
-        strength,
-        dexterity,
-        level,
+        stats,
+        base_stats,
+        experience_cap,
         expansion: st.rules.expansion,
         seed: &mut player.seed,
         vitals,
@@ -1166,6 +1223,12 @@ fn use_in_area_with(
             rec[quest] &= !(1u16 << bit);
         }
     }
+    if outcome.gold != 0
+        && let Some(loot) = st.loot.as_mut()
+    {
+        let inventory = loot.inventory(client);
+        inventory.gold = inventory.gold.wrapping_add(outcome.gold);
+    }
     let player = &mut st.units[index];
     let client_rec = &mut game.clients[client];
     let vitals = client_rec.unit.as_mut()?;
@@ -1198,8 +1261,14 @@ fn use_in_area_with(
         }
         let total = player.base_stats().get(&stat).copied().unwrap_or(0).wrapping_add(value);
         player.set(stat, total);
+        match stat as i32 {
+            unit_stat::MAXMANA => vitals.max_mana = player.stat(stat),
+            unit_stat::MAXSTAMINA => vitals.max_stamina = player.stat(stat),
+            _ => {}
+        }
+        // Attribute messages carry stat IDs up to LAST_SENT_STAT only.
         let flags = stat_save.get(stat as usize).map_or(0, |c| c.flags);
-        if flags & (1 << 12) != 0 && !matches!(stat, 6 | 8 | 10 | 13 | 14) {
+        if flags & (1 << 12) != 0 && !matches!(stat, 6 | 8 | 10 | 13 | 14) && stat <= LAST_SENT_STAT {
             client_rec.changed_stats.push((stat as u16, total as u32));
         }
     }
@@ -1217,6 +1286,7 @@ fn use_in_area_with(
         merc_state_event: outcome.merc_state_event,
         merc_regen: outcome.merc_regen,
         respec: outcome.respec,
+        experience: outcome.experience,
     })
 }
 
@@ -1470,7 +1540,7 @@ fn apply_consumable_effects(
             _ => None,
         };
         if let (Some(attrib_stat), false) = (max_stat, simple) {
-            let attrib = if attrib_stat == unit_stat::VITALITY { drinker.vitality } else { drinker.energy };
+            let attrib = drinker.stat(attrib_stat);
             if attrib > 0 {
                 // Draw the selector before rolling modulo 100.
                 let attrib = drinker.seed.draw_below(attrib);
@@ -1480,10 +1550,10 @@ fn apply_consumable_effects(
                 }
             }
         }
-        let mut scaled = value.wrapping_shl(u32::from(cost.val_shift));
-        if scaled <= 0 {
+        if value <= 0 {
             continue;
         }
+        let mut scaled = scale_gain(value, cost.val_shift);
         match stat {
             unit_stat::HITPOINTS => {
                 hp_modified = true;
@@ -1495,18 +1565,21 @@ fn apply_consumable_effects(
             _ => {}
         }
         if len <= 0 {
+            if !matches!(stat, unit_stat::HITPOINTS | unit_stat::MANA | unit_stat::STAMINA) {
+                applied |= add_permanent_stat(drinker, cost, stat as u32, scaled, stat_count, out);
+                continue;
+            }
             // Cap instant gains at the stat's configured maximum.
-            let (current, cap) = match stat {
-                unit_stat::HITPOINTS => (drinker.vitals.hitpoints, drinker.vitals.max_life),
-                unit_stat::MANA => (drinker.vitals.mana, drinker.vitals.max_mana),
-                _ => return Err("ItemApplyConsumableEffects instant stat other than life/mana"),
-            };
+            let current = drinker.stat(stat);
+            let cap = drinker.stat(i32::from(cost.max_stat));
             if i32::from(cost.max_stat) < stat_count && current.wrapping_add(scaled) > cap {
                 scaled = cap.wrapping_sub(current);
             }
+            let value = current.wrapping_add(scaled);
             match stat {
-                unit_stat::HITPOINTS => drinker.vitals.hitpoints = current.wrapping_add(scaled),
-                _ => drinker.vitals.mana = current.wrapping_add(scaled),
+                unit_stat::HITPOINTS => drinker.vitals.hitpoints = value,
+                unit_stat::MANA => drinker.vitals.mana = value,
+                _ => drinker.vitals.stamina = value,
             }
         } else {
             let (list_stat, gfx) = if state == i32::from(STATE_HEALTHPOT) {
@@ -1564,6 +1637,61 @@ fn apply_consumable_effects(
         }
     }
     Ok(applied)
+}
+
+/// Add an instant spell 3 gain to a stat outside life, mana and stamina, up to its limits: the
+/// `maxstat` value and the carried or stash gold limit bound the full value, the class's last
+/// experience threshold the experience total, and the width of a stat kept in the character save
+/// the base value. Return false when no gain fits.
+fn add_permanent_stat(
+    drinker: &mut Drinker<'_>,
+    cost: &super::tables::StatSave,
+    stat: u32,
+    gain: i32,
+    stat_count: i32,
+    out: &mut BeltUse,
+) -> bool {
+    if stat == EXPERIENCE {
+        let current = i64::from(drinker.stat(stat as i32) as u32);
+        let gain = i64::from(gain).min(i64::from(drinker.experience_cap) - current);
+        if gain <= 0 {
+            return false;
+        }
+        drinker.stats.insert(stat, (current + gain) as u32 as i32);
+        out.experience = out.experience.wrapping_add(gain as u32);
+        return true;
+    }
+    let full = i64::from(drinker.stat(stat as i32));
+    let base = i64::from(drinker.base_stat(stat as i32));
+    let mut room = i64::from(i32::MAX) - full.max(base);
+    let full_limit = match stat {
+        GOLD => Some(i64::from(drinker.stat(unit_stat::LEVEL)) * GOLD_PER_LEVEL),
+        GOLDBANK => Some(STASH_GOLD_LIMIT),
+        _ if i32::from(cost.max_stat) < stat_count => Some(i64::from(drinker.stat(i32::from(cost.max_stat)))),
+        _ => None,
+    };
+    if let Some(limit) = full_limit {
+        room = room.min(limit - full);
+    }
+    if cost.character_saved() {
+        room = room.min(cost.character_save_max() - base);
+    }
+    let gain = i64::from(gain).min(room);
+    if gain <= 0 {
+        return false;
+    }
+    let gain = gain as i32;
+    drinker.add_permanent(stat, gain);
+    match stat {
+        GOLD => out.gold = out.gold.wrapping_add(gain),
+        _ => out.base_stat_adds.push((stat, gain)),
+    }
+    true
+}
+
+/// Scale a positive formula value by `ValShift`, saturating at `i32::MAX`.
+fn scale_gain(value: i32, shift: u8) -> i32 {
+    if shift >= 32 { i32::MAX } else { (i64::from(value) << shift).min(i64::from(i32::MAX)) as i32 }
 }
 
 /// Find the active list for a potion state.
@@ -1627,11 +1755,9 @@ mod tests {
             let mut drinker = Drinker {
                 guid: 1,
                 class_id,
-                vitality: vit,
-                energy: enr,
-                strength: 10,
-                dexterity: 10,
-                level: 10,
+                stats: std::collections::BTreeMap::from([(0, 10), (1, enr), (2, 10), (3, vit), (12, 10)]),
+                base_stats: std::collections::BTreeMap::from([(0, 10), (1, enr), (2, 10), (3, vit), (12, 10)]),
+                experience_cap: 0,
                 expansion: true,
                 seed: &mut seed,
                 vitals,
@@ -1697,6 +1823,128 @@ mod tests {
         let second = vitals.health_pot.unwrap();
         assert_eq!(second.expire_frame, 210);
         assert_eq!(second.regen, (76 * 50 + (30 << 8)) / 150);
+    }
+
+    #[test]
+    fn instant_gains_outside_the_vitals_stop_at_each_stat_limit() {
+        use crate::item::permanent_consumable_tests::{
+            COUNTER, EXPERIENCE, GEARED, GEARED_MAX, GOLDBANK, LEVEL, NEWSKILLS, SIGNED, STATPTS, WIDE, WIDE_SAVED, fixture, row,
+        };
+
+        let data = fixture(|f| {
+            vec![
+                row(b"pts ", &[(STATPTS, f.points_until_500), (COUNTER, f.points_until_501)]),
+                row(b"skl ", &[(NEWSKILLS, f.one)]),
+                row(b"bnk ", &[(GOLDBANK, f.bank)]),
+                row(b"exp ", &[(EXPERIENCE, f.experience)]),
+                row(b"sgn ", &[(SIGNED, f.one)]),
+                row(b"gea ", &[(GEARED, f.bank)]),
+                row(b"wid ", &[(WIDE, f.bank)]),
+                row(b"wsv ", &[(WIDE_SAVED, f.bank)]),
+            ]
+        });
+        let drink_with = |index: usize, stats: &[(u32, i32)], base: &[(u32, i32)]| {
+            let (mut seed, mut states, rules) = (Seed::from_words(1, 2), UnitStates::default(), StateRules::default());
+            let mut vitals = PlayerVitals::default();
+            let mut drinker = Drinker {
+                guid: 1,
+                class_id: 0,
+                stats: stats.iter().copied().collect(),
+                base_stats: base.iter().copied().collect(),
+                experience_cap: 10_000,
+                expansion: true,
+                seed: &mut seed,
+                vitals: &mut vitals,
+                frame: 100,
+                in_town: false,
+                trade_blocks_use: false,
+                states: &mut states,
+                state_rules: &rules,
+                merc: None,
+                blood_golem: None,
+                quest_record: &[],
+                other_scroll_bonus: 0,
+                town_portal: None,
+            };
+            let mut out = BeltUse::default();
+            let applied = apply_consumable_effects(&data, &data.tables.items[index], &mut drinker, false, &mut out).unwrap();
+            (applied, out.base_stat_adds, out.experience)
+        };
+        let drink = |index: usize, stats: &[(u32, i32)]| drink_with(index, stats, stats);
+        // Each slot reads the arbitrary counter stat. At 500 only the counter still moves.
+        assert_eq!(drink(0, &[(COUNTER, 0)]), (true, vec![(STATPTS, 1), (COUNTER, 1)], 0));
+        assert_eq!(drink(0, &[(COUNTER, 500)]), (true, vec![(COUNTER, 1)], 0));
+        assert_eq!(drink(0, &[(COUNTER, 501)]), (false, vec![], 0));
+        // Unspent skill points stop at the 8-bit save width.
+        assert_eq!(drink(1, &[(NEWSKILLS, 254)]), (true, vec![(NEWSKILLS, 1)], 0));
+        assert_eq!(drink(1, &[(NEWSKILLS, 255)]), (false, vec![], 0));
+        assert_eq!(drink(2, &[(GOLDBANK, 2_497_000)]), (true, vec![(GOLDBANK, 3000)], 0));
+        assert_eq!(drink(2, &[(GOLDBANK, 2_500_000)]), (false, vec![], 0));
+        assert_eq!(drink(3, &[(LEVEL, 10), (EXPERIENCE, 9_000)]), (true, vec![], 1000));
+        assert_eq!(drink(3, &[(LEVEL, 10), (EXPERIENCE, 10_000)]), (false, vec![], 0));
+        // A signed 8-bit saved stat stops at 127.
+        assert_eq!(drink(4, &[(SIGNED, 126)]), (true, vec![(SIGNED, 1)], 0));
+        assert_eq!(drink(4, &[(SIGNED, 127)]), (false, vec![], 0));
+        // `maxstat` bounds the full value and the 12-bit save field the base value; the tighter wins.
+        assert_eq!(drink_with(5, &[(GEARED, 100), (GEARED_MAX, 150)], &[(GEARED, 4090)]), (true, vec![(GEARED, 5)], 0));
+        assert_eq!(drink_with(5, &[(GEARED, 100), (GEARED_MAX, 150)], &[(GEARED, 90)]), (true, vec![(GEARED, 50)], 0));
+        assert_eq!(drink_with(5, &[(GEARED, 4100), (GEARED_MAX, 9000)], &[(GEARED, 4094)]), (true, vec![(GEARED, 1)], 0));
+        assert_eq!(drink_with(5, &[(GEARED, 4090), (GEARED_MAX, 9000)], &[(GEARED, 4095)]), (false, vec![], 0));
+        // A shift past the value width saturates instead of wrapping.
+        assert_eq!(drink(6, &[]), (true, vec![(WIDE, i32::MAX)], 0));
+        assert_eq!(drink(6, &[(WIDE, 7)]), (true, vec![(WIDE, i32::MAX - 7)], 0));
+        // An unsigned 32-bit saved stat stays a positive `i32`.
+        assert_eq!(drink(7, &[(WIDE_SAVED, i32::MAX - 3000)]), (true, vec![(WIDE_SAVED, 3000)], 0));
+        assert_eq!(drink(7, &[(WIDE_SAVED, i32::MAX)]), (false, vec![], 0));
+    }
+
+    #[test]
+    fn character_save_maxima_follow_the_signed_flag_and_the_base_stat_width() {
+        let cost = |csv_bits, flags| crate::item::tables::StatSave { csv_bits, flags, ..Default::default() };
+        let signed = 1 << 13;
+        assert_eq!(cost(8, 0).character_save_max(), 255);
+        assert_eq!(cost(8, signed).character_save_max(), 127);
+        assert_eq!(cost(1, signed).character_save_max(), 0);
+        assert_eq!(cost(32, signed).character_save_max(), i64::from(i32::MAX));
+        assert_eq!(cost(32, 0).character_save_max(), i64::from(i32::MAX));
+        assert_eq!(cost(31, 0).character_save_max(), i64::from(i32::MAX));
+    }
+
+    #[test]
+    fn value_shifts_saturate_at_the_stat_width() {
+        assert_eq!(scale_gain(3, 2), 12);
+        assert_eq!(scale_gain(1 << 20, 11), i32::MAX);
+        assert_eq!(scale_gain(1, 31), i32::MAX);
+        assert_eq!(scale_gain(i32::MAX, 40), i32::MAX);
+        assert_eq!(scale_gain(1, 255), i32::MAX);
+    }
+
+    #[test]
+    fn formulas_read_base_stats_modifiers_or_full_stats_by_mode() {
+        let (mut seed, mut states, rules) = (Seed::from_words(1, 2), UnitStates::default(), StateRules::default());
+        let mut vitals = PlayerVitals { max_mana: 40 << 8, ..PlayerVitals::default() };
+        let mut drinker = Drinker {
+            guid: 1,
+            class_id: 0,
+            stats: std::collections::BTreeMap::from([(0, 35)]),
+            base_stats: std::collections::BTreeMap::from([(0, 30)]),
+            experience_cap: 0,
+            expansion: true,
+            seed: &mut seed,
+            vitals: &mut vitals,
+            frame: 100,
+            in_town: false,
+            trade_blocks_use: false,
+            states: &mut states,
+            state_rules: &rules,
+            merc: None,
+            blood_golem: None,
+            quest_record: &[],
+            other_scroll_bonus: 0,
+            town_portal: None,
+        };
+        assert_eq!((drinker.stat_by_type(0, 1), drinker.stat_by_type(0, 2), drinker.stat_by_type(0, 0)), (30, 5, 35));
+        assert_eq!((drinker.stat_by_type(unit_stat::MAXMANA, 1), drinker.stat_by_type(unit_stat::MAXMANA, 0)), (40 << 8, 40 << 8));
     }
 
     /// Group zero leaves states intact. Other groups clear matching lists, including the requested

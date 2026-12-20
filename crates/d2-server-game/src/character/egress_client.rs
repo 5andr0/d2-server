@@ -31,7 +31,7 @@ const MAX_STAMINA: u32 = 11;
 const EXPERIENCE: u32 = 13;
 const GOLD: u32 = 14;
 /// Attribute messages 0x1D through 0x1F require stat IDs below 0xFF.
-const LAST_SENT_STAT: u32 = 0xFE;
+pub(crate) const LAST_SENT_STAT: u32 = 0xFE;
 
 pub(super) struct OwnerIdentity<'a> {
     pub(super) guid: u32,

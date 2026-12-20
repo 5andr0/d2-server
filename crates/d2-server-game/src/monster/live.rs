@@ -2548,8 +2548,20 @@ impl Area {
                 }
             }
         });
+        self.award_item_experience(game, &used);
         self.sync_players_in(game);
         used.status
+    }
+
+    /// Award experience from a used item, with any level-up, between the item's vitals syncs.
+    pub(crate) fn award_item_experience(&mut self, game: &mut Game, used: &crate::item::belt_use::AreaUse) {
+        if used.experience == 0 {
+            return;
+        }
+        self.sync_players_in(game);
+        let level = self.st.units[used.player as usize].stat(stat::LEVEL);
+        self.with_ctx(|ctx| ctx.player_update_experience(used.player, level, used.experience));
+        self.sync_players_out(game);
     }
 
     /// Use a stored item (0x20) with the player's town status and the world's portal handler.
@@ -2598,6 +2610,7 @@ impl Area {
                 ctx.set_event_kind(used.player, EVENT_REMOVE_STATE, at, 0, 0);
             }
         });
+        self.award_item_experience(game, &used);
         self.sync_players_in(game);
         Some((used.status, used.respec))
     }

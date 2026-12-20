@@ -123,6 +123,8 @@ pub struct LivePlayer {
     pub(crate) new_skills: i32,
     /// Saved stash gold.
     pub(crate) gold_bank: i32,
+    /// Other saved base stats past stash gold (`ItemStatCost` rows kept in the character save).
+    pub(crate) saved_stats: Vec<(u32, i32)>,
     /// Hotkeys and class skill count used to resolve item GUIDs for 0x7B after inventory loading.
     pub(crate) hotkeys: Option<(super::hotkeys::HotkeyImage, usize)>,
     /// Two little-endian introduction bitsets for this difficulty. The first tracks NPCs already
@@ -165,6 +167,17 @@ impl LivePlayer {
     pub fn loaded_quest_record(&self) -> &[u16; 48] {
         &self.quest_record
     }
+}
+
+/// Base stats past stash gold that the character save keeps (`Saved` with a `CSvBits` width),
+/// below the 9-bit stat list terminator.
+pub(crate) fn extra_saved_stats<'a>(
+    base: &'a BTreeMap<u32, i32>,
+    stat_save: &'a [crate::item::tables::StatSave],
+) -> impl Iterator<Item = (u32, i32)> + 'a {
+    base.range(STAT_GOLDBANK + 1..super::save_file::STAT_END)
+        .filter(|&(&id, _)| stat_save.get(id as usize).is_some_and(|cost| cost.character_saved()))
+        .map(|(&id, &value)| (id, value))
 }
 
 /// Present restored roots to the join callbacks in the same order used for live quest lookups.
@@ -2889,6 +2902,9 @@ impl LiveWorld {
             unit.set(STAT_STATPTS, player.stat_points);
             unit.set(STAT_NEWSKILLS, player.new_skills);
             unit.set(STAT_GOLDBANK, player.gold_bank);
+            for &(id, value) in &player.saved_stats {
+                unit.set(id, value);
+            }
             if let Some(list) = scroll_list {
                 unit.states.attach(list);
             }
@@ -4690,6 +4706,8 @@ impl LiveWorld {
             save.stats.push((STAT_STATPTS, base.get(&STAT_STATPTS).copied().unwrap_or(0)));
             save.stats.push((STAT_NEWSKILLS, base.get(&STAT_NEWSKILLS).copied().unwrap_or(0)));
             save.stats.push((STAT_GOLDBANK, base.get(&STAT_GOLDBANK).copied().unwrap_or(0)));
+            let stat_save = &self.area.st.loot.as_ref().expect("the live area has items").data.tables.stat_save;
+            save.stats.extend(extra_saved_stats(base, stat_save));
             if self.slots.get(index).and_then(Option::as_ref).is_some_and(|slot| slot.skills_dirty)
                 && let Some(tables) = self.npc.tables.as_ref()
             {
