@@ -1,6 +1,6 @@
 //! Build the indoor tile stage from DS1 maps, tile libraries and preset units.
 
-use std::{collections::HashMap, io, rc::Rc};
+use std::{collections::HashMap, io, rc::Rc, sync::Arc};
 
 use crate::data_source::DataSource;
 
@@ -38,7 +38,7 @@ pub struct MazeStageCache {
     pub(super) monsters: MonsterTables,
     warps: Vec<crate::preset_resources::act1_town::moor_border::room_tiles::WarpRow>,
     dt1_cache: Dt1Cache,
-    projects_cache: HashMap<(i32, u32), TileProjects>,
+    projects_cache: HashMap<(i32, u32), Arc<TileProjects>>,
     pub(super) ds1_cache: HashMap<String, Rc<Ds1File>>,
 }
 
@@ -119,19 +119,19 @@ pub fn maze_tile_stage_cached(
         let (grid_width, grid_height) = (size[0] + 1, size[1] + 1);
 
         let projects = match cache.projects_cache.get(&(level.level_type, room.dt1_mask)) {
-            Some(existing) => existing.clone(),
+            Some(existing) => Arc::clone(existing),
             None => {
-                let loaded = TileProjects::load_for_type(
+                let loaded = Arc::new(TileProjects::load_for_type(
                     level.level_type,
                     &level_type,
                     &cache.type_archive,
                     room.dt1_mask,
                     &mut cache.dt1_cache,
                     archives,
-                )?;
+                )?);
                 cache
                     .projects_cache
-                    .insert((level.level_type, room.dt1_mask), loaded.clone());
+                    .insert((level.level_type, room.dt1_mask), Arc::clone(&loaded));
                 loaded
             }
         };
