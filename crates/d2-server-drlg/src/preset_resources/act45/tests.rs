@@ -12,6 +12,9 @@ use super::{
 use crate::preset_resources::{
     DataSource,
     act1_town::moor_border::PrimaryBorder,
+    room_graph::{
+        DestinationLoader, LogicalLevel, LogicalRoom, RoomId, VisSlotResult, resolve_open_border_vis,
+    },
 };
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -251,4 +254,60 @@ fn river_of_flame_rooms_draw_their_seeds_after_the_block_file_selection() {
     let (_, rooms, _) = super::rof::generate_river_of_flame_stage(&mut archives, 22, 0).unwrap();
     let room = rooms.plan.rooms.iter().find(|room| room.origin == [1556, 1240]).expect("room 1556,1240");
     assert_eq!(room.initial_seed, 0x5afe_6d01);
+}
+
+struct SingleLevel(LogicalLevel);
+
+impl DestinationLoader for SingleLevel {
+    fn load_or_generate(&mut self, level_id: i32) -> std::io::Result<Option<&LogicalLevel>> {
+        Ok((level_id == self.0.id).then_some(&self.0))
+    }
+}
+
+/// Every River of Flame room carries the open-border visibility bit of the Chaos Sanctuary slot,
+/// and the open-border walk still links only a destination room next to the source room.
+#[test]
+#[ignore = "requires installed MPQs via D2_SERVER_TEST_DATA"]
+fn river_of_flame_rooms_carry_the_open_border_vis_bit_and_link_only_adjacent_rooms() {
+    let mut archives = installed();
+    let rows = read_level_defs(&mut archives).unwrap();
+    let (vis, warp) = super::level_def_vis_warp(&rows, super::RIVER_OF_FLAME).unwrap();
+    let slot = vis.iter().zip(warp).position(|(&v, w)| v == super::CHAOS_SANCTUARY && w == -1).expect("open border slot");
+    let bit = 0x10u32 << slot;
+    let (_, rooms, _) = super::rof::generate_river_of_flame_stage(&mut archives, 22, 0).unwrap();
+    let rooms = &rooms.plan.rooms;
+    assert!(rooms.len() > 1);
+    assert!(rooms.iter().all(|room| room.flags & bit != 0), "open-border bit {bit:#x} missing on a room");
+
+    let source = &rooms[0];
+    let source_room = LogicalRoom {
+        id: RoomId { level: super::RIVER_OF_FLAME, room: 0 },
+        origin: source.origin,
+        size: source.size,
+        flags: source.flags,
+    };
+    let near = LogicalRoom { id: RoomId { level: super::CHAOS_SANCTUARY, room: 0 }, origin: [source.origin[0], source.origin[1] - 8], size: [8, 8], flags: 0x10 };
+    let far = LogicalRoom { id: RoomId { level: super::CHAOS_SANCTUARY, room: 1 }, origin: [source.origin[0], source.origin[1] - 200], size: [8, 8], flags: 0x10 };
+    let mut destination_vis = [0; 8];
+    destination_vis[0] = super::RIVER_OF_FLAME;
+    let mut loader = SingleLevel(LogicalLevel { id: super::CHAOS_SANCTUARY, vis: destination_vis, rooms: vec![near, far] });
+    let resolved = resolve_open_border_vis(&source_room, &[], &vis, &warp, &mut loader).unwrap();
+    assert_eq!(resolved.near_rooms, vec![near.id]);
+    assert_eq!(
+        resolved.slots[slot],
+        VisSlotResult::ResolvedMatches { destination: super::CHAOS_SANCTUARY, reciprocal_slot: 0, appended: vec![near.id] }
+    );
+}
+
+/// Arreat Summit and Nihlathak's Temple have no open-border Vis slots, so the open-border flags
+/// added to every preset room leave their rooms unchanged.
+#[test]
+#[ignore = "requires installed MPQs via D2_SERVER_TEST_DATA"]
+fn act5_preset_levels_have_no_open_border_vis_slots() {
+    let mut archives = installed();
+    let rows = read_level_defs(&mut archives).unwrap();
+    for level in [super::ARREAT_SUMMIT, super::NIHILATHAKS_TEMPLE] {
+        let (vis, warp) = super::level_def_vis_warp(&rows, level).unwrap();
+        assert!(vis.iter().zip(warp).all(|(&v, w)| v == 0 || w != -1), "level {level:#x}: {vis:?} {warp:?}");
+    }
 }
