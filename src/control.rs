@@ -298,6 +298,7 @@ struct Job {
     session: Session,
     stop: StopHandle,
     debug: mpsc::Receiver<DebugJob>,
+    debug_commands: bool,
 }
 
 /// Run the control host until its end. Returns the process status.
@@ -518,6 +519,7 @@ fn handle(
                 session,
                 stop,
                 debug: debug_inbox,
+                debug_commands: control.debug_commands,
             };
             if jobs.send(job).is_err() {
                 shared.lock().take();
@@ -840,6 +842,7 @@ fn host_game(
         session,
         stop,
         debug,
+        debug_commands,
     } = job;
     let reporter = Reporter {
         id: id.clone(),
@@ -847,6 +850,7 @@ fn host_game(
         events,
         shared,
         debug: Mutex::new(debug),
+        debug_commands,
     };
     let ready = |listener: &TcpListener| {
         let addr = listener.local_addr()?;
@@ -908,6 +912,7 @@ struct Reporter<'a> {
     events: &'a Events,
     shared: &'a Shared,
     debug: Mutex<mpsc::Receiver<DebugJob>>,
+    debug_commands: bool,
 }
 
 impl Reporter<'_> {
@@ -1000,6 +1005,10 @@ impl SessionEvents for Reporter<'_> {
                 Err(message) => failure(job.id, "debug", message),
             });
         }
+    }
+
+    fn dev_chat_commands(&self) -> bool {
+        self.debug_commands
     }
 }
 
@@ -1159,6 +1168,7 @@ mod tests {
             events: &events,
             shared: &shared,
             debug: Mutex::new(mpsc::channel().1),
+            debug_commands: false,
         };
         for (class_id, expected) in [(6, "assassin"), (7, "warlock"), (8, "unknown")] {
             reporter.player_joined(&PlayerReport { seat: 0, name: b"Hero".to_vec(), class_id });

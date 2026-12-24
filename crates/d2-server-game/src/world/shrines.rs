@@ -313,7 +313,9 @@ pub(crate) fn apply_shrine_effect(
         ShrineHandler::HealthExchange => {
             let hp = area.st.units[player_unit as usize].stat(shrine_stat::HITPOINTS);
             let (dhp, dmana) = health_exchange_deltas(hp, row.arg0, row.arg1);
-            add_base_stat(area, player_unit, shrine_stat::HITPOINTS, dhp);
+            if !(dhp < 0 && area.st.units[player_unit as usize].god_mode) {
+                add_base_stat(area, player_unit, shrine_stat::HITPOINTS, dhp);
+            }
             add_base_stat(area, player_unit, shrine_stat::MANA, dmana);
         }
         ShrineHandler::ManaExchange => {
@@ -723,7 +725,10 @@ fn apply_storm_shrine(
     // Phase 1: HP drain of the found monsters and players not in a death mode.
     for victim in found {
         let u = &area.st.units[victim as usize];
-        if !(u.kind == UNIT_MONSTER || u.kind == UNIT_PLAYER) || check_for_mode_zero_death(u.kind, u.mode) {
+        if !(u.kind == UNIT_MONSTER || u.kind == UNIT_PLAYER)
+            || check_for_mode_zero_death(u.kind, u.mode)
+            || (u.kind == UNIT_PLAYER && u.god_mode)
+        {
             continue;
         }
         let hp = area.st.units[victim as usize].stat(shrine_stat::HITPOINTS);

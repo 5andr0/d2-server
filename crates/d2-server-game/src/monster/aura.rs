@@ -337,6 +337,9 @@ impl Ctx<'_> {
 
     /// The curse's skill sets the life threshold. Only a shortfall at payment forces one HP.
     fn pay_blood_mana(&mut self, unit: UnitId, cost: i32) -> bool {
+        if self.u(unit).kind == UNIT_PLAYER && self.u(unit).god_mode {
+            return true;
+        }
         let curse = self.u(unit).states.by_state(can_use::STATE_BLOOD_MANA);
         if self.u(unit).stat(stat::HITPOINTS) < cost {
             if let Some(index) = curse {

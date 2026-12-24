@@ -604,6 +604,35 @@ impl Ctx<'_> {
         }
     }
 
+    pub(crate) fn kill_hostile_level_monsters(&mut self, rooms: impl IntoIterator<Item = u32>, killer: UnitId) -> usize {
+        use crate::monster::tables::flag;
+        let mut killed = 0usize;
+        for room in rooms {
+            for (_, id) in self.st.room_monster_order(room, |_| true) {
+                let victim = id as UnitId;
+                if self.st.combat.summon.freed.contains(&victim)
+                    || super::combat::summon::check_for_mode_zero_death(self.st, victim)
+                {
+                    continue;
+                }
+                let class = &self.st.class_rules(victim).class;
+                if !class.flag(flag::KILLABLE) || class.flag(flag::NPC) {
+                    continue;
+                }
+                if alignment(self.st, victim) != 0 {
+                    continue;
+                }
+                if self.ai_owner(victim).is_some_and(|owner| self.u(owner).kind == UNIT_PLAYER) {
+                    continue;
+                }
+                self.um(victim).set(super::stat::HITPOINTS, 0);
+                self.kill_monster_by(victim, Some(killer), true);
+                killed += 1;
+            }
+        }
+        killed
+    }
+
     /// Resetting the arena unlinks each Ancient without freeing it or awarding a kill.
     /// The original room delivers the removal during its next update.
     pub(crate) fn reset_ancient(&mut self, guid: u32) {
