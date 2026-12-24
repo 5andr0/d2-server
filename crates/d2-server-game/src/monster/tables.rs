@@ -505,6 +505,11 @@ impl ExperienceTable {
         self.rows[0][self.class(class)] as i32
     }
 
+    /// Experience total at the class's last level, the most a player can hold.
+    pub(crate) fn max_experience(&self, class: i32) -> u32 {
+        self.line_level(class, self.max_level(class) - 1)
+    }
+
     /// Find the level reached at the given experience total.
     pub(crate) fn level_from_experience(&self, class: i32, experience: u32) -> i32 {
         let class = self.class(class);

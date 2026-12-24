@@ -870,6 +870,7 @@ impl Area {
                 ctx.set_event_kind(used.player, crate::monster::live::EVENT_REMOVE_STATE, at, 0, 0);
             }
         });
+        self.award_item_experience(game, &used);
         self.sync_players_in(game);
         used.status
     }

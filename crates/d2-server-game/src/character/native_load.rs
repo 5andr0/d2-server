@@ -21,8 +21,8 @@ use crate::{
 
 use super::{
     CharacterBootstrap, DEAD_STATUS, HARDCORE_STATUS, HotkeyImage, Hotkeys, LADDER_STATUS, NEW_CHARACTER_STATUS,
-    PLAYER_UNIT_TYPE, SavedStatSchema, SavedStats, admitted_stat,
-    egress_client::{OwnerIdentity, owner_client},
+    PLAYER_UNIT_TYPE, SavedStatSchema, SavedStats, admitted_saved_stats, admitted_stat,
+    egress_client::{LAST_SENT_STAT, OwnerIdentity, owner_client},
     experience_bin, levels,
     live_world::LivePlayer,
     native_items, read_excel,
@@ -133,13 +133,12 @@ impl NativeTables {
                 word.value.ok_or(code::BAD_STATS)? as u32,
             ));
         }
-        let stats = self.schema.project_words(words).map_err(|_| code::BAD_STATS)?;
+        let mut stats = self.schema.project_words(words).map_err(|_| code::BAD_STATS)?;
         let level = admitted_stat(&stats, save_file::STAT_LEVEL);
-        if !(1..=i32::from(self.level_cap)).contains(&level)
-            || stats.changed_entries().any(|stat| stat.layer == 0 && stat.id >= 0xff)
-        {
+        if !(1..=i32::from(self.level_cap)).contains(&level) {
             return Err(code::BAD_STATS);
         }
+        stats.untrack_past(LAST_SENT_STAT);
         Ok(stats)
     }
 }
@@ -444,6 +443,7 @@ impl NativeAdmission {
             stat_points: stat(4),
             new_skills: stat(5),
             gold_bank: checked_gold(stat(save_file::STAT_GOLD_BANK), save_file::STASH_GOLD_LIMIT),
+            saved_stats: admitted_saved_stats(&self.stats),
             hotkeys: Some((self.hotkeys(), self.bootstrap.skill_count())),
             spoken: intro(&head.intro.quest_intro[bank]),
             intro2: intro(&head.intro.npc_intro[bank]),
