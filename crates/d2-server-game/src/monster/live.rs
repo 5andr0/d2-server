@@ -1697,7 +1697,12 @@ pub(crate) fn path_target(st: &State, target: UnitId) -> PathTarget {
 /// Runs `f` on the unit's dynamic path with the area map and its target unit, then
 /// copies the position, direction and any replan refresh back to the unit.
 fn with_dynamic_path<R>(st: &mut State, unit: UnitId, f: impl FnOnce(&mut DynamicPath, &mut PathEnv<'_>) -> R) -> R {
-    let mut path = st.units[unit as usize].path.dynamic.take().expect("monster dynamic path");
+    try_with_dynamic_path(st, unit, f).expect("monster dynamic path")
+}
+
+/// [`with_dynamic_path`] for a unit whose dynamic path may have been released: `None` without one.
+fn try_with_dynamic_path<R>(st: &mut State, unit: UnitId, f: impl FnOnce(&mut DynamicPath, &mut PathEnv<'_>) -> R) -> Option<R> {
+    let mut path = st.units[unit as usize].path.dynamic.take()?;
     let target = path.target_unit.and_then(|t| {
         if t.kind != UnitKind::Object {
             return Some(path_target(st, t.id));
@@ -1742,7 +1747,7 @@ fn with_dynamic_path<R>(st: &mut State, unit: UnitId, f: impl FnOnce(&mut Dynami
         u.request_mode_update();
     }
     u.path.dynamic = Some(path);
-    result
+    Some(result)
 }
 
 impl Area {
@@ -5889,8 +5894,9 @@ impl Ctx<'_> {
     /// cell. Leave the saved destination and path points empty until movement starts.
     fn set_neutral_spawn_target(&mut self, unit: UnitId) {
         let u = self.um(unit);
-        let path = u.path.dynamic.as_mut().expect("monster dynamic path");
-        path.set_sp1(u.pos.0 as u16, u.pos.1 as u16);
+        if let Some(path) = u.path.dynamic.as_mut() {
+            path.set_sp1(u.pos.0 as u16, u.pos.1 as u16);
+        }
     }
 
     /// Restore base velocity, update animation speed and restart the current mode toward the target
@@ -6102,12 +6108,13 @@ impl Ctx<'_> {
             });
             let u = self.um(unit);
             u.target = target.filter(|t| t.kind != UnitKind::Object).map(|t| t.id);
-            let path = u.path.dynamic.as_mut().expect("monster dynamic path");
-            match target {
-                Some(target) => path.set_target(Some(target)),
-                None => path.set_sp1(change.x as u16, change.y as u16),
+            if let Some(path) = u.path.dynamic.as_mut() {
+                match target {
+                    Some(target) => path.set_target(Some(target)),
+                    None => path.set_sp1(change.x as u16, change.y as u16),
+                }
+                path.set_distance(0x14);
             }
-            path.set_distance(0x14);
             // Select the animation variant with both type fields left at zero.
             let class = &self.st.class_rules(unit).class;
             let initial = if has_anim_mode_sequence(class, change.mode) { PATH_TYPE_BEST } else { PATH_TYPE_NONE };
@@ -6161,8 +6168,9 @@ impl Ctx<'_> {
             let bonus = self.mon_player_form_anim(unit, actual).map_or(0, |form| form.frame_bonus);
             self.setup_anim_events(unit, bonus);
         }
-        if actual == GET_HIT {
-            let path = self.um(unit).path.dynamic.as_mut().expect("monster dynamic path");
+        if actual == GET_HIT
+            && let Some(path) = self.um(unit).path.dynamic.as_mut()
+        {
             path.set_path_type(0);
             path.overwrite_dist_and_max(0);
         }
@@ -6236,7 +6244,8 @@ impl Ctx<'_> {
     }
 
     /// Require hit recovery and knockback support. Outside Death, calculate a type-8 path with
-    /// distance parameter 5, or 10 for sand leapers.
+    /// distance parameter 5, or 10 for sand leapers; a monster without a dynamic path cannot be
+    /// knocked back.
     fn start_knockback(&mut self, unit: UnitId) -> i32 {
         let class = &self.st.class_rules(unit).class;
         if !class.mdt_flag(3) || !class.mdt_flag(0xd) {
@@ -6244,11 +6253,14 @@ impl Ctx<'_> {
         }
         if self.u(unit).mode != mode::DEATH {
             let distance = if class.base_id == SAND_LEAPER { 10 } else { 5 };
-            with_dynamic_path(&mut self.st, unit, |path, env| {
+            let calculated = try_with_dynamic_path(self.st, unit, |path, env| {
                 path.set_path_type(8);
                 path.set_dist(distance);
                 path.calculate_path(env, false);
             });
+            if calculated.is_none() {
+                return 0;
+            }
             self.change_anim_mode(unit, KNOCKBACK);
         }
         1
@@ -6309,7 +6321,7 @@ impl Ctx<'_> {
     /// following.
     fn get_path_count(&mut self, unit: UnitId, path_type: i32, steps: u8) {
         let u = self.um(unit);
-        let path = u.path.dynamic.as_mut().expect("monster dynamic path");
+        let Some(path) = u.path.dynamic.as_mut() else { return };
         path.overwrite_dist_and_max(steps);
         let current = (path.target_unit, path.target[0], path.target[1]);
         if current != u.path.last_target {
