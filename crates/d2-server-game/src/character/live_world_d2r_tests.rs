@@ -245,6 +245,22 @@ fn live_cache_identity_keeps_native_and_converted_worlds_separate() {
 }
 
 #[test]
+fn games_of_one_root_share_their_tables_and_other_roots_do_not() {
+    for native in native_roots() {
+        let converted = DataRoot::new(DataKind::D2r, &native.dir);
+        converted.share_reads();
+        let first = LiveData::shared(&native, true, 0).unwrap();
+        let second = LiveData::shared(&native, true, 2).unwrap();
+        assert!(Arc::ptr_eq(&first.loot, &second.loot));
+        let world = LiveWorld::create_game(Some(second), &native, true, 2, false, SEEDS[0]).unwrap();
+        assert!(Arc::ptr_eq(&world.area.st.loot.as_ref().unwrap().data, &first.loot));
+
+        let other = LiveData::shared(&converted, true, 0).unwrap();
+        assert!(!Arc::ptr_eq(&first.loot, &other.loot));
+    }
+}
+
+#[test]
 fn native_d2r_warlock_anya_rewards_match_the_installed_class_upgrades() {
     use crate::quest::{a5q3::class_rewards, code};
 
