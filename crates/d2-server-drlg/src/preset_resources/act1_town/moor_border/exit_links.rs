@@ -9,6 +9,7 @@ const PATH_POOL: usize = 900;
 const PATH_FLAG: u32 = 0x80;
 const PRESET_ANCHOR: u32 = 0x200;
 const TOWN_LEVEL: i32 = 1;
+const MONASTERY_GATE_LEVEL: i32 = 0x1a;
 
 /// World coordinates and exit type (4 means no exit).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,21 +111,29 @@ impl PrimaryBorder {
 
     fn build_exit_points(&self) -> io::Result<Vec<ExitPoint>> {
         let mut exits = Vec::new();
-        // Only an orth to the town (or 0x1a) contributes an orth exit.
-        for orth in self.placement.orths.iter().filter(|o| o.level == TOWN_LEVEL) {
+        // Orths to the town and to the Monastery Gate contribute an orth exit, in orth order.
+        for orth in &self.placement.orths {
             let [tx, ty] = orth.rect.origin;
-            let [dx, dy] = match orth.direction {
-                0 => [0x3b, 0x13],
-                1 => [0x1d, 0x23],
-                2 => [4, 0x16],
-                3 => [0x1d, 3],
-                _ => return Err(unsupported("unqualified Blood Moor orth direction")),
-            };
-            exits.push(ExitPoint {
-                x: tx + dx,
-                y: ty + dy,
-                kind: orth.direction,
-            });
+            if orth.level == TOWN_LEVEL {
+                let [dx, dy] = match orth.direction {
+                    0 => [0x3b, 0x13],
+                    1 => [0x1d, 0x23],
+                    2 => [4, 0x16],
+                    3 => [0x1d, 3],
+                    _ => return Err(unsupported("unqualified Blood Moor orth direction")),
+                };
+                exits.push(ExitPoint {
+                    x: tx + dx,
+                    y: ty + dy,
+                    kind: orth.direction,
+                });
+            } else if orth.level == MONASTERY_GATE_LEVEL {
+                exits.push(ExitPoint {
+                    x: tx + 27,
+                    y: ty + 13,
+                    kind: 1,
+                });
+            }
         }
         let [w, h] = self.grid_size();
         let [ox, oy] = self.origin();
