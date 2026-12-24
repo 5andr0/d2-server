@@ -2483,8 +2483,9 @@ impl LiveWorld {
         // A carried item too large for its item message: the client joins without its items
         // (the list stays as saved) and is disconnected after the join.
         let mut oversized_item = false;
+        let wearer = (!player.created).then(|| join_wearer(&client, player));
         if let Some(native) = &player.native_items {
-            item_messages = native.restore_player(loot, index, player.gold, guid)?;
+            item_messages = native.restore_worn(loot, index, player.gold, guid, wearer.as_ref())?;
             client.refresh_inventory = !loot.inventory(index).items.is_empty();
             items_live = true;
         } else if let Some((records, saved_list)) = &player.items {
@@ -2493,7 +2494,6 @@ impl LiveWorld {
             if player.created {
                 loot.keep_created_flags(index);
             }
-            let wearer = (!player.created).then(|| join_wearer(&client, player));
             let verified = loot.unported.len() == reported
                 && loot.prepare_restored_player(index, &mut restored, records, saved_list, self.area.st.ladder, wearer.as_ref());
             let messages = loot.updated_item_messages(index, guid);
