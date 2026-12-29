@@ -1243,7 +1243,8 @@ impl Ctx<'_> {
         let mut cells = Vec::new();
         for point in points {
             let args = missile_args(missile, skill_id, level, None, point);
-            if self.creating_missile(player, &args).is_some() {
+            if let Some(guid) = self.creating_missile(player, &args) {
+                self.create_missile_from_unit_frames(guid, point);
                 cells.push(point);
             }
         }
@@ -1936,5 +1937,199 @@ impl Ctx<'_> {
             stored.seed = flight.seed;
         }
         if hit { 1 } else { 3 }
+    }
+}
+
+#[cfg(test)]
+mod fire_blast_tests {
+    use super::*;
+    use crate::monster::live::{Area, TimerFamily};
+    use crate::monster::live_tests::kill_award_area;
+
+    const SKILL: i32 = 251;
+    const CASTER: UnitId = 0;
+    const MONSTER: UnitId = 2;
+    const AIR_MISSILE: usize = 1;
+    const LAND_MISSILE: usize = 2;
+    const AIR_VEL: i32 = 24;
+    const AIR_RANGE: i32 = 50;
+
+    fn expected_lob_frames(origin: (i32, i32), aim: (i32, i32), velocity: i32) -> i32 {
+        let distance = skill_sor::distance_to_xy(origin, aim).max(1) as u32;
+        let step = (velocity as u32) << 4;
+        let frames = if step != 0 { (distance << 16) / step } else { 0 };
+        (frames as i32).clamp(-0x8000, 0x7FFF)
+    }
+
+    fn area(native_d2r: bool, count: u8, spread: u8) -> Area {
+        let mut area = kill_award_area();
+        area.st.rules.native_d2r = native_d2r;
+        area.st.units[CASTER as usize].pos = (100, 100);
+        area.st.units[MONSTER as usize].pos = (100, 100);
+        let mut skills = vec![SkillRow::default(); SKILL as usize + 1];
+        let skill = &mut skills[SKILL as usize];
+        skill.srvdofunc = 43;
+        skill.srvmissile = [-1, AIR_MISSILE as i32, -1, -1];
+        skill.prgcalc = [1, 0, 0];
+        skill.aurarangecalc = 4;
+        let mut missiles = vec![MissileRow::default(); LAND_MISSILE + 1];
+        missiles[AIR_MISSILE] = MissileRow {
+            vel: AIR_VEL,
+            max_vel: AIR_VEL,
+            range: AIR_RANGE,
+            srv_hit_func: 36,
+            hit_sub_missile: [LAND_MISSILE as i32, -1, -1, -1],
+            size: 1,
+            ..Default::default()
+        };
+        missiles[LAND_MISSILE] = MissileRow {
+            vel: 0,
+            range: 20,
+            size: 1,
+            hit_sub_missile: [-1; 4],
+            ..Default::default()
+        };
+        let skill_code = vec![0, 7, count, 0, 7, spread, 0];
+        area.st.combat.rules = Some(CombatRules {
+            skills: skills.into(),
+            missiles: missiles.into(),
+            skill_code: skill_code.into(),
+            ..Default::default()
+        });
+        area
+    }
+
+    #[test]
+    fn single_point_lob_lands_and_spawns_hit_sub_missile_at_target() {
+        for native_d2r in [false, true] {
+            let mut area = area(native_d2r, 1, 0);
+            let target = (114, 100);
+            area.st.combat.sorc.cursor.insert(CASTER, target);
+
+            let ok = area.with_ctx(|ctx| ctx.ass_do(CASTER, SKILL, 1));
+            assert!(ok, "native_d2r={native_d2r}");
+            assert_eq!(area.st.combat.flights.len(), 1, "native_d2r={native_d2r}");
+
+            let (&air_guid, air) = area.st.combat.flights.iter().next().unwrap();
+            let want_frames = expected_lob_frames((100, 100), target, air.velocity);
+            assert_eq!(want_frames, 12, "native_d2r={native_d2r}");
+            assert_eq!((air.missile, air.total, air.remaining), (AIR_MISSILE, AIR_RANGE, want_frames), "native_d2r={native_d2r}");
+            assert!(area.st.combat.ass.log.iter().any(|e| matches!(
+                e,
+                AssEvent::Missiles { unit: CASTER, func: 43, missile, cells, .. }
+                    if *missile == AIR_MISSILE as i32 && cells == &[target]
+            )), "native_d2r={native_d2r}");
+
+            for step in 1..want_frames {
+                area.st.frame += 1;
+                area.dispatch_timer_families(area.st.frame as i32, &[TimerFamily::Missile]);
+                assert!(area.st.combat.flights.contains_key(&air_guid), "native_d2r={native_d2r} still flying on step {step}");
+                assert!(!area.st.combat.flights.values().any(|f| f.missile == LAND_MISSILE), "native_d2r={native_d2r} no early sub-missile on step {step}");
+            }
+
+            area.st.frame += 1;
+            area.dispatch_timer_families(area.st.frame as i32, &[TimerFamily::Missile]);
+            assert!(!area.st.combat.flights.contains_key(&air_guid), "native_d2r={native_d2r} expired on landing frame");
+            assert!(area.st.combat.events.contains(&MissileEvent::Retire {
+                frame: area.st.frame,
+                guid: air_guid,
+                cell: target,
+                why: Retire::Expired,
+            }), "native_d2r={native_d2r}: {:?}", area.st.combat.events);
+
+            let landed: Vec<_> = area.st.combat.flights.values().filter(|f| f.missile == LAND_MISSILE).collect();
+            assert_eq!(landed.len(), 1, "native_d2r={native_d2r}");
+            assert_eq!(cell(landed[0].fixed), target, "native_d2r={native_d2r}");
+        }
+    }
+
+    #[test]
+    fn multi_point_scatter_lobs_each_missile_to_its_scattered_point() {
+        let origin = (100, 100);
+        let cursor = (112, 104);
+        let (_, expected_points) = scatter_points(origin, cursor, 4, 4);
+        assert!(expected_points.len() >= 2);
+
+        let mut area = area(false, 4, 4);
+        area.st.combat.sorc.cursor.insert(CASTER, cursor);
+
+        let ok = area.with_ctx(|ctx| ctx.ass_do(CASTER, SKILL, 1));
+        assert!(ok);
+        assert_eq!(area.st.combat.flights.len(), expected_points.len());
+
+        let mut launched: Vec<_> = area.st.combat.flights.iter().map(|(&g, f)| (g, f.clone())).collect();
+        launched.sort_by_key(|&(g, _)| g);
+        let mut max_frames = 0;
+        for ((_, flight), &point) in launched.iter().zip(&expected_points) {
+            let want = expected_lob_frames(origin, point, flight.velocity);
+            assert!(want < AIR_RANGE, "expected lob frames {want} below table range {AIR_RANGE}");
+            assert_eq!((flight.missile, flight.total, flight.remaining, flight.sp1), (AIR_MISSILE, AIR_RANGE, want, point));
+            max_frames = max_frames.max(want);
+        }
+
+        for _ in 0..max_frames {
+            area.st.frame += 1;
+            area.dispatch_timer_families(area.st.frame as i32, &[TimerFamily::Missile]);
+        }
+
+        for &(guid, ref flight) in &launched {
+            assert!(!area.st.combat.flights.contains_key(&guid));
+            let retire_cell = area.st.combat.events.iter().find_map(|e| match *e {
+                MissileEvent::Retire { guid: g, cell: c, why: Retire::Expired, .. } if g == guid => Some(c),
+                _ => None,
+            }).expect("air missile expired");
+            let err = (retire_cell.0 - flight.sp1.0).abs().max((retire_cell.1 - flight.sp1.1).abs());
+            assert!(err <= 1, "air missile retired at {retire_cell:?}, expected near {:?}", flight.sp1);
+        }
+        let mut retire_cells: Vec<(i32, i32)> = launched.iter().map(|&(guid, _)| {
+            area.st.combat.events.iter().find_map(|e| match *e {
+                MissileEvent::Retire { guid: g, cell: c, why: Retire::Expired, .. } if g == guid => Some(c),
+                _ => None,
+            }).unwrap()
+        }).collect();
+        let mut sub_cells: Vec<(i32, i32)> = area.st.combat.flights.values()
+            .filter(|f| f.missile == LAND_MISSILE)
+            .map(|f| cell(f.fixed))
+            .collect();
+        retire_cells.sort();
+        sub_cells.sort();
+        assert_eq!(sub_cells, retire_cells);
+    }
+
+    #[test]
+    fn rejects_zero_target_coordinates_for_single_and_scatter() {
+        for (count, spread) in [(1, 0), (4, 4)] {
+            for bad in [(0, 0), (0, 105), (105, 0)] {
+                let mut area = area(false, count, spread);
+                area.st.combat.sorc.cursor.insert(CASTER, bad);
+                assert!(!area.with_ctx(|ctx| ctx.ass_do(CASTER, SKILL, 1)), "count={count} spread={spread} bad={bad:?}");
+                assert!(area.st.combat.flights.is_empty());
+                assert!(!area.st.combat.ass.log.iter().any(|e| matches!(e, AssEvent::Missiles { .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn monster_caster_uses_lob_frames_and_rejects_zero_target() {
+        let mut area = area(false, 1, 0);
+        area.st.units[MONSTER as usize].path.dynamic.as_mut().unwrap().target = [0, 0];
+        assert!(!area.with_ctx(|ctx| ctx.ass_do(MONSTER, SKILL, 1)));
+        assert!(area.st.combat.flights.is_empty());
+
+        let target = (114, 100);
+        area.st.units[MONSTER as usize].path.dynamic.as_mut().unwrap().target = [target.0 as u16, target.1 as u16];
+        assert!(area.with_ctx(|ctx| ctx.ass_do(MONSTER, SKILL, 1)));
+        let (&air_guid, air) = area.st.combat.flights.iter().next().unwrap();
+        let want_frames = expected_lob_frames((100, 100), target, air.velocity);
+        assert_eq!((air.owner, air.total, air.remaining), (MONSTER, AIR_RANGE, want_frames));
+
+        for _ in 0..want_frames {
+            area.st.frame += 1;
+            area.dispatch_timer_families(area.st.frame as i32, &[TimerFamily::Missile]);
+        }
+        assert!(!area.st.combat.flights.contains_key(&air_guid));
+        let landed: Vec<_> = area.st.combat.flights.values().filter(|f| f.missile == LAND_MISSILE).collect();
+        assert_eq!(landed.len(), 1);
+        assert_eq!(cell(landed[0].fixed), target);
     }
 }
