@@ -10,6 +10,7 @@ use super::ground::Loot;
 use super::pickable::{Pickable, check_if_pickable};
 use super::serialize::{self, action};
 use super::stack::DEFAULT_ITEM_SKILLS;
+use super::inventory_grid::Footprint;
 use super::tables::{ItemTables, item_type};
 use crate::monster::live::distance_between;
 use crate::path::CollisionMap;
@@ -194,13 +195,9 @@ pub(crate) fn grid_cells(tables: &ItemTables, inv: &Inventory, width: usize, hei
 pub(crate) fn page_cells(tables: &ItemTables, inv: &Inventory, page: u8, width: usize, height: usize) -> Vec<bool> {
     let mut cells = vec![false; width * height];
     for item in inv.items.iter().filter(|i| i.mode == mode::CONTAINER && i.page == page) {
-        let Some(row) = tables.item(item.class_id) else { continue };
-        for y in item.pos.1..item.pos.1 + i32::from(row.inv_height()) {
-            for x in item.pos.0..item.pos.0 + i32::from(row.inv_width()) {
-                if (0..width as i32).contains(&x) && (0..height as i32).contains(&y) {
-                    cells[y as usize * width + x as usize] = true;
-                }
-            }
+        let Some(size) = item_footprint(tables, item.class_id) else { continue };
+        for (x, y) in Footprint::new(item.pos, size).cells(width, height) {
+            cells[y * width + x] = true;
         }
     }
     cells

@@ -10,6 +10,48 @@ use crate::data_source::DataSource;
 
 const STRIDE: usize = 0xf0;
 
+/// The cells an item covers on a grid page. A client picks the position, so the edges are exact for every `i32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Footprint {
+    x: i64,
+    y: i64,
+    right: i64,
+    bottom: i64,
+}
+
+impl Footprint {
+    pub(crate) fn new((x, y): (i32, i32), (w, h): (i32, i32)) -> Self {
+        let (x, y) = (i64::from(x), i64::from(y));
+        Self { x, y, right: x + i64::from(w), bottom: y + i64::from(h) }
+    }
+
+    fn is_empty(self) -> bool {
+        self.right <= self.x || self.bottom <= self.y
+    }
+
+    /// Not empty and wholly inside a grid of `cols` by `rows` cells.
+    pub(crate) fn fits(self, (cols, rows): (u8, u8)) -> bool {
+        self.inside(Self::new((0, 0), (cols.into(), rows.into())))
+    }
+
+    /// Not empty and wholly inside `outer`.
+    fn inside(self, outer: Self) -> bool {
+        !self.is_empty() && self.x >= outer.x && self.y >= outer.y && self.right <= outer.right && self.bottom <= outer.bottom
+    }
+
+    /// The two footprints share at least one cell.
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        !self.is_empty() && !other.is_empty() && self.x < other.right && other.x < self.right && self.y < other.bottom && other.y < self.bottom
+    }
+
+    /// The covered cells that lie on a grid of `width` by `height` cells.
+    pub(crate) fn cells(self, width: usize, height: usize) -> impl Iterator<Item = (usize, usize)> {
+        let clip = |from: i64, to: i64, len: usize| from.clamp(0, len as i64) as usize..to.clamp(0, len as i64) as usize;
+        let columns = clip(self.x, self.right, width);
+        clip(self.y, self.bottom, height).flat_map(move |y| columns.clone().map(move |x| (x, y)))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Layout {
     #[default]
@@ -157,3 +199,22 @@ impl InventoryGrids {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod footprint_tests {
+    use super::Footprint;
+
+    const FAR_CELLS: [(i32, i32); 6] =
+        [(i32::MAX, 0), (0, i32::MAX), (i32::MAX, i32::MAX), (i32::MAX - 1, 0), (0, i32::MAX - 1), (i32::MAX - 1, i32::MAX - 1)];
+
+    #[test]
+    fn far_cells_never_fit_overlap_or_enumerate_grid_cells() {
+        let origin = Footprint::new((0, 0), (2, 2));
+        for at in FAR_CELLS {
+            let far = Footprint::new(at, (2, 2));
+            assert!(!far.fits((10, 4)), "{at:?}");
+            assert!(!far.overlaps(origin), "{at:?}");
+            assert_eq!(far.cells(10, 4).count(), 0, "{at:?}");
+        }
+    }
+}

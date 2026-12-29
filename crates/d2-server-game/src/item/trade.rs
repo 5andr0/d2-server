@@ -328,10 +328,9 @@ impl Loot {
     }
 
     /// Trade and class inventory grid records.
-    fn grid(&self, client: usize, page: u8) -> Option<(usize, usize)> {
+    fn grid(&self, client: usize, page: u8) -> Option<(u8, u8)> {
         let inventory = self.inventories.iter().find(|inv| inv.client == client)?;
-        let (w, h) = inventory.page_grid(&self.data.tables, inventory.class_id?, page)?;
-        Some((usize::from(w), usize::from(h)))
+        inventory.page_grid(&self.data.tables, inventory.class_id?, page)
     }
 
     /// Clone the offered item into the matching cell of the partner's grid 1. Delete the clone and
@@ -348,12 +347,12 @@ impl Loot {
         let mut clone = self.clone_item(&item);
         clone.mode = mode::CURSOR;
         clone.page = PAGE_TRADE_PARTNER;
-        let (w, h) = self.grid(partner, PAGE_TRADE_PARTNER)?;
+        let grid = self.grid(partner, PAGE_TRADE_PARTNER)?;
         let data = std::sync::Arc::clone(&self.data);
         let tables = &data.tables;
         let at = (item.pos.0.max(0), item.pos.1.max(0));
         let inventory = self.inventory(partner);
-        if !inventory.grid_fits(tables, (w, h), &clone, at) {
+        if !inventory.grid_fits(tables, grid, &clone, at) {
             return None;
         }
         clone.pos = at;
@@ -394,7 +393,7 @@ impl Loot {
         for (owner, receiver, fit) in [(a, b, false), (b, a, true)] {
             let data = std::sync::Arc::clone(&self.data);
             let tables = &data.tables;
-            let Some((w, h)) = self.grid(receiver, PAGE_INVENTORY) else {
+            let Some((w, h)) = self.grid(receiver, PAGE_INVENTORY).map(|(w, h)| (usize::from(w), usize::from(h))) else {
                 return Err(fit);
             };
             let mut cells = page_cells(tables, self.inventory(receiver), PAGE_INVENTORY, w, h);
@@ -432,7 +431,7 @@ impl Loot {
         for original in offer {
             let mut clone = self.clone_item(&original);
             self.inventory(dst).send_stackable_usage_packets();
-            let Some((w, h)) = self.grid(dst, PAGE_INVENTORY) else { return false };
+            let Some((w, h)) = self.grid(dst, PAGE_INVENTORY).map(|(w, h)| (usize::from(w), usize::from(h))) else { return false };
             let Some(row) = tables.item(clone.class_id) else { return false };
             let inventory = self.inventory(dst);
             let cells = page_cells(tables, inventory, PAGE_INVENTORY, w, h);
