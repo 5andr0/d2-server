@@ -292,8 +292,13 @@ impl Ctx<'_> {
         self.combat_rules()?.druid.active_form(self.u(unit)).cloned()
     }
 
-    /// Use the form's supported monster animation for the player mode or `fallback`.
+    /// Use the disguise class's or form's supported animation for the player mode, or `fallback`.
     pub(super) fn skill_mode_record(&mut self, unit: UnitId, player_mode: usize, fallback: AnimRecord) -> AnimRecord {
+        if let Some(class) = self.transform_player_class(unit) {
+            let wclass = self.st.combat.arms.get(&unit).map_or(0, |a| a.weapon_anim_class as usize);
+            let key = (class, player_mode, wclass);
+            return self.combat_rules().and_then(|r| r.monskill.player_forms.get(&key).cloned()).unwrap_or(fallback);
+        }
         let Some(form) = self.active_form(unit) else { return fallback };
         let Some((mode, record)) = form.modes.get(player_mode).cloned() else { return fallback };
         let frame = self.now();
@@ -1054,5 +1059,33 @@ impl Ctx<'_> {
             }
         }
         1
+    }
+}
+
+#[cfg(test)]
+mod disguise_tests {
+    use super::*;
+    use crate::monster::live_tests::kill_award_area;
+
+    #[test]
+    fn gfxtype_2_state_animates_the_player_as_its_gfxclass() {
+        let record = |frames| AnimRecord { frames, ..AnimRecord::default_record() };
+        let mut rules = CombatRules::default();
+        rules.monskill.transforms = vec![(97, 2, 1)];
+        rules.monskill.player_forms.insert((1, 7, 0), record(0x1100));
+        let mut area = kill_award_area();
+        area.st.rules.states.flags.resize(186, 0);
+        area.st.combat.rules = Some(rules);
+        area.with_ctx(|ctx| {
+            assert_eq!(ctx.skill_mode_record(0, 7, record(0x900)).frames, 0x900);
+            ctx.set_state(0, 97, true);
+            ctx.set_state(2, 97, true);
+            assert_eq!(ctx.transform_player_class(0), Some(1));
+            assert_eq!(ctx.skill_mode_record(0, 7, record(0x900)).frames, 0x1100);
+            assert_eq!(ctx.skill_mode_record(0, 10, record(0x900)).frames, 0x900, "no record for the mode");
+            assert!(ctx.active_form(0).is_none());
+            assert_eq!(ctx.mon_player_form(0), None, "monster query stays monster-only");
+            assert_eq!(ctx.mon_player_form(2), Some(1));
+        });
     }
 }

@@ -2288,7 +2288,7 @@ fn player_sync_keeps_passives_off_from_death_until_resurrection() {
     game.clients[0].class = 1;
     let mut area = Area::new(crate::monster::live_tests::fixture_rules(), &game, &[archer_spec()], &[]);
     let mut skills = vec![SkillRow::default(); 64];
-    skills[63] = SkillRow { charclass: 1, passivestate: 72, passivestat: [-1; 5], ..Default::default() };
+    skills[63] = SkillRow { charclass: 1, passivestate: 72, passivestat: [-1; 14], ..Default::default() };
     area.st.combat.rules = Some(CombatRules { skills: skills.into(), ..Default::default() });
     area.st.combat.skill_levels.insert(0, [(63, 1)].into());
     let mastery = |area: &Area| {

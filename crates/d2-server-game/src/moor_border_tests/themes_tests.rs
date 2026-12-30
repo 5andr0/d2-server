@@ -269,8 +269,8 @@ fn skilldesc_eval_desc_calc_value_passive_element_and_descmissile_codes() {
     // Skill code blob: three literal expressions returning 17, 23, 31 (opcode 7 = i8 literal, 0 = end).
     let skill_code: Vec<u8> = vec![7, 17, 0, 7, 23, 0, 7, 31, 0];
     let mut row = SkillRow::default();
-    row.passivestat = [0x156, 0x15A, 0x158, -1, -1]; // fire min, cold max, light min
-    row.passivecalc = [0, 3, 6, -1, -1];
+    row.passivestat = std::array::from_fn(|k| [0x156, 0x15A, 0x158].get(k).copied().unwrap_or(-1)); // fire min, cold max, light min
+    row.passivecalc = std::array::from_fn(|k| [0, 3, 6].get(k).copied().unwrap_or(-1));
     row.descmissile = [Some(11), Some(22), Some(33)];
 
     let rows = [row];

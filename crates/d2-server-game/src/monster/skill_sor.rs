@@ -601,7 +601,7 @@ impl Ctx<'_> {
 
     /// Apply passive stats and record the skill and level.
     pub(super) fn set_passive_stats(&mut self, unit: UnitId, index: usize, skill_id: i32, level: i32, row: &SkillRow) {
-        for k in 0..5 {
+        for k in 0..row.passivestat.len() {
             let id = row.passivestat[k];
             if id < 0 {
                 continue;
@@ -1709,5 +1709,68 @@ impl crate::monster::live::Area {
             ctx.st.combat.sorc.cast_sp1.insert(player);
             ctx.start_skill_hand(player, None, left, skill_id, &arms);
         });
+    }
+}
+
+#[cfg(test)]
+mod class_gate_tests {
+    use super::*;
+    use crate::monster::live_tests::kill_award_area;
+
+    #[test]
+    fn passive_slots_six_to_fourteen_load_and_apply() {
+        use crate::monster::live::combat::tables as ctables;
+        let records = |count: usize, stride: usize| {
+            let mut bytes = vec![0; 4 + count * stride];
+            bytes[..4].copy_from_slice(&(count as i32).to_le_bytes());
+            bytes
+        };
+        let classes = records(1, ctables::CHARSTATS_STRIDE);
+        let mut skills = records(1, ctables::SKILLS_STRIDE);
+        let mut ext = records(1, 0x90);
+        let missiles = records(1, ctables::MISSILES_STRIDE);
+        // Slot `k` grants stat `100 + k`; the calc offsets past the code table evaluate to zero until replaced.
+        for k in 0..5 {
+            skills[4 + 0x98 + 2 * k..][..2].copy_from_slice(&(100 + k as i16).to_le_bytes());
+        }
+        for k in 5..14 {
+            ext[4 + 0x48 + 2 * (k - 5)..][..2].copy_from_slice(&(100 + k as i16).to_le_bytes());
+            ext[4 + 0x5C + 4 * (k - 5)..][..4].copy_from_slice(&(k as i32).to_le_bytes());
+        }
+        let items = crate::item::tables::ItemTables::synthetic(vec![], vec![], vec![]);
+        let mut rules = CombatRules {
+            classes: ctables::class_levels(&classes, crate::player_classes::PlayerClasses::RotW).unwrap(),
+            skills: ctables::skill_rows(&skills, &items).unwrap().into(),
+            missiles: ctables::missile_rows(&missiles).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(rules.skills[0].passivestat[5..], [-1; 9]);
+        ctables::load_native_parameters(&mut rules, &classes, &skills, &ext, &missiles).unwrap();
+        let mut row = rules.skills[0];
+        assert_eq!(row.passivestat, std::array::from_fn(|k| 100 + k as i32));
+        assert_eq!(row.passivecalc[5..], std::array::from_fn::<i32, 9, _>(|k| k as i32 + 5));
+
+        let code = d2_tables::calc::compile(b"7", d2_tables::calc::CalcKind::Skills, &d2_tables::calc::MapResolver::default()).unwrap();
+        row.passivecalc = [0; 14];
+        let mut area = kill_award_area();
+        area.st.combat.rules = Some(CombatRules { skills: vec![row].into(), skill_code: code.into(), ..Default::default() });
+        area.st.units[0].states.attach(StatList::new(0, 0, 0, 10));
+        area.with_ctx(|ctx| ctx.set_passive_stats(0, 0, 0, 1, &row));
+        let list = &area.st.units[0].states.lists[0];
+        for k in 0..14 {
+            assert_eq!(list.base(100 + k), 7, "passive slot {}", k + 1);
+        }
+    }
+
+    #[test]
+    fn blaze_needs_the_trail_skill() {
+        let rules = crate::monster::states::StateRules { flags: vec![0; 256], ..Default::default() };
+        let mut area = kill_award_area();
+        area.st.units[0].states.set(&rules, STATE_BLAZE, true);
+        let trail = SkillRow { srvdofunc: 23, aurastate: STATE_BLAZE as i32, srvmissile: [0, 1, -1, -1], ..Default::default() };
+        for (row, blaze) in [(trail, true), (SkillRow { srvdofunc: 68, ..trail }, false)] {
+            area.st.combat.rules = Some(CombatRules { skills: vec![row].into(), ..Default::default() });
+            assert_eq!(area.with_ctx(|ctx| ctx.has_blaze(0)), blaze);
+        }
     }
 }

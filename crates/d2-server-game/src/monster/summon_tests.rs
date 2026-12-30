@@ -688,7 +688,7 @@ fn summon_life_bonuses_refresh_regeneration_before_the_refill() {
         let mut area = hell_leech_area();
         area.st.rules.class.damage_regen = 4;
         let mut row = SkillRow {
-            passivestat: [-1; 5], aurastat: [-1; 6], auraevent: [-1; 3], calc: [-1; 10], ..Default::default()
+            passivestat: [-1; 14], aurastat: [-1; 6], auraevent: [-1; 3], calc: [-1; 10], ..Default::default()
         };
         if flat {
             row.passivestat[0] = stat::MAXHP as i32;

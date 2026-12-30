@@ -1421,7 +1421,7 @@ impl Ctx<'_> {
                 list.set_stat(id as u32, list.base(id as u32).wrapping_add(value), 0);
             }
         }
-        for &id in &row.passivestat {
+        for &id in row.passivestat.iter().take(MAIN_PASSIVE_SLOTS) {
             if id >= 0 && id < stat_count {
                 let value = self.skill_calc_value(pet, row.passivecalc[1], skill_id, level);
                 list.set_stat(id as u32, list.base(id as u32).wrapping_add(value), 0);

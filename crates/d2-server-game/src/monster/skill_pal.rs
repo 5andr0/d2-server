@@ -663,7 +663,7 @@ impl Ctx<'_> {
                 && row.passivestate <= 0
             {
                 let count = self.st.rules.states.stats.len() as i32;
-                for i in 0..5 {
+                for i in 0..row.passivestat.len() {
                     let stat = row.passivestat[i];
                     let value = self.pal_calc(unit, row.passivecalc[i], skill_id, level);
                     if value != 0 && stat > 0 && stat < count {
@@ -1316,6 +1316,24 @@ mod class_gate_tests {
     use crate::monster::live_tests::kill_award_area;
 
     const STOCK: [(i32, i32, i32); 6] = [(96, 29, 64), (97, 0, 150), (106, 37, 13), (107, 31, 67), (111, 35, 2), (116, 32, 79)];
+
+    #[test]
+    fn holy_shield_comes_from_the_skill_table() {
+        use super::{STAT_MODIFIER_SKILL, STATE_HOLYSHIELD};
+        use crate::monster::states::{StatList, StateRules};
+        for (srvstfunc, shielded) in [(36, true), (30, false)] {
+            let mut area = kill_award_area();
+            let mut list = StatList::new(0, 0, 0, 10);
+            list.state = STATE_HOLYSHIELD;
+            list.set_stat(STAT_MODIFIER_SKILL, 1, 0);
+            let rules = StateRules { flags: vec![0; 256], ..Default::default() };
+            area.st.units[0].states.attach(list);
+            area.st.units[0].states.set(&rules, STATE_HOLYSHIELD, true);
+            let row = SkillRow { srvstfunc, aurastate: STATE_HOLYSHIELD as i32, ..Default::default() };
+            area.st.combat.rules = Some(CombatRules { skills: vec![SkillRow::default(), row].into(), ..Default::default() });
+            assert_eq!(area.with_ctx(|ctx| ctx.has_holy_shield(0)), shielded, "start function {srvstfunc}");
+        }
+    }
 
     #[test]
     fn stock_paladin_melee_ids_follow_native_d2r_flag() {

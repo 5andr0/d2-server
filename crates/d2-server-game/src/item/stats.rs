@@ -1108,6 +1108,66 @@ mod state_formula_tests {
     }
 
     #[test]
+    fn item_op2_covers_state_only_and_attribute_op_bases() {
+        // Item stats scaled by a state-only counter (into strength, vitality, or both attributes) and by strength itself.
+        const STRENGTH: usize = 0;
+        const DEXTERITY: usize = 2;
+        const VITALITY: usize = 3;
+        const DAMAGE_PERCENT: usize = 25;
+        const COUNTER_A: usize = 20;
+        const COUNTER_B: usize = 21;
+        const COUNTER_C: usize = 22;
+        let per: [(u32, usize, usize, i32); 5] = [
+            (26, COUNTER_A, STRENGTH, 1),
+            (27, COUNTER_B, VITALITY, 2),
+            (28, COUNTER_C, STRENGTH, 3),
+            (29, COUNTER_C, DEXTERITY, 4),
+            (30, STRENGTH, DAMAGE_PERCENT, 1),
+        ];
+        let mut tables = tables(RuntimeProfile::d2r34_classic_113c());
+        let mut rows = vec![vec![0u8; 0x144]; 32];
+        for row in &mut rows {
+            row[0x56..0x5E].fill(0xFF);
+        }
+        for (stat, base, target, _) in per {
+            rows[stat as usize][0x54] = 2;
+            rows[stat as usize][0x56..0x58].copy_from_slice(&(base as u16).to_le_bytes());
+            rows[stat as usize][0x58..0x5A].copy_from_slice(&(target as u16).to_le_bytes());
+        }
+        tables.stat_costs = build_stat_costs(&rows);
+        let mut charm = copy(&tables, 1, PAGE_INVENTORY, (0, 0), 0);
+        charm.stats.clear();
+        for (stat, _, _, rate) in per {
+            charm.stats.insert(stat, rate);
+        }
+        let data = crate::item::ground::LootData::new(tables);
+        let mut game = crate::egress::frame::Game::default();
+        let vitals = crate::egress::vitals::PlayerVitals { hitpoints: 100 << 8, max_life: 100 << 8, position: (100, 100), ..Default::default() };
+        game.clients.push(crate::egress::frame::Client { guid: 10, room: Some(1), unit: Some(vitals), ..Default::default() });
+        let spec = crate::monster::live::PlayerSpec {
+            client: 0, strength: 20, dexterity: 20, armor_class: 0, tohit: 0, tohit_factor: 5,
+            seed: (1, 2), vitality: 20, energy: 15, stats: &[],
+        };
+        let mut area = crate::monster::live::Area::new(crate::monster::live_tests::fixture_rules(), &game, &[spec], &[]);
+        let inventory = Inventory { items: vec![charm], ..Default::default() };
+        let mut list = crate::monster::states::StatList::new(0, 0, 0, 10);
+        for (stat, value) in [(COUNTER_A, 5), (COUNTER_B, 6), (COUNTER_C, 7), (STRENGTH, 10)] {
+            list.set_stat(stat as u32, value, 0);
+        }
+        area.st.units[0].states.attach(list);
+        for pass in 0..2 {
+            let (g, root) = equipment_graph(&data, &inventory, &area.st.units[0], true);
+            let bonuses = g.bonuses(&data.tables.stat_costs, root);
+            let at = |stat: usize| bonuses.get(&((stat as u32) << 16)).copied().unwrap_or(0);
+            let strength = 5 + 3 * 7;
+            assert_eq!([at(STRENGTH), at(VITALITY), at(DEXTERITY)], [strength, 2 * 6, 4 * 7], "pass {pass}");
+            assert_eq!(at(DAMAGE_PERCENT), 20 + strength + 10, "pass {pass}: base, equipment and state strength");
+            assert_eq!([COUNTER_A, COUNTER_B, COUNTER_C].map(at), [0; 3], "pass {pass}");
+            area.st.units[0].item_stats = bonuses;
+        }
+    }
+
+    #[test]
     fn item_op2_reads_derived_state_base_without_double_counting() {
         const VITALITY: usize = 3;
         const VIT_PCT: u32 = 25;

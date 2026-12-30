@@ -266,6 +266,18 @@ pub(crate) trait AiHost {
     }
     /// Whether a unit has the given state.
     fn unit_state(&self, unit: UnitId, state: u32) -> bool;
+    /// Whether the server function `srvdofunc` grants `state`.
+    fn state_granted_by(&self, _srvdofunc: i32, _state: u32) -> bool {
+        true
+    }
+    /// Whether no skill has taken over an engine-written state.
+    fn state_unclaimed(&self, _state: u32) -> bool {
+        true
+    }
+    /// The state of an attached rider.
+    fn attached_state(&self) -> Option<u32> {
+        Some(crate::monster::states::vanilla::ATTACHED)
+    }
     fn unit_type(&self, unit: UnitId) -> u32;
     fn unit_act(&self, unit: UnitId) -> u8;
     fn unit_mode(&self, unit: UnitId) -> u32;

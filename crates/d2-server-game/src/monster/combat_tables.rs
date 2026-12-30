@@ -8,7 +8,7 @@ use crate::monster::tables::{AnimData, AnimRecord};
 use crate::player_classes::PlayerClasses;
 use crate::preset_resources::table_records;
 
-use super::{Arms, ClassLevel, CombatRules, Equipped, MissileRow, SkillRow, WEAPON_CLASSES, WeaponProfile};
+use super::{Arms, ClassLevel, CombatRules, Equipped, MAIN_PASSIVE_SLOTS, MissileRow, SkillRow, WEAPON_CLASSES, WeaponProfile};
 
 pub(crate) const MISSILES_MEMBER: &str = r"data\global\excel\missiles.bin";
 pub(crate) const MISSILES_STRIDE: usize = 0x1A4;
@@ -239,8 +239,8 @@ pub(crate) fn skill_rows(skills: &[u8], tables: &ItemTables) -> io::Result<Vec<S
                 passivestate: i32::from(i16_at(r, 0x94)),
                 passiveitype: i32::from(i16_at(r, 0x96)),
                 stsound: i32::from(i16_at(r, 0xFC)),
-                passivestat: std::array::from_fn(|k| i32::from(i16_at(r, 0x98 + 2 * k))),
-                passivecalc: std::array::from_fn(|k| i32_at(r, 0xA4 + 4 * k)),
+                passivestat: std::array::from_fn(|k| if k < MAIN_PASSIVE_SLOTS { i32::from(i16_at(r, 0x98 + 2 * k)) } else { -1 }),
+                passivecalc: std::array::from_fn(|k| if k < MAIN_PASSIVE_SLOTS { i32_at(r, 0xA4 + 4 * k) } else { -1 }),
                 petmax: i32_at(r, 0xC0),
                 sumskill: std::array::from_fn(|k| i32::from(i16_at(r, 0xC4 + 2 * k))),
                 sumskcalc: std::array::from_fn(|k| i32_at(r, 0xD0 + 4 * k)),
@@ -379,6 +379,12 @@ pub(crate) fn load_native_parameters(
         }
         for (i, calc) in row.calc[4..].iter_mut().enumerate() {
             *calc = i32_at(ext, 0x30 + 4 * i);
+        }
+        for (i, stat) in row.passivestat[MAIN_PASSIVE_SLOTS..].iter_mut().enumerate() {
+            *stat = i32::from(i16_at(ext, 0x48 + 2 * i));
+        }
+        for (i, calc) in row.passivecalc[MAIN_PASSIVE_SLOTS..].iter_mut().enumerate() {
+            *calc = i32_at(ext, 0x5C + 4 * i);
         }
     }
     for (row, r) in rules.missiles.iter_mut().zip(missiles.chunks_exact(MISSILES_STRIDE)) {

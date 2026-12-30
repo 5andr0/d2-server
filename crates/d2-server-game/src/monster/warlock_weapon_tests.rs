@@ -67,7 +67,7 @@ fn synthetic() -> CombatRules {
     bane.auralencalc = constant(100);
     bane.calc[0] = constant(50);
     bane.aurastat = [-1; 6];
-    bane.passivestat = [-1; 5];
+    bane.passivestat = [-1; 14];
     // Only the explicit hex trigger can mark a target in this fixture.
     bane.auraevent = [15, -1, -1];
     bane.auraeventfunc[0] = 36;

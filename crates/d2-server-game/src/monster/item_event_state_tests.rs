@@ -96,16 +96,16 @@ fn area_with_frenzy() -> (Area, Game) {
         aurastate: STATE as i32 + 1,
         auralencalc: formula("30"),
         aurastat: [-1; 6],
-        passivestat: [-1; 5],
+        passivestat: [-1; 14],
         srvmissile: [-1; 4],
         ..SkillRow::default()
     };
     rows[PASSIVE as usize] = SkillRow {
-        passivestat: [HEAL_AFTER_KILL as i32, -1, -1, -1, -1],
-        passivecalc: [formula("3"), -1, -1, -1, -1],
+        passivestat: std::array::from_fn(|k| [HEAL_AFTER_KILL as i32, -1, -1, -1, -1].get(k).copied().unwrap_or(-1)),
+        passivecalc: std::array::from_fn(|k| [formula("3"), -1, -1, -1, -1].get(k).copied().unwrap_or(-1)),
         ..timed
     };
-    rows[LAPSED_PASSIVE as usize] = SkillRow { passivecalc: [formula("0"), -1, -1, -1, -1], ..rows[PASSIVE as usize] };
+    rows[LAPSED_PASSIVE as usize] = SkillRow { passivecalc: std::array::from_fn(|k| [formula("0"), -1, -1, -1, -1].get(k).copied().unwrap_or(-1)), ..rows[PASSIVE as usize] };
     rows[CONSUMING as usize] = timed;
     let consumed = compile(b"6", CalcKind::Skills, &resolver).unwrap();
     let mut rules = CombatRules { skills: rows.into(), skill_code: code.into(), ..CombatRules::default() };

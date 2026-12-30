@@ -98,7 +98,9 @@ pub(super) fn baal_spawn_minion<H: AiHost>(h: &mut H, m: &mut AiMonster) -> Opti
 fn mark_uber_minion<H: AiHost>(h: &mut H, minion: UnitId) {
     let flags = h.unit_flags(minion) | UNITFLAG_NOXP;
     h.set_unit_flags(minion, flags);
-    h.call(B::SetState, &[minion as i32, STATE_UBERMINION, 1]);
+    if h.state_unclaimed(STATE_UBERMINION as u32) {
+        h.call(B::SetState, &[minion as i32, STATE_UBERMINION, 1]);
+    }
 }
 
 /// Check the head of each of eight player lists. Each nearby living player on the boss's level

@@ -278,6 +278,10 @@ const NO_PARTY: u16 = 0xFFFF;
 const STATE_CONCENTRATE: u32 = 15;
 const STATE_CONCENTRATION: u32 = 42;
 const EVENT_DO_MISSILE_ATTACK: u8 = 8;
+/// `passivestat1..14`.
+pub(crate) const PASSIVE_SLOTS: usize = 14;
+/// Slots held by the main skills.bin record; the rest come from skills_ext.bin.
+pub(crate) const MAIN_PASSIVE_SLOTS: usize = 5;
 /// Carried gold limit per level.
 const GOLD_PER_LEVEL: i32 = 10000;
 /// Fixed stash gold limit.
@@ -456,8 +460,8 @@ pub(crate) struct SkillRow {
     /// `summon` and `pettype`.
     pub(crate) summon: i32,
     pub(crate) pettype: i32,
-    pub(crate) passivestat: [i32; 5],
-    pub(crate) passivecalc: [i32; 5],
+    pub(crate) passivestat: [i32; PASSIVE_SLOTS],
+    pub(crate) passivecalc: [i32; PASSIVE_SLOTS],
     pub(crate) petmax: i32,
     /// `sumskill[5]` (0xC4) and `sumskcalc[5]` (0xD0): the summon's skills and their level calcs.
     pub(crate) sumskill: [i32; 5],
@@ -5611,7 +5615,7 @@ mod weapon_event_tests {
             (hit::stat::PASSIVE_AVOID, STATE_AVOID),
             (hit::stat::PASSIVE_EVADE, STATE_EVADE),
         ] {
-            let passive = |state| SkillRow { passivestate: state, passivestat: [stat as i32, -1, -1, -1, -1], ..Default::default() };
+            let passive = |state| SkillRow { passivestate: state, passivestat: std::array::from_fn(|k| if k == 0 { stat as i32 } else { -1 }), ..Default::default() };
             for (rows, expected) in [
                 (vec![SkillRow::default()], None),
                 (vec![passive(vanilla)], Some(7)),

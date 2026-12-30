@@ -8,6 +8,33 @@ use d2_gs::unit_states::{SendWidth, StateMessage, StateStat};
 use crate::item::statlist::{StateOps, build_stat_costs};
 use crate::preset_resources::table_records;
 
+/// Retail state ids are vanilla only while the active skill table backs them; an empty table keeps them.
+pub(crate) mod vanilla {
+    use crate::monster::live::combat::SkillRow;
+
+    pub(crate) const ATTACHED: u32 = 143;
+    const SRV_DO_IMP_TELEPORT: i32 = 129;
+
+    /// A state the server function `srvdofunc` grants.
+    pub(crate) fn granted_by(skills: &[SkillRow], srvdofunc: i32, state: u32) -> bool {
+        skills.is_empty()
+            || skills.iter().any(|row| row.srvdofunc == srvdofunc && [row.aurastate, row.auratargetstate].contains(&(state as i32)))
+    }
+
+    /// A state only the engine writes, which no skill has taken over.
+    pub(crate) fn unclaimed(skills: &[SkillRow], state: u32) -> bool {
+        !skills.iter().any(|row| [row.aurastate, row.auratargetstate, row.passivestate].contains(&(state as i32)))
+    }
+
+    /// The rider state of the attach skill (do 129).
+    pub(crate) fn attached(skills: &[SkillRow]) -> Option<u32> {
+        if skills.is_empty() {
+            return Some(ATTACHED);
+        }
+        skills.iter().find(|row| row.srvdofunc == SRV_DO_IMP_TELEPORT && row.aurastate > 0).map(|row| row.aurastate as u32)
+    }
+}
+
 pub(crate) const STATES_MEMBER: &str = r"data\global\excel\states.bin";
 pub(crate) const ITEMSTATCOST_MEMBER: &str = r"data\global\excel\itemstatcost.bin";
 
@@ -651,5 +678,32 @@ mod tests {
         assert!(rules.flag(0, 2) && !rules.flag(0, 2 + 32), "no x86 count masking: bit 34 is not bit 2");
         assert!(!rules.flag(0, 40) && !rules.flag(0, 0x41) && !rules.flag(0, u32::MAX));
         assert!(!rules.flag(1, 0x21), "out-of-range state");
+    }
+}
+
+#[cfg(test)]
+mod vanilla_state_tests {
+    use super::vanilla::{ATTACHED, attached, granted_by, unclaimed};
+    use crate::monster::live::combat::SkillRow;
+
+    #[test]
+    fn retail_states_stay_vanilla_only_while_the_skill_table_backs_them() {
+        let aura = |srvdofunc, aurastate| SkillRow { srvdofunc, aurastate, auratargetstate: -1, passivestate: -1, ..Default::default() };
+        // SpiderLay, FingerMageSpider, fenris rage and Imp Teleport against a skill that reuses the id.
+        for (func, state) in [(23, 22), (101, 84), (137, 138), (129, 143)] {
+            assert!(granted_by(&[], func, state));
+            assert!(granted_by(&[aura(func, state as i32)], func, state), "state {state}");
+            assert!(!granted_by(&[aura(30, state as i32)], func, state), "state {state} repurposed");
+        }
+        let finger = SkillRow { auratargetstate: 84, ..aura(101, -1) };
+        assert!(granted_by(&[finger], 101, 84));
+        for state in [25, 184] {
+            assert!(unclaimed(&[], state) && unclaimed(&[aura(111, -1)], state));
+            assert!(!unclaimed(&[aura(68, state as i32)], state), "state {state}");
+            assert!(!unclaimed(&[SkillRow { auratargetstate: state as i32, ..aura(30, -1) }], state), "state {state}");
+        }
+        assert_eq!(attached(&[]), Some(ATTACHED));
+        assert_eq!(attached(&[aura(129, 143)]), Some(143));
+        assert_eq!(attached(&[aura(22, 143), aura(129, -1)]), None);
     }
 }

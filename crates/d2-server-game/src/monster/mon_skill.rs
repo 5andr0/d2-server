@@ -20,6 +20,8 @@ pub(crate) fn direction_octant(dir: u8) -> usize {
     ((usize::from(dir) & 0x3F) + 4) / 8 % 8
 }
 
+const STATE_SPIDERLAY: u32 = 22;
+const SRV_DO_SPIDER_LAY: i32 = 23;
 /// Diablo's prison skill has no sequence.
 const SKILL_DIAB_PRISON: i32 = 199;
 /// Skill execution flag on the AI copy.
@@ -722,6 +724,10 @@ impl Ctx<'_> {
         }
     }
 
+    fn has_spider_lay(&self, unit: UnitId) -> bool {
+        self.u(unit).state(STATE_SPIDERLAY) && crate::monster::states::vanilla::granted_by(self.skill_rows(), SRV_DO_SPIDER_LAY, STATE_SPIDERLAY)
+    }
+
     /// Apply walking trails before advancing movement.
     pub(crate) fn mon_walk_trails(&mut self, unit: UnitId) {
         const STATE_BLAZE: u32 = 13;
@@ -732,7 +738,7 @@ impl Ctx<'_> {
         if self.has_blaze(unit) && moved {
             self.blaze_path(unit, at);
         }
-        if self.u(unit).state(STATE_SPIDERLAY) && moved {
+        if self.has_spider_lay(unit) && moved {
             self.mon_spider_lay_trail(unit, new_direction, at);
         }
     }
@@ -1267,7 +1273,7 @@ impl Ctx<'_> {
             }
             pos
         } else {
-            self.u(unit).path.dynamic.as_ref().map_or((0, 0), |p| (i32::from(p.target[0]), i32::from(p.target[1])))
+            self.target_or_cursor(unit)
         };
         let mut args = skill_sor::missile_args(id, skill, level, Some(origin), aim);
         args.sub_loop = (sub_loop > 0).then_some(sub_loop);
@@ -2247,13 +2253,14 @@ impl Ctx<'_> {
 }
 
 impl Ctx<'_> {
+    pub(crate) fn mon_player_form(&self, unit: UnitId) -> Option<i32> {
+        (self.u(unit).kind == UNIT_MONSTER).then(|| self.transform_player_class(unit))?
+    }
+
     /// Use the first active transform state in table order that selects a monster or player form.
     /// Graphics type 2 selects a player class.
-    pub(crate) fn mon_player_form(&self, unit: UnitId) -> Option<i32> {
+    pub(crate) fn transform_player_class(&self, unit: UnitId) -> Option<i32> {
         let u = self.u(unit);
-        if u.kind != UNIT_MONSTER {
-            return None;
-        }
         let rules = &self.combat_rules()?.monskill;
         let &(_, gfxtype, class) = rules
             .transforms
@@ -2484,7 +2491,6 @@ impl Ctx<'_> {
 /// States for the Fetish aura, class changes and attachment.
 const STATE_FETISH_AURA: u32 = 25;
 const STATE_CHANGE_CLASS: u32 = 142;
-const STATE_ATTACHED: u32 = 143;
 /// Stat holding the new class on a class-change list.
 const STAT_SHORT_PARAM1: u32 = 355;
 /// Sand leapers follow a leap with a dash past the target.
@@ -3377,7 +3383,7 @@ impl Ctx<'_> {
             if !((0x8D..=0x91).contains(&class) || (0x18C..=0x190).contains(&class)) {
                 continue;
             }
-            if self.validate_attackable_target(unit, u) {
+            if crate::monster::states::vanilla::unclaimed(self.skill_rows(), STATE_FETISH_AURA) && self.validate_attackable_target(unit, u) {
                 self.set_state_with_curse(unit, u, skill, level, stat::ATTACKRATE, STATE_FETISH_AURA);
             }
         }
@@ -3479,7 +3485,9 @@ impl Ctx<'_> {
         if !self.parasite_and_host(unit, host) {
             return;
         }
-        self.set_state(unit, STATE_ATTACHED, true);
+        if let Some(state) = crate::monster::states::vanilla::attached(self.skill_rows()) {
+            self.set_state(unit, state, true);
+        }
         self.store_owner(unit, Some(host));
         self.store_owner(host, Some(unit));
         self.remove_kind_arg(unit, skill_druid::EVENT_ACTIVE_STATE, skill);
@@ -3494,7 +3502,9 @@ impl Ctx<'_> {
         if !self.parasite_and_host(unit, host) {
             return;
         }
-        self.set_state(unit, STATE_ATTACHED, false);
+        if let Some(state) = crate::monster::states::vanilla::attached(self.skill_rows()) {
+            self.set_state(unit, state, false);
+        }
         self.store_owner(unit, None);
         self.store_owner(host, None);
         if self.life_percentage(unit) < 10 {
@@ -3601,5 +3611,55 @@ impl Ctx<'_> {
             self.set_unit_overlay(m, overlay);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod directional_missile_aim_tests {
+    use super::*;
+    use crate::monster::live_tests::kill_award_area;
+
+    fn area() -> crate::monster::live::Area {
+        let mut area = kill_award_area();
+        let row = SkillRow { srvdofunc: 101, srvmissile: [-1, 0, -1, -1], calc: [-1; 10], delay: -1, global_delay: -1, ..Default::default() };
+        let missiles = vec![MissileRow { range: 20, vel: 16, ..Default::default() }];
+        area.st.combat.rules = Some(CombatRules { skills: vec![row; 8].into(), missiles: missiles.into(), ..Default::default() });
+        area
+    }
+
+    #[test]
+    fn player_ground_cast_aims_at_the_cursor_not_the_walk_point() {
+        for walk in [None, Some((-7, -7))] {
+            let mut area = area();
+            area.with_ctx(|ctx| {
+                let pos = ctx.u(0).pos;
+                let cursor = (pos.0 + 6, pos.1 + 2);
+                ctx.st.combat.sorc.cursor.insert(0, cursor);
+                let room = ctx.st.map.room_at(pos.0, pos.1);
+                let path = crate::path::DynamicPath::new_player(pos.0 as u16, pos.1 as u16, room, 2);
+                ctx.um(0).path.dynamic = Some(Box::new(path));
+                if let Some((dx, dy)) = walk {
+                    ctx.um(0).path.dynamic.as_mut().unwrap().target = [(pos.0 + dx) as u16, (pos.1 + dy) as u16];
+                }
+                ctx.um(0).target = None;
+                assert!(ctx.fire_directional_missile(0, 7, 1));
+                let aims: Vec<_> = ctx.st.combat.flights.values().map(|f| f.sp1).collect();
+                assert_eq!(aims, [cursor], "walk point {walk:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn monster_without_a_target_keeps_its_saved_path_aim() {
+        let mut area = area();
+        area.with_ctx(|ctx| {
+            let pos = ctx.u(2).pos;
+            let saved = (pos.0 - 5, pos.1 + 3);
+            ctx.um(2).target = None;
+            ctx.um(2).path.dynamic.as_mut().unwrap().target = [saved.0 as u16, saved.1 as u16];
+            ctx.st.combat.sorc.cursor.insert(2, (pos.0 + 9, pos.1));
+            assert!(ctx.fire_directional_missile(2, 7, 1));
+            assert_eq!(ctx.st.combat.flights.values().map(|f| f.sp1).collect::<Vec<_>>(), [saved]);
+        });
     }
 }

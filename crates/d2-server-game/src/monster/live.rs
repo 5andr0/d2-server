@@ -1422,6 +1422,14 @@ impl State {
         !self.ladder && !self.quests.as_ref().is_some_and(|quests| quests.open_host)
     }
 
+    /// The Valkyrie state counts only when the skill table has its summon (do 16).
+    fn has_valkyrie_state(&self, unit: UnitId) -> bool {
+        const SRV_DO_VALKYRIE: i32 = 16;
+        self.units[unit as usize].state(combat::summon::STATE_VALKYRIE)
+            && self.combat.rules.as_ref().map(|r| &r.skills).filter(|s| !s.is_empty())
+                .is_none_or(|skills| skills.iter().any(|row| row.srvdofunc == SRV_DO_VALKYRIE))
+    }
+
     /// Rescale current life, mana and stamina (and monster life regeneration) when attached
     /// state lists change a unit's effective vital maxima.
     pub(crate) fn reconcile_state_vitals(&mut self, unit: UnitId) {
@@ -3174,6 +3182,10 @@ impl Area {
                 // Stamina recovery follows the active animation, even while stationary.
                 vitals.mode = unit.vitals_mode();
                 vitals.god_mode = unit.god_mode;
+                let states = &self.st.rules.states;
+                let life = (0..states.flags.len() as u32).any(|s| unit.states.get(s) && states.flag(s, combat::poison::FLAG_LIFE));
+                vitals.suppressed_hpregen = if life { unit.base_stats().get(&stat::HPREGEN).copied().unwrap_or(0) } else { 0 };
+                vitals.prevent_heal = unit.states.get(combat::poison::STATE_PREVENTHEAL);
             }
         }
         self.sync_vitals_gold(game);
@@ -3832,12 +3844,13 @@ impl MonsterOutput<'_> {
             });
         let mut packets = if hidden { Vec::new() } else { self.assignment_packets(game, index, id) };
         packets.extend(self.update_packet(game, index, id));
+        let valkyrie = self.st.has_valkyrie_state(id as UnitId);
         let unit = &mut self.st.units[id];
         // These summons show their equipment to every viewer after the initial mode.
         const IRON_GOLEM: i32 = 291;
         const SHADOW_WARRIOR: i32 = 417;
         const SHADOW_MASTER: i32 = 418;
-        if (unit.state(combat::summon::STATE_VALKYRIE) || matches!(unit.class_id, IRON_GOLEM | SHADOW_WARRIOR | SHADOW_MASTER))
+        if (valkyrie || matches!(unit.class_id, IRON_GOLEM | SHADOW_WARRIOR | SHADOW_MASTER))
             && let Some(items) = self.st.combat.summon.equipment.get(&unit.id)
             && let Some(loot) = self.st.loot.as_ref()
         {
@@ -5813,6 +5826,11 @@ impl Ctx<'_> {
         true
     }
 
+    /// The installed skill rows, empty without a table.
+    pub(crate) fn skill_rows(&self) -> &[combat::SkillRow] {
+        self.st.combat.rules.as_ref().map_or(&[], |rules| &rules.skills)
+    }
+
     /// Whether `target` holds the Attract state named by the skill table.
     fn attracted(&self, target: UnitId) -> bool {
         const SRV_DO_ATTRACT: i32 = 59;
@@ -7623,6 +7641,15 @@ fn set_plain_ai_state(unit: &mut Unit, state: i32) {
 // ---- host traits ----
 
 impl AiHost for Ctx<'_> {
+    fn state_granted_by(&self, srvdofunc: i32, state: u32) -> bool {
+        states::vanilla::granted_by(self.skill_rows(), srvdofunc, state)
+    }
+    fn state_unclaimed(&self, state: u32) -> bool {
+        states::vanilla::unclaimed(self.skill_rows(), state)
+    }
+    fn attached_state(&self) -> Option<u32> {
+        states::vanilla::attached(self.skill_rows())
+    }
     fn frame(&self) -> u32 {
         self.st.frame
     }
@@ -8694,6 +8721,41 @@ mod state_derived_tests {
     }
 
     #[test]
+    fn the_valkyrie_state_needs_the_valkyrie_summon_skill() {
+        let mut area = area();
+        area.st.rules.states.flags.resize(256, 0);
+        let rules = area.st.rules.states.clone();
+        area.st.units[1].states.set(&rules, combat::summon::STATE_VALKYRIE, true);
+        let valkyrie = |area: &mut Area| area.st.has_valkyrie_state(1);
+        assert!(valkyrie(&mut area), "without a skill table the native state counts");
+        let mut with = |srvdofunc| {
+            let skills = vec![combat::SkillRow { srvdofunc, ..Default::default() }];
+            area.st.combat.rules = Some(combat::CombatRules { skills: skills.into(), ..Default::default() });
+            valkyrie(&mut area)
+        };
+        assert!(!with(66), "a repurposed state");
+        assert!(with(16));
+    }
+
+    #[test]
+    fn the_ai_host_reads_repurposed_states_from_the_skill_table() {
+        let mut area = area();
+        let queries = |area: &mut Area| {
+            area.with_ctx(|ctx| {
+                (
+                    AiHost::state_granted_by(ctx, 23, 22),
+                    AiHost::state_unclaimed(ctx, 184),
+                    AiHost::attached_state(ctx),
+                )
+            })
+        };
+        assert_eq!(queries(&mut area), (true, true, Some(143)));
+        let row = combat::SkillRow { srvdofunc: 30, auratargetstate: 184, aurastate: 22, ..Default::default() };
+        area.st.combat.rules = Some(combat::CombatRules { skills: vec![row].into(), ..Default::default() });
+        assert_eq!(queries(&mut area), (false, false, None));
+    }
+
+    #[test]
     fn cyclic_vital_ops_terminate_without_overflow() {
         const HP_FROM_MANA: u32 = 95;
         const MANA_FROM_HP: u32 = 96;
@@ -8717,5 +8779,28 @@ mod state_derived_tests {
         player.states.attach(list(&[(HP_FROM_MANA, 1), (MANA_FROM_HP, 1), (HP_SELF, 1)]));
         assert!(player.stat(MAXHP) > 100 << 8);
         assert!(player.stat(MAXMANA) > 50 << 8);
+    }
+}
+
+#[cfg(test)]
+mod player_regen_sync_tests {
+    use super::*;
+
+    #[test]
+    fn sync_carries_life_and_prevent_heal_states_to_player_vitals() {
+        let mut area = crate::monster::live_tests::kill_award_area();
+        area.st.rules.states.flags.resize(186, 0);
+        area.st.rules.states.flags[2] |= 1 << combat::poison::FLAG_LIFE;
+        let client = crate::egress::frame::Client { unit: Some(Default::default()), ..Default::default() };
+        let mut game = Game { clients: vec![client.clone(), client], ..Default::default() };
+        area.st.units[0].set(stat::HPREGEN, 30);
+        let vitals = |game: &Game| game.clients[0].unit.map(|v| (v.suppressed_hpregen, v.prevent_heal)).unwrap();
+        area.sync_players_out(&mut game);
+        assert_eq!(vitals(&game), (0, false));
+        let states = area.st.rules.states.clone();
+        area.st.units[0].states.set(&states, 2, true);
+        area.st.units[0].states.set(&states, combat::poison::STATE_PREVENTHEAL, true);
+        area.sync_players_out(&mut game);
+        assert_eq!(vitals(&game), (30, true));
     }
 }

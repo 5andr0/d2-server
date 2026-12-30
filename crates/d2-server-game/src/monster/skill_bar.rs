@@ -744,7 +744,7 @@ impl Ctx<'_> {
 
     /// Losing the last equipment grant stops the active player-owned skill before removal.
     pub(crate) fn stop_granted_skill(&mut self, unit: UnitId, skill: i32) {
-        if !self.st.rules.native_d2r || self.skill_row(skill).srvstopfunc != 1 {
+        if self.skill_row(skill).srvstopfunc != 1 {
             return;
         }
         let spin = self.bskill(unit, skill);
@@ -756,7 +756,7 @@ impl Ctx<'_> {
     /// A monster can select its next skill before leaving the old mode. Find
     /// the running spin by its movement flag even if the selection changed.
     pub(super) fn stop_monster_whirlwind(&mut self, unit: UnitId) {
-        if !self.st.rules.native_d2r || !self.st.combat.barb.moving.contains(&unit) {
+        if !self.st.combat.barb.moving.contains(&unit) {
             return;
         }
         let spin = self.st.combat.barb.skills.range((unit, i32::MIN)..=(unit, i32::MAX))
@@ -2249,3 +2249,165 @@ impl Ctx<'_> {
     }
 
 }
+<<<<<<< HEAD
+=======
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egress::frame::Game;
+    use crate::monster::live::Area;
+    use crate::monster::live_tests::fixture_rules;
+    use crate::ruleset::classic_113c::golden::Golden;
+    use crate::{DataProfile, GameRules, RuntimeProfile};
+
+    const WHIRLWIND_GOLDEN: &str = include_str!("../ruleset/classic_113c/golden/whirlwind.tsv");
+
+    /// `(native_spin, runs_added_skill)` of `row` in an empty area running `profile`.
+    fn gates(profile: RuntimeProfile, row: SkillRow) -> (bool, bool) {
+        let mut rules = fixture_rules();
+        rules.runtime_profile = profile;
+        let mut area = Area::new(rules, &Game::default(), &[], &[]);
+        area.with_ctx(|ctx| (ctx.native_spin(&row), ctx.runs_added_skill(&row)))
+    }
+
+    #[test]
+    fn spin_dispatch_follows_the_action_function_not_the_skill_id() {
+        let spin = SkillRow { native: true, srvdofunc: 76, ..Default::default() };
+        let other = SkillRow { native: true, srvdofunc: 168, ..Default::default() };
+        // Every srvdofunc 76 row is a native spin under D2R rules, whatever its skill id; no other action function is.
+        assert_eq!(gates(RuntimeProfile::d2r34_vanilla(), spin), (true, true));
+        assert_eq!(gates(RuntimeProfile::d2r34_vanilla(), other), (false, true));
+        // Classic 1.13c rules never take D2R's spin timing, so every spin row keeps the 1.13c table.
+        assert_eq!(gates(RuntimeProfile::d2r34_classic_113c(), spin), (false, true));
+        let legacy_rows = RuntimeProfile::new(DataProfile::Legacy114d, GameRules::Classic113cExtended);
+        assert_eq!(gates(legacy_rows, SkillRow { srvdofunc: 76, ..Default::default() }), (false, false));
+        assert_eq!(gates(RuntimeProfile::legacy_114d(), spin), (false, false));
+    }
+
+    #[test]
+    fn added_skills_need_d2r_data_and_a_d2r_row() {
+        let added = SkillRow { native: true, srvdofunc: 170, ..Default::default() };
+        assert!(gates(RuntimeProfile::d2r34_classic_113c(), added).1);
+        assert!(gates(RuntimeProfile::d2r34_vanilla(), added).1);
+        assert!(!gates(RuntimeProfile::d2r34_vanilla(), SkillRow { native: false, ..added }).1);
+        assert!(!gates(RuntimeProfile::legacy_114d(), added).1);
+    }
+
+    #[test]
+    fn interval_is_the_golden_delay_table_and_ten_unarmed() {
+        let golden = Golden::parse(WHIRLWIND_GOLDEN).unwrap();
+        let table: Vec<_> = golden.records().filter(|r| r["fn"] == 0).collect();
+        assert!(table.len() > 40);
+        for r in table {
+            assert_eq!(i64::from(whirlwind_interval(Some(r["a"] as i32))), r["out"], "frames {}", r["a"]);
+        }
+        assert_eq!(whirlwind_interval(None), 10);
+    }
+
+    fn frenzy_test_area(profile: RuntimeProfile, hp: i32) -> Area {
+        let mut area = crate::monster::live_tests::kill_award_area();
+        area.st.rules.runtime_profile = profile;
+        area.st.rules.class.flags2 |= 1 << crate::monster::tables::flag::IS_ATT;
+        area.st.rules.states.flags.resize(160, 0);
+        let mut skills = vec![SkillRow::default(); 8];
+        skills[7] = SkillRow {
+            flags: 0x400,
+            srvdofunc: 9,
+            aurastate: 50,
+            auralencalc: 0,
+            aurastat: [-1; 6],
+            srvmissile: [-1; 4],
+            calc: [-1; 10],
+            delay: -1,
+            global_delay: -1,
+            ..Default::default()
+        };
+        area.st.combat.rules = Some(CombatRules {
+            skills: skills.into(),
+            skill_code: vec![7, 150, 0].into(),
+            ..Default::default()
+        });
+        area.st.combat.set_player_skill(0, 7, 3);
+        area.st.units[0].set(cstat::MANA, 100 << 8);
+        area.st.units[0].set(cstat::MINDAMAGE, 20);
+        area.st.units[0].set(cstat::MAXDAMAGE, 20);
+        area.st.units[0].seed = Seed::from_words(0, 1);
+        area.st.units[2].pos = (101, 100);
+        area.st.units[2].set(stat::HITPOINTS, hp << 8);
+        area.st.units[2].set(stat::MAXHP, hp << 8);
+        area
+    }
+
+    #[test]
+    fn classic_113c_frenzy_applies_stack_on_one_shot_kill_and_does_not_double_apply() {
+        let mut one_shot = frenzy_test_area(RuntimeProfile::d2r34_classic_113c(), 1);
+        one_shot.with_ctx(|ctx| {
+            ctx.um(0).target = Some(2);
+            ctx.st.combat.seq_data.insert(0, 0);
+            assert!(ctx.bar_do(0, 7, 3));
+            assert!(ctx.u(0).state(50));
+            assert_eq!(ctx.u(0).stat(STAT_SKILL_FRENZY), 1);
+
+            ctx.free_unit(2);
+            ctx.st.combat.seq_data.insert(0, 1);
+            assert!(!ctx.bar_do(0, 7, 3));
+            assert!(ctx.u(0).state(50));
+            assert_eq!(ctx.u(0).stat(STAT_SKILL_FRENZY), 1);
+        });
+
+        let mut two_hits = frenzy_test_area(RuntimeProfile::d2r34_classic_113c(), 500);
+        two_hits.with_ctx(|ctx| {
+            ctx.um(0).target = Some(2);
+            ctx.st.combat.seq_data.insert(0, 0);
+            assert!(ctx.bar_do(0, 7, 3));
+            assert_eq!(ctx.u(0).stat(STAT_SKILL_FRENZY), 1);
+
+            ctx.um(0).seed = Seed::from_words(0, 1);
+            ctx.st.combat.seq_data.insert(0, 1);
+            assert!(ctx.bar_do(0, 7, 3));
+            assert_eq!(ctx.u(0).stat(STAT_SKILL_FRENZY), 2);
+        });
+
+        let mut legacy = frenzy_test_area(RuntimeProfile::legacy_114d(), 500);
+        legacy.with_ctx(|ctx| {
+            ctx.um(0).target = Some(2);
+            ctx.st.combat.seq_data.insert(0, 0);
+            assert!(ctx.bar_do(0, 7, 3));
+            assert!(!ctx.u(0).state(50));
+            ctx.free_unit(2);
+            ctx.st.combat.seq_data.insert(0, 1);
+            assert!(!ctx.bar_do(0, 7, 3));
+            assert!(!ctx.u(0).state(50));
+        });
+    }
+
+    #[test]
+    fn stop_func_1_cleans_up_a_spin_under_classic_rules() {
+        let spin = SkillRow { srvstopfunc: 1, aurastate: 50, ..Default::default() };
+        let legacy = RuntimeProfile::new(DataProfile::Legacy114d, GameRules::Classic113cExtended);
+        for profile in [RuntimeProfile::d2r34_classic_113c(), legacy] {
+            let mut area = crate::monster::live_tests::kill_award_area();
+            area.st.rules.runtime_profile = profile;
+            area.st.rules.states.flags.resize(186, 0);
+            area.st.combat.rules = Some(CombatRules { skills: vec![spin; 8].into(), ..Default::default() });
+            area.with_ctx(|ctx| {
+                ctx.ensure_player_path(0);
+                for monster in [false, true] {
+                    let unit = if monster { 2 } else { 0 };
+                    ctx.set_state(unit, 50, true);
+                    *ctx.bskill_mut(unit, 7) = BarbSkill { params: [0, 0, -1, 0], flags: sflag::MOVE };
+                    ctx.st.combat.barb.moving.insert(unit);
+                    if monster {
+                        ctx.stop_monster_whirlwind(unit);
+                    } else {
+                        ctx.stop_granted_skill(unit, 7);
+                    }
+                    assert_eq!(ctx.bskill(unit, 7).flags, 0, "{profile} unit {unit}");
+                    assert!(!ctx.u(unit).state(50), "{profile} unit {unit}");
+                }
+            });
+        }
+    }
+}
+>>>>>>> 117c959 (skills: fix P1 cursor aim, classic start/stop gates, state guards, calc modes, passive slots, morphs and regen)

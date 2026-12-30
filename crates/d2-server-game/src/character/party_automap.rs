@@ -652,7 +652,7 @@ mod tests {
         let mut row = combat::SkillRow {
             flags: 0x10,
             passivestate: 1,
-            passivestat: [stat::TOHIT as i32, -1, -1, -1, -1],
+            passivestat: std::array::from_fn(|k| [stat::TOHIT as i32].get(k).copied().unwrap_or(-1)),
             ..Default::default()
         };
         assert!(life_neutral_skill(&data, &row));

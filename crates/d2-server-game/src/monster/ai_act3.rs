@@ -55,6 +55,7 @@ pub(super) fn think<H: AiHost>(name: &str) -> Option<Think<H>> {
 }
 
 const STATE_SPIDERLAY: i32 = 22;
+const SRV_DO_SPIDER_LAY: i32 = 23;
 const UNITSTAT_HPREGEN: i32 = 74;
 /// Animation end event.
 const TIMER_ENDANIM: i32 = 1;
@@ -155,7 +156,8 @@ fn arach<H: AiHost>(h: &mut H, m: &mut AiMonster, p: &AiParam) {
         }
         if life < m.stats.aip(4, d) {
             m.ai.arg0 = 1;
-            if m.stats.skills[0] >= 0 && h.call(B::UnitGetUnitState, &[me, STATE_SPIDERLAY]) == 0 {
+            let laying = h.state_granted_by(SRV_DO_SPIDER_LAY, STATE_SPIDERLAY as u32) && h.call(B::UnitGetUnitState, &[me, STATE_SPIDERLAY]) != 0;
+            if m.stats.skills[0] >= 0 && !laying {
                 cast_slot(h, m, 0, None);
                 return;
             }

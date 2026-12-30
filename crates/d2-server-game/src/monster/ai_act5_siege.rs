@@ -37,7 +37,6 @@ pub(super) fn think<H: AiHost>(name: &str) -> Option<Think<H>> {
 }
 
 const STATE_BLOODLUST: u32 = 141;
-const STATE_ATTACHED: u32 = 143;
 /// MonStats rows the imps read (imp 1 to 4).
 const IMP_ROWS: [i32; 4] = [0x1EC, 0x1ED, 0x1EE, 0x1EF];
 /// The minion base id the overseer heals and buffs.
@@ -222,7 +221,7 @@ fn overseer<H: AiHost>(h: &mut H, m: &mut AiMonster, p: &AiParam) {
 fn special_mounting<H: AiHost>(h: &mut H, m: &mut AiMonster, p: &AiParam) {
     let d = h.difficulty();
     let owner = h.unit_owner(m.id);
-    let attached = h.unit_state(m.id, STATE_ATTACHED);
+    let attached = h.attached_state().is_some_and(|state| h.unit_state(m.id, state));
     let Some(owner) = owner.filter(|_| attached) else {
         attach_correct_ai_function(h, m, 0);
         plan_next_ai_move(h, m, 1);

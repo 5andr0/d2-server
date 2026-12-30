@@ -129,8 +129,8 @@ fn partial_sunder_respects_immunity_and_excludes_players_and_hirelings() {
 fn summon_formulas_select_owner_stats_once_including_the_last_slot() {
     let mut area = native_area();
     let row = SkillRow {
-        passivestat: [192, -1, -1, -1, -1],
-        passivecalc: [0, -1, -1, -1, -1],
+        passivestat: std::array::from_fn(|k| [192].get(k).copied().unwrap_or(-1)),
+        passivecalc: std::array::from_fn(|k| [0].get(k).copied().unwrap_or(-1)),
         ..Default::default()
     };
     let rules = area.st.combat.rules.as_mut().unwrap();

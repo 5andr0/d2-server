@@ -84,6 +84,10 @@ pub struct PlayerVitals {
     /// Whether the death check prevents regeneration.
     pub dead: bool,
     pub god_mode: bool,
+    /// The unit's base life regeneration while a states.txt `life` state is active, else 0.
+    pub suppressed_hpregen: i32,
+    /// Whether healing prevention stops positive life regeneration.
+    pub prevent_heal: bool,
 }
 
 /// Animation modes with distinct stamina recovery rules.
@@ -285,10 +289,11 @@ pub fn hp_percent128(unit: &PlayerVitals) -> u8 {
 /// Stage 0xAB when life on a scale of 128 differs from the last sent value by more than 4.
 /// Remove the health potion when life reaches its maximum.
 pub fn regen_hp(unit: &mut PlayerVitals) -> Option<StagedHealth> {
-    if unit.hpregen == 0 || (unit.god_mode && unit.hpregen < 0) {
+    let regen = unit.hpregen.wrapping_sub(unit.suppressed_hpregen);
+    if regen == 0 || (unit.prevent_heal && regen > 0) || (unit.god_mode && regen < 0) {
         return None;
     }
-    let mut hp = unit.hitpoints.wrapping_add(unit.hpregen);
+    let mut hp = unit.hitpoints.wrapping_add(regen);
     if hp > unit.max_life {
         hp = unit.max_life;
         // Removing the potion also removes its regeneration bonus and clears its state.
@@ -506,4 +511,34 @@ pub(super) fn periodic_stat_regen_with(unit: &mut PlayerVitals, recover: impl Fn
     let staged = regen_hp(unit);
     recover(unit);
     staged
+}
+
+#[cfg(test)]
+mod regen_hp_tests {
+    use super::*;
+
+    fn unit(hpregen: i32) -> PlayerVitals {
+        PlayerVitals { hitpoints: 100 << 8, max_life: 200 << 8, hpregen, ..Default::default() }
+    }
+
+    fn tick(mut unit: PlayerVitals) -> i32 {
+        regen_hp(&mut unit);
+        unit.hitpoints - (100 << 8)
+    }
+
+    #[test]
+    fn life_state_suppresses_only_the_base_regeneration() {
+        assert_eq!(tick(PlayerVitals { suppressed_hpregen: 30, ..unit(30) }), 0);
+        assert_eq!(tick(PlayerVitals { suppressed_hpregen: 30, ..unit(50) }), 20);
+        assert_eq!(tick(PlayerVitals { suppressed_hpregen: 30, ..unit(-50) }), -80);
+        assert_eq!(tick(PlayerVitals { suppressed_hpregen: 30, ..unit(0) }), -30);
+    }
+
+    #[test]
+    fn prevent_heal_stops_gains_and_keeps_drain() {
+        assert_eq!(tick(PlayerVitals { prevent_heal: true, ..unit(40) }), 0);
+        assert_eq!(tick(PlayerVitals { prevent_heal: true, ..unit(-40) }), -40);
+        assert_eq!(tick(PlayerVitals { prevent_heal: true, god_mode: true, ..unit(-40) }), 0);
+        assert_eq!(tick(unit(40)), 40);
+    }
 }

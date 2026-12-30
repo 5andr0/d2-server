@@ -29,15 +29,15 @@ fn fixture() -> Area {
         start
     };
     let blank = SkillRow {
-        srvmissile: [-1; 4], auraevent: [-1; 3], aurastat: [-1; 6], passivestat: [-1; 5],
+        srvmissile: [-1; 4], auraevent: [-1; 3], aurastat: [-1; 6], passivestat: [-1; 14],
         e_dmg_sym_per_calc: -1, ..SkillRow::default()
     };
     let mut rows = vec![blank; PURGE_EXPLOSION as usize + 1];
     let mastery = &mut rows[LEVITATE as usize];
     mastery.passivestate = 197;
     mastery.passiveitype = 12;
-    mastery.passivestat = [344, 203, 342, 343, -1];
-    mastery.passivecalc = [constant(3), constant(-4), constant(8), constant(12), -1];
+    mastery.passivestat = std::array::from_fn(|k| [344, 203, 342, 343, -1].get(k).copied().unwrap_or(-1));
+    mastery.passivecalc = std::array::from_fn(|k| [constant(3), constant(-4), constant(8), constant(12), -1].get(k).copied().unwrap_or(-1));
 
     for (skill, state, mark) in [(BANE, 198, 199), (SIPHON, 200, 201), (PURGE, 202, 217)] {
         let row = &mut rows[skill as usize];
@@ -58,7 +58,7 @@ fn fixture() -> Area {
     bane.passivecalc[0] = constant(4);
 
     let siphon = &mut rows[SIPHON as usize];
-    siphon.passivestat = [-1, -1, 86, -1, 138];
+    siphon.passivestat = std::array::from_fn(|k| [-1, -1, 86, -1, 138].get(k).copied().unwrap_or(-1));
     siphon.passivecalc[2] = constant(3);
     siphon.passivecalc[4] = constant(2);
 

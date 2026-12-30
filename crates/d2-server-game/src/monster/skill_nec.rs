@@ -22,7 +22,6 @@ const STATE_CORPSE_NODRAW: u32 = 104;
 const STATE_ALIGNMENT: u32 = 105;
 const UNITSTAT_ALIGNMENT: u32 = 172;
 const STATE_CORPSE_NOSELECT: u32 = 118;
-const STATE_ATTACHED: u32 = 143;
 const STAT_UNSENTPARAM1: u32 = 84;
 const STAT_VELOCITYPERCENT: u32 = 67;
 const STAT_ITEM_SLOW: u32 = 150;
@@ -185,7 +184,7 @@ impl Ctx<'_> {
         if u.kind != UNIT_MONSTER {
             return false;
         }
-        if self.st.class_rules(unit).class.base_id == 0x1EC && u.state(STATE_ATTACHED) {
+        if self.st.class_rules(unit).class.base_id == 0x1EC && crate::monster::states::vanilla::attached(self.skill_rows()).is_some_and(|state| u.state(state)) {
             return false;
         }
         if special > 0x13 || u.state(STATE_UNINTERRUPTABLE) || !self.class_can_switch_ai(unit) {
