@@ -219,7 +219,7 @@ impl MultiPeerApplication for Realm {
         bootstrap: &[ServerMessage],
         priming_at: Option<usize>,
         queue_load: &dyn Fn(&mut Client, &[ServerMessage], Option<usize>) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> Result<(), AdmitError> {
         assert_eq!(client.class, 7);
         queue_load(&mut client, bootstrap, priming_at)?;
         client.queue_packet(&event());

@@ -1023,7 +1023,7 @@ fn tour(root: &DataRoot, seed: u32, difficulty: u8, trace: &mut Trace) {
     };
     world.act_builds.in_loop = true;
     if let Err(error) = world.admit(peer, client, &player, &[], None, &|_, _, _| Ok(())) {
-        trace.push(&label, format!("not admitted: {error}"));
+        trace.push(&label, format!("not admitted: {error:?}"));
         return;
     }
     world.game.clients[0].connection_state = STATE_IN_GAME;

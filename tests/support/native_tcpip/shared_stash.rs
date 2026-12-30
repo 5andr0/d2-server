@@ -14,7 +14,7 @@ const PROFILE: d2r::Profile = d2r::Profile::new(95032, d2r::STASH_CAPABILITIES);
 const DEPOSIT: Action = Action::Gold { tab: Tab::Shared(0), amount: 17 };
 
 fn run_hosted(case: impl Fn(SocketAddr, &dyn SaveTables, d2r::Profile)) {
-    assert_eq!(PROFILE.capabilities, 0xdf);
+    assert_eq!(PROFILE.capabilities, 0x3df);
     for path in native_paths() {
         let (ordinary, native) = native_tables(&path);
         if ordinary.build != PROFILE.build {

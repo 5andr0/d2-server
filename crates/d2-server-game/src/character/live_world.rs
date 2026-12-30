@@ -28,7 +28,7 @@ use crate::{
         vitals,
         writers::EventMessage,
     },
-    multi_peer::{DISCONNECT_TIMED_OUT, LiveDeparture, Peer},
+    multi_peer::{AdmitError, DISCONNECT_TIMED_OUT, LiveDeparture, Peer},
     save_transfer::{SaveTransfer, UPLOAD_TOTAL_LIMIT},
 };
 use d2_gs::{d2gs::Position, d2gs_messages::{ClientMessage, ServerMessage, s2c}, skill_casts::CastPacket};
@@ -2509,15 +2509,17 @@ impl LiveWorld {
         bootstrap: &[ServerMessage],
         priming_at: Option<usize>,
         queue_load: &dyn Fn(&mut Client, &[ServerMessage], Option<usize>) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> Result<(), AdmitError> {
         if self.index(peer).is_some() {
-            return Err(io::Error::other("live world admitted a seat twice"));
+            return Err(io::Error::other("live world admitted a seat twice").into());
         }
         let index = self.game.clients.len();
         let guid = client.guid;
         if let Some(native) = &player.native_items {
-            native.preflight(&self.area, player, client.class)?;
+            native.preflight(&self.area, player, client.class).map_err(AdmitError::Rejected)?;
         }
+        // A failure of the save past this point is undone in one place, once the unit is placed.
+        let mut refused = None;
         // Create and link the player. The unit stays new through its first update frame.
         let created = self.rng.create_unit(UnitType::Player);
         client.new_unit = true;
@@ -2557,7 +2559,7 @@ impl LiveWorld {
         let mut oversized_item = false;
         let wearer = (!player.created).then(|| join_wearer(&client, player));
         if let Some(native) = &player.native_items {
-            item_messages = native.restore_worn(loot, index, player.gold, guid, wearer.as_ref())?;
+            item_messages = or_refuse(&mut refused, native.restore_worn(loot, index, player.gold, guid, wearer.as_ref()));
             client.refresh_inventory = !loot.inventory(index).items.is_empty();
             items_live = true;
         } else if let Some((records, saved_list)) = &player.items {
@@ -2612,9 +2614,16 @@ impl LiveWorld {
                 let body = self.area.loaded_body_guid(guid);
                 let _ = self.rng.link_player(body);
                 let loot = self.area.st.loot.as_mut().expect("the live area has items");
-                let direct = native.restore_corpse(loot, index, body)?;
-                self.announce_loaded_body(guid, body, &mut client, direct);
-                Some(body)
+                match native.restore_corpse(loot, index, body) {
+                    Ok(direct) => {
+                        self.announce_loaded_body(guid, body, &mut client, direct);
+                        Some(body)
+                    }
+                    Err(error) => {
+                        refused.get_or_insert(error);
+                        None
+                    }
+                }
             } else {
                 None
             };
@@ -2631,7 +2640,7 @@ impl LiveWorld {
         {
             let loot = self.area.st.loot.as_mut().expect("the live area has items");
             if let Some(native) = &player.native_items {
-                native.restore_merc(loot, index, *merc_guid)?;
+                or_refuse(&mut refused, native.restore_merc(loot, index, *merc_guid));
             } else if !player.hireling_items.is_empty() {
                 loot.restore_hireling_items(index, *merc_guid, &player.hireling_items, Some(self.area.st.ladder));
             }
@@ -2639,7 +2648,7 @@ impl LiveWorld {
         let loot = self.area.st.loot.as_mut().expect("the live area has items");
         // Retain the Iron Golem item GUID for placement. Only classic loads may discard a bad record.
         let golem = if let Some(native) = &player.native_items {
-            native.restore_golem(loot)?
+            or_refuse(&mut refused, native.restore_golem(loot))
         } else {
             player.golem.as_ref().filter(|_| player.expansion).and_then(|record| {
                 let guid = loot.restore_golem_item(record, (0, 0), Some(self.area.st.ladder));
@@ -2755,7 +2764,7 @@ impl LiveWorld {
             unit.position = (0, 0);
         }
         // Prime vitals before placing the unit.
-        queue_load(&mut client, load_rest, rest_priming_at)?;
+        or_refuse(&mut refused, queue_load(&mut client, load_rest, rest_priming_at));
         if let Some(unit) = client.unit.as_mut() {
             unit.position = (join_start[0] as u32, join_start[1] as u32);
         }
@@ -2951,10 +2960,12 @@ impl LiveWorld {
         if let Some(native) = &player.native_items
             && !native.pets_restored(&self.area, index)
         {
-            // Pet creation needs a placed owner. Undo the seat and refuse any partial save.
-            self.remove(peer);
-            self.departed.remove(&peer);
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "native pet placement failed"));
+            // Pet creation needs a placed owner.
+            refused.get_or_insert_with(|| io::Error::new(io::ErrorKind::InvalidData, "native pet placement failed"));
+        }
+        if let Some(error) = refused {
+            self.turn_away(peer);
+            return Err(AdmitError::Rejected(error));
         }
         // Restore unspent points before adding quest and level rewards.
         if let Some(unit) = self.area.st.units.iter_mut().find(|unit| unit.client == Some(index)) {
@@ -3342,6 +3353,12 @@ impl LiveWorld {
         {
             eprintln!("live world: departure event failed: {error:?}");
         }
+    }
+
+    /// Take out a player whose save was refused, without a snapshot of what was placed.
+    pub fn turn_away(&mut self, peer: Peer) {
+        self.forget(peer);
+        self.remove(peer);
     }
 
     /// Send 0x5C to remaining players and leave the unit removal for the next room update.
@@ -4832,6 +4849,14 @@ impl LiveWorld {
         }
         self.departed.remove(&peer);
     }
+}
+
+/// The value, or its default with the first failure kept in `refused`.
+fn or_refuse<T: Default>(refused: &mut Option<io::Error>, result: io::Result<T>) -> T {
+    result.unwrap_or_else(|error| {
+        refused.get_or_insert(error);
+        T::default()
+    })
 }
 
 #[path = "live_party.rs"]

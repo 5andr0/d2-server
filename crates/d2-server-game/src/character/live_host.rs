@@ -15,7 +15,7 @@ use std::{
 
 use crate::{
     data_source::{DataRoot, DataSource},
-    multi_peer::{AuthorizedPeer, LiveDeparture, MultiPeerApplication, PERIODIC_SAVE_FRAMES, Peer, PeerInput, PeerReply},
+    multi_peer::{AdmitError, AuthorizedPeer, LiveDeparture, MultiPeerApplication, PERIODIC_SAVE_FRAMES, Peer, PeerInput, PeerReply, QueueLoad},
     session::{Application, ApplicationLoad},
 };
 use d2_gs::d2gs_messages::{ServerMessage, s2c};
@@ -39,6 +39,31 @@ pub(crate) struct LiveCharacters {
 }
 
 impl LiveCharacters {
+    fn enter(
+        &mut self,
+        peer: Peer,
+        client: crate::egress::frame::Client,
+        bootstrap: &[ServerMessage],
+        priming_at: Option<usize>,
+        queue_load: QueueLoad<'_>,
+    ) -> Result<(), AdmitError> {
+        let seat = self.seat(peer)?;
+        let loaded = seat
+            .slot
+            .player
+            .as_ref()
+            .ok_or_else(|| io::Error::other("live world admitted an unloaded character"))?;
+        let player = seat.live_player(loaded.unit_id).map_err(AdmitError::Rejected)?;
+        if self.world.is_none() {
+            let mut world = LiveWorld::create_from(Some(self.data.clone()), &self.data_root, &player, self.forced_seed)?;
+            world.set_initial_frame(self.game_frame);
+            world.set_player_guid_counter(Arc::clone(&self.next_unit_id));
+            self.world = Some(world);
+        }
+        let world = self.world.as_mut().expect("created above");
+        world.admit(peer, client, &player, bootstrap, priming_at, queue_load)
+    }
+
     /// Open both saves for in-place persistence. Use `forced_seed` unless `FORCED_SEED_SENTINEL`
     /// selects the clock.
     pub(crate) fn open(
@@ -273,27 +298,14 @@ impl MultiPeerApplication for LiveCharacters {
         client: crate::egress::frame::Client,
         bootstrap: &[ServerMessage],
         priming_at: Option<usize>,
-        queue_load: &dyn Fn(
-            &mut crate::egress::frame::Client,
-            &[ServerMessage],
-            Option<usize>,
-        ) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let seat = self.seat(peer)?;
-        let loaded = seat
-            .slot
-            .player
-            .as_ref()
-            .ok_or_else(|| io::Error::other("live world admitted an unloaded character"))?;
-        let player = seat.live_player(loaded.unit_id)?;
-        if self.world.is_none() {
-            let mut world = LiveWorld::create_from(Some(self.data.clone()), &self.data_root, &player, self.forced_seed)?;
-            world.set_initial_frame(self.game_frame);
-            world.set_player_guid_counter(Arc::clone(&self.next_unit_id));
-            self.world = Some(world);
+        queue_load: QueueLoad<'_>,
+    ) -> Result<(), AdmitError> {
+        let entered = self.enter(peer, client, bootstrap, priming_at, queue_load);
+        if let Err(AdmitError::Rejected(_)) = &entered {
+            // The fixed seat stays, so its next connection must be able to load.
+            self.seat_mut(peer)?.take_player();
         }
-        let world = self.world.as_mut().expect("created above");
-        world.admit(peer, client, &player, bootstrap, priming_at, queue_load)
+        entered
     }
 
     fn live_remove(&mut self, peer: Peer, departure: LiveDeparture) {

@@ -277,9 +277,18 @@ impl Client {
     }
 
     fn connect_with_profile(label: &'static str, address: SocketAddr, profile: Option<d2r::Profile>) -> Self {
+        Self::connect_with_mods(label, address, profile, &[])
+    }
+
+    fn connect_with_mods(
+        label: &'static str,
+        address: SocketAddr,
+        profile: Option<d2r::Profile>,
+        mods: &[d2_gs::d2r_mods::ClientModEntry],
+    ) -> Self {
         let mut socket = Self::socket(address);
         if let Some(profile) = profile {
-            d2r::negotiate_client(&mut socket, profile).expect("native profile before the greeting");
+            d2r::negotiate_client_with_mods(&mut socket, profile, mods).expect("native profile before the greeting");
         }
         let native = profile.is_some();
         let writer = Arc::new(Mutex::new(socket.try_clone().unwrap()));

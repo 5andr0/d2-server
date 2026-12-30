@@ -35,7 +35,7 @@ impl MultiPeerApplication for OpenQueue {
         _: &[ServerMessage],
         _: Option<usize>,
         _: &dyn Fn(&mut Client, &[ServerMessage], Option<usize>) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> Result<(), AdmitError> {
         self.0 = client.queue;
         Ok(())
     }
