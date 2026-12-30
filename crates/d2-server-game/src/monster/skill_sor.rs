@@ -660,6 +660,14 @@ impl Ctx<'_> {
         true
     }
 
+    /// State 13 is Blaze only when a trail skill (do 23 with a second missile) grants it.
+    pub(super) fn has_blaze(&self, unit: UnitId) -> bool {
+        self.u(unit).state(STATE_BLAZE)
+            && self.combat_rules().map(|r| &r.skills).filter(|s| !s.is_empty()).is_none_or(|skills| {
+                skills.iter().any(|row| row.srvdofunc == 23 && row.srvmissile[1] >= 0 && row.aurastate == STATE_BLAZE as i32)
+            })
+    }
+
     /// Blaze checks movement before the step. The session has already moved the player, so use
     /// the previous step's flag and the current step's starting cell.
     pub(crate) fn walk_callback(&mut self, unit: UnitId, before: (i32, i32), after: (i32, i32), walking: bool) {
@@ -674,7 +682,7 @@ impl Ctx<'_> {
         }
         self.st.combat.sorc.walk_flag.insert(unit, (frame, moved));
         let flag = previous.is_some_and(|(f, m)| m && f.wrapping_add(1) == frame);
-        if flag && (walking || moved) && self.u(unit).state(missile_fns_state_blaze()) {
+        if flag && (walking || moved) && self.has_blaze(unit) {
             self.blaze_path(unit, before);
         }
     }
@@ -682,7 +690,7 @@ impl Ctx<'_> {
     /// Outside town, spawn the Blaze missile at the walker using the stored skill and a minimum
     /// level of one.
     pub(crate) fn blaze_path(&mut self, unit: UnitId, at: (i32, i32)) {
-        let Some(index) = self.u(unit).states.by_state(missile_fns_state_blaze()) else { return };
+        let Some(index) = self.u(unit).states.by_state(STATE_BLAZE) else { return };
         // Read the list's base value on layer zero.
         let list = &self.u(unit).states.lists[index];
         let base = |stat: u32| list.stats.iter().find(|(k, _)| *k == stat << 16).map_or(0, |(_, v)| *v);
@@ -1644,9 +1652,7 @@ impl Ctx<'_> {
 }
 
 /// Blaze state.
-fn missile_fns_state_blaze() -> u32 {
-    13
-}
+const STATE_BLAZE: u32 = 13;
 
 impl crate::monster::live::Area {
     /// Start the client's left skill at the supplied point.

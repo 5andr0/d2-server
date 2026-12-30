@@ -990,7 +990,7 @@ fn passive_reaction_encounter() -> (Game, Area) {
     area.st.units[0].class = 0;
     let mut skills = vec![combat::SkillRow::default(); 19];
     for (id, state) in [(13, combat::STATE_DODGE), (18, combat::STATE_AVOID)] {
-        skills[id] = combat::SkillRow { passivestate: state, passivestat: [-1; 5], ..Default::default() };
+        skills[id] = combat::SkillRow { passivestate: state, passivestat: [if id == 13 { 338 } else { 339 }, -1, -1, -1, -1], ..Default::default() };
     }
     area.st.combat.rules = Some(combat::CombatRules { skills: skills.into(), ..Default::default() });
     area.st.combat.skill_levels.insert(0, [(13, 1), (18, 1)].into());

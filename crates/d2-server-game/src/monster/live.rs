@@ -599,6 +599,7 @@ pub(crate) const EVENT_REMOVE_STATE: u8 = 12;
 const STATE_FREEZE: u32 = 1;
 const STATE_COLD: u32 = 11;
 const STATE_ATTRACT: u32 = 57;
+const ITEM_ARMOR_PERCENT: u32 = 16;
 const STATE_SHATTER: u32 = 107;
 const GET_HIT: u32 = 3;
 const BLOCK: u32 = 6;
@@ -823,10 +824,14 @@ pub(crate) struct Unit {
     pub(crate) flat_item_life: i32,
     pub(crate) flat_item_mana: i32,
     pub(crate) flat_item_stamina: i32,
+    /// Life and stamina per vitality and mana per energy (quarter points) of a player's class.
+    pub(crate) vital_rates: (u8, u8, u8),
+    /// Equipment flat bonuses of the stats that state percentages scale.
+    pub(crate) flat_item_ops: BTreeMap<u32, i32>,
     /// State-list vital contributions last reconciled with current life, mana and stamina:
     /// `[maxhp, item_maxhp_percent, maxmana, item_maxmana_percent, maxstamina,
-    /// skill_staminapercent, skill_passive_staminapercent]`.
-    applied_state_vitals: [i32; 7],
+    /// skill_staminapercent, skill_passive_staminapercent]`, then the derived maxima.
+    applied_state_vitals: [i32; 10],
     /// Keep the attached lists for weapon switches between equipment updates.
     pub(crate) weapon_graph: Option<Box<crate::item::statlist::Graph>>,
     /// The non-base `(states + item_stats)` bonus last written into `PlayerVitals`
@@ -957,7 +962,7 @@ impl Unit {
     }
 
     /// Current state-list values that affect maximum life, mana or stamina.
-    fn state_vitals(&self) -> [i32; 7] {
+    fn state_vitals(&self) -> [i32; 10] {
         [
             self.states.stat(stat::MAXHP),
             self.states.stat(stat::ITEM_MAXHP_PERCENT),
@@ -966,28 +971,120 @@ impl Unit {
             self.states.stat(combat::cstat::MAXSTAMINA),
             self.states.stat(stat::SKILL_STAMINAPERCENT),
             self.states.stat(stat::SKILL_PASSIVE_STAMINAPERCENT),
+            self.state_derived(stat::MAXHP, 0),
+            self.state_derived(combat::cstat::MAXMANA, 0),
+            self.state_derived(combat::cstat::MAXSTAMINA, 0),
         ]
+    }
+
+    /// What the `op` formulas of the state lists add to `id` beyond the lists' own values.
+    fn state_derived(&self, id: u32, depth: u8) -> i32 {
+        // The depth bound stops a cyclic table.
+        if depth >= 4 || self.states.lists.is_empty() || !matches!(self.kind, UNIT_PLAYER | UNIT_MONSTER) {
+            return 0;
+        }
+        let Some(ops) = self.states.ops.as_deref() else { return 0 };
+        let mut total = 0i32;
+        for link in ops.links(id) {
+            // Defense and damage read these percentages themselves.
+            if matches!(link.source, ITEM_ARMOR_PERCENT | combat::cstat::ITEM_MINDAMAGE_PERCENT | combat::cstat::ITEM_MAXDAMAGE_PERCENT) {
+                continue;
+            }
+            // `vital_max_with_state` already applies these percentages.
+            if matches!(
+                (id, link.source),
+                (stat::MAXHP, stat::ITEM_MAXHP_PERCENT)
+                    | (combat::cstat::MAXMANA, stat::ITEM_MAXMANA_PERCENT)
+                    | (combat::cstat::MAXSTAMINA, stat::SKILL_STAMINAPERCENT | stat::SKILL_PASSIVE_STAMINAPERCENT)
+            ) {
+                continue;
+            }
+            let source = self.states.stat(link.source).wrapping_add(self.state_derived(link.source, depth + 1));
+            match link.op {
+                1 | 11 => total = total.wrapping_add(self.state_percent(id, link.source, source)),
+                2..=5 => {
+                    if source == 0 || link.op_base == u16::MAX {
+                        continue;
+                    }
+                    let base = self.stat_at(u32::from(link.op_base), depth + 1) >> (u32::from(link.base_shift) & 31);
+                    if base <= 0 {
+                        continue;
+                    }
+                    let part = source.wrapping_mul(base) >> (u32::from(link.param) & 31);
+                    total = total.wrapping_add(if link.op % 2 == 0 {
+                        part
+                    } else {
+                        apply_percent(self.direct_stat(id), part, 100)
+                    });
+                }
+                8 | 9 => {
+                    if self.kind != UNIT_PLAYER {
+                        continue;
+                    }
+                    let (life, stamina, mana) = self.vital_rates;
+                    let per = match (link.op, id) {
+                        (8, _) => mana,
+                        (_, combat::cstat::MAXSTAMINA) => stamina,
+                        _ => life,
+                    };
+                    total = total.wrapping_add(source.wrapping_mul(i32::from(per)) << 6);
+                }
+                _ => {}
+            }
+        }
+        total
+    }
+
+    /// Base, combat and state-list values of `id`, plus equipment flat bonuses.
+    fn direct_stat(&self, id: u32) -> i32 {
+        let item = self.flat_item_ops.get(&id).copied().unwrap_or_else(|| self.item_stats.get(&(id << 16)).copied().unwrap_or(0));
+        self.stats
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(self.combat.get(&id).copied().unwrap_or(0))
+            .wrapping_add(self.states.stat(id))
+            .wrapping_add(item)
+    }
+
+    /// The state percentage of `source` over `id`, additive with the equipment percentage.
+    fn state_percent(&self, id: u32, source: u32, state_pct: i32) -> i32 {
+        let equipped = self.item_stats.get(&(source << 16)).copied().unwrap_or(0);
+        let state_flat = self.states.stat(id);
+        let extra = state_flat.wrapping_add(self.combat.get(&id).copied().unwrap_or(0));
+        if state_pct == 0 && (equipped == 0 || extra == 0) {
+            return 0;
+        }
+        let direct = self.direct_stat(id);
+        let mut equip_base = direct.wrapping_sub(extra);
+        // A formula base entered the item graph, so `item_stats` holds its equipment percentage.
+        if self.states.ops.as_deref().is_some_and(|ops| ops.is_formula_base(id)) {
+            equip_base = equip_base.wrapping_add(state_flat);
+        }
+        let percent = |value: i32, pct: i32| if value != 0 && pct != 0 { apply_percent(value, pct, 100) } else { 0 };
+        percent(direct, equipped.wrapping_add(state_pct)).wrapping_sub(percent(equip_base, equipped))
     }
 
     /// Evaluate `MAXHP`, `MAXMANA` or `MAXSTAMINA` using the supplied state-list vital values.
     /// Percentage bonuses from equipment and state lists combine additively over direct
     /// (base + flat item + state + combat) maxima, while subtracting the equipment-only
     /// percentage share already folded into `item_stats`.
-    fn vital_max_with_state(&self, maximum: u32, sv: [i32; 7]) -> i32 {
+    fn vital_max_with_state(&self, maximum: u32, sv: [i32; 10]) -> i32 {
         let base = self.stats.get(&maximum).copied().unwrap_or(0);
         let combat = self.combat.get(&maximum).copied().unwrap_or(0);
         let item = self.item_stats.get(&(maximum << 16)).copied().unwrap_or(0);
-        let (state_flat, flat_item, pcts): (i32, i32, &[(u32, i32)]) = match maximum {
-            stat::MAXHP => (sv[0], self.flat_item_life, &[(stat::ITEM_MAXHP_PERCENT, sv[1])]),
-            combat::cstat::MAXMANA => (sv[2], self.flat_item_mana, &[(stat::ITEM_MAXMANA_PERCENT, sv[3])]),
+        let (state_flat, derived, flat_item, pcts): (i32, i32, i32, &[(u32, i32)]) = match maximum {
+            stat::MAXHP => (sv[0], sv[7], self.flat_item_life, &[(stat::ITEM_MAXHP_PERCENT, sv[1])]),
+            combat::cstat::MAXMANA => (sv[2], sv[8], self.flat_item_mana, &[(stat::ITEM_MAXMANA_PERCENT, sv[3])]),
             combat::cstat::MAXSTAMINA => (
                 sv[4],
+                sv[9],
                 self.flat_item_stamina,
                 &[(stat::SKILL_STAMINAPERCENT, sv[5]), (stat::SKILL_PASSIVE_STAMINAPERCENT, sv[6])],
             ),
             _ => return base.wrapping_add(combat).wrapping_add(self.states.stat(maximum)).wrapping_add(item),
         };
-        let mut total = base.wrapping_add(combat).wrapping_add(state_flat).wrapping_add(item);
+        let mut total = base.wrapping_add(combat).wrapping_add(state_flat).wrapping_add(item).wrapping_add(derived);
         if !matches!(self.kind, UNIT_PLAYER | UNIT_MONSTER) {
             return total;
         }
@@ -1017,6 +1114,10 @@ impl Unit {
     }
 
     pub(crate) fn stat(&self, id: u32) -> i32 {
+        self.stat_at(id, 0)
+    }
+
+    fn stat_at(&self, id: u32, depth: u8) -> i32 {
         if matches!(id, stat::MAXHP | combat::cstat::MAXMANA | combat::cstat::MAXSTAMINA) {
             return self.vital_max_with_state(id, self.state_vitals());
         }
@@ -1030,6 +1131,7 @@ impl Unit {
             .wrapping_add(self.states.stat(id))
             // A layered id (`layer << 16 | stat`) reads the item-stat key `stat << 16 | layer`.
             .wrapping_add(self.item_stats.get(&(((id & 0xFFFF) << 16) | (id >> 16))).copied().unwrap_or(0))
+            .wrapping_add(self.state_derived(id, depth))
     }
 
     pub(crate) fn set(&mut self, id: u32, value: i32) {
@@ -4524,6 +4626,7 @@ fn push_monster_with_region(
     let id = st.units.len() as UnitId;
     let rules = pick_rules(&st.rules, &st.classes, spawn.class.unwrap_or(st.rules.class.id));
     let mut unit = blank_unit(id, UNIT_MONSTER, spawn.guid, rules.class.id, Seed::from_words(spawn.seed.0, spawn.seed.1));
+    unit.states.bind(&rules.states);
     unit.pos = (spawn.x, spawn.y);
     unit.room = Some(spawn.room);
     unit.summoner = in_room && rules.class.flag(flag::NEVER_COUNT);
@@ -4586,6 +4689,7 @@ fn push_player(st: &mut State, game: &Game, spec: &PlayerSpec) -> UnitId {
     // A saved body can be placed before the first frame sync copies client names.
     st.combat.names.insert(id, client.char_name.clone());
     unit.client = Some(spec.client);
+    unit.states.bind(&st.rules.states);
     if st.rules.native_d2r {
         // The spawn room's assignments can precede the player and its equipment.
         st.monster_views.entry(spec.client).or_default().player = Some(id);
@@ -4692,7 +4796,9 @@ fn blank_unit(id: UnitId, kind: u32, guid: u32, class_id: i32, seed: Seed) -> Un
         flat_item_life: 0,
         flat_item_mana: 0,
         flat_item_stamina: 0,
-        applied_state_vitals: [0; 7],
+        applied_state_vitals: [0; 10],
+        vital_rates: (0, 0, 0),
+        flat_item_ops: BTreeMap::new(),
         weapon_graph: None,
         synced_max_bonus: [0; 3],
         synced_hpregen: 0,
@@ -5648,6 +5754,18 @@ impl Ctx<'_> {
         true
     }
 
+    /// Whether `target` holds the Attract state named by the skill table.
+    fn attracted(&self, target: UnitId) -> bool {
+        const SRV_DO_ATTRACT: i32 = 59;
+        let unit = self.u(target);
+        match self.st.combat.rules.as_ref().filter(|r| !r.skills.is_empty()) {
+            Some(rules) => rules.skills.iter().any(|s| {
+                s.srvdofunc == SRV_DO_ATTRACT && u32::try_from(s.auratargetstate).is_ok_and(|state| state > 0 && unit.state(state))
+            }),
+            None => unit.state(STATE_ATTRACT),
+        }
+    }
+
     /// Detach the list, recalculate stats and free it.
     fn remove_stat_list(&mut self, unit: UnitId, index: usize) {
         let list = self.um(unit).states.lists.remove(index);
@@ -6589,6 +6707,8 @@ impl Ctx<'_> {
         let mut damage = self.u(attacker).combat_queue[index].damage.clone();
         let range = if self.u(attacker).kind == UNIT_MONSTER { 3 } else { 1 };
         if HitHost::in_melee_range(self, attacker, victim, range) {
+            // Swing events require the melee flag on misses too.
+            damage.hit_flags |= 0x20;
             if damage.result_flags & 1 != 0 {
                 let kind = self.u(attacker).kind;
                 if (kind == UNIT_MONSTER && self.u(attacker).mode == mode::DEATH)
@@ -6596,7 +6716,6 @@ impl Ctx<'_> {
                 {
                     return landed;
                 }
-                damage.hit_flags = 0x20;
                 self.apply_damage_to_unit(attacker, victim, &mut damage, false);
                 if !self.u(victim).god_mode {
                     if damage.overlay > 0 {
@@ -7910,7 +8029,7 @@ impl Ctx<'_> {
             if resistance != 0 {
                 duration -= apply_percent(duration, resistance, 100);
             }
-            if self.u(target).state(STATE_ATTRACT) {
+            if self.attracted(target) {
                 return None;
             }
         }
@@ -8155,6 +8274,9 @@ impl DefenseHost for Ctx<'_> {
     fn unit_state(&self, unit: UnitId, state: u32) -> bool {
         self.u(unit).state(state)
     }
+    fn sanctuary_state(&self) -> Option<u32> {
+        self.st.combat.rules.as_ref().map_or(Some(defense::STATE_SANCTUARY), |r| defense::sanctuary_state_from_skills(&r.skills))
+    }
     fn is_plain_monster(&self, unit: UnitId) -> bool {
         self.u(unit).kind == UNIT_MONSTER && self.merc_type_of(unit) == 0
     }
@@ -8218,6 +8340,9 @@ impl DefenseHost for ObjectDamageHost<'_, '_> {
     }
     fn unit_state(&self, unit: UnitId, state: u32) -> bool {
         unit != u32::MAX && self.ctx.u(unit).state(state)
+    }
+    fn sanctuary_state(&self) -> Option<u32> {
+        self.ctx.st.combat.rules.as_ref().map_or(Some(defense::STATE_SANCTUARY), |r| defense::sanctuary_state_from_skills(&r.skills))
     }
     fn is_plain_monster(&self, unit: UnitId) -> bool {
         unit != u32::MAX && self.ctx.u(unit).kind == UNIT_MONSTER && self.ctx.merc_type_of(unit) == 0
@@ -8357,5 +8482,155 @@ mod corpse_airborne_tests {
         let snap = area.query_monsters_and_corpses();
         assert_eq!(snap.len(), 1);
         assert!(snap[0].is_corpse && !snap[0].alive && !snap[0].airborne);
+    }
+}
+
+#[cfg(test)]
+mod state_derived_tests {
+    use super::*;
+    use crate::item::statlist::{StateOps, build_stat_costs};
+
+    const STRENGTH: u32 = 0;
+    const ENERGY: u32 = 1;
+    const DEXTERITY: u32 = 2;
+    const VITALITY: u32 = 3;
+    const ARMORCLASS: u32 = 31;
+    const ARMOR_PERCENT: u32 = 94;
+    const STRENGTH_PERCENT: u32 = 90;
+    const DEXTERITY_PERCENT: u32 = 91;
+    const VITALITY_PERCENT: u32 = 92;
+    const ENERGY_PERCENT: u32 = 93;
+    const MAXHP: u32 = stat::MAXHP;
+    const MAXMANA: u32 = combat::cstat::MAXMANA;
+    const MAXSTAMINA: u32 = combat::cstat::MAXSTAMINA;
+
+    fn ops() -> std::sync::Arc<StateOps> {
+        let mut rows = vec![vec![0u8; 0x144]; 100];
+        for row in &mut rows {
+            row[0x56..0x5E].fill(0xFF);
+        }
+        let mut set = |id: u32, op: u8, targets: &[u32]| {
+            rows[id as usize][0x54] = op;
+            for (slot, &target) in targets.iter().enumerate() {
+                let at = 0x58 + 2 * slot;
+                rows[id as usize][at..at + 2].copy_from_slice(&(target as u16).to_le_bytes());
+            }
+        };
+        set(STRENGTH_PERCENT, 11, &[STRENGTH]);
+        set(DEXTERITY_PERCENT, 11, &[DEXTERITY]);
+        set(VITALITY_PERCENT, 11, &[VITALITY]);
+        set(ENERGY_PERCENT, 11, &[ENERGY]);
+        set(ENERGY, 8, &[MAXMANA]);
+        set(VITALITY, 9, &[MAXHP, MAXSTAMINA]);
+        set(ARMOR_PERCENT, 1, &[ARMORCLASS]);
+        set(ITEM_ARMOR_PERCENT, 1, &[ARMORCLASS]);
+        set(stat::ITEM_MAXHP_PERCENT, 11, &[MAXHP]);
+        std::sync::Arc::new(StateOps::new(&build_stat_costs(&rows)))
+    }
+
+    fn area() -> Area {
+        let mut game = Game::default();
+        let vitals = crate::egress::vitals::PlayerVitals { hitpoints: 100 << 8, max_life: 100 << 8, position: (100, 100), ..Default::default() };
+        game.clients.push(Client { guid: 10, room: Some(1), unit: Some(vitals), ..Default::default() });
+        let player = PlayerSpec {
+            client: 0, strength: 100, dexterity: 50, armor_class: 100, tohit: 0, tohit_factor: 5,
+            seed: (1, 2), vitality: 20, energy: 10, stats: &[],
+        };
+        let spawn = SpawnSpec { guid: 20, x: 101, y: 100, seed: (3, 4), room: 1, class: None, creation_level: None };
+        let mut area = Area::new(crate::monster::live_tests::fixture_rules(), &game, &[player], &[spawn]);
+        let player = &mut area.st.units[0];
+        player.states.ops = Some(ops());
+        player.vital_rates = (12, 4, 8);
+        for (id, value) in [(MAXHP, 100 << 8), (stat::HITPOINTS, 100 << 8), (MAXMANA, 50 << 8), (MAXSTAMINA, 80 << 8)] {
+            player.set(id, value);
+        }
+        player.set(ARMORCLASS, 100);
+        area
+    }
+
+    fn list(stats: &[(u32, i32)]) -> StatList {
+        let mut list = StatList::new(0, 0, 0, 10);
+        list.state = 20;
+        for &(id, value) in stats {
+            list.set_stat(id, value, 0);
+        }
+        list
+    }
+
+    #[test]
+    fn state_percentages_scale_attributes_and_chain_into_vitals() {
+        let mut area = area();
+        let player = &mut area.st.units[0];
+        player.states.attach(list(&[(STRENGTH_PERCENT, 50), (DEXTERITY_PERCENT, 10), (VITALITY_PERCENT, 100), (ENERGY_PERCENT, 50)]));
+        assert_eq!([STRENGTH, DEXTERITY, VITALITY, ENERGY].map(|id| player.stat(id)), [150, 55, 40, 15]);
+        assert_eq!(player.stat(MAXHP), (100 << 8) + 20 * 12 * 64);
+        assert_eq!(player.stat(MAXSTAMINA), (80 << 8) + 20 * 4 * 64);
+        assert_eq!(player.stat(MAXMANA), (50 << 8) + 5 * 8 * 64);
+        // The maximum life percentage does not scale vitality's life.
+        player.states.attach(list(&[(stat::ITEM_MAXHP_PERCENT, 10)]));
+        assert_eq!(player.stat(MAXHP), (110 << 8) + 20 * 12 * 64);
+    }
+
+    #[test]
+    fn flat_attribute_and_armor_ops_revert_when_the_state_ends() {
+        let mut area = area();
+        let ids = [MAXHP, MAXMANA, MAXSTAMINA, ARMORCLASS];
+        let before = ids.map(|id| area.st.units[0].stat(id));
+        area.st.units[0].states.attach(list(&[(ENERGY, 4), (VITALITY, 5), (ARMOR_PERCENT, 50)]));
+        area.st.reconcile_state_vitals(0);
+        let player = &area.st.units[0];
+        assert_eq!(ids.map(|id| player.stat(id)), [before[0] + 5 * 12 * 64, before[1] + 4 * 8 * 64, before[2] + 5 * 4 * 64, 150]);
+        assert_eq!(player.stat(stat::HITPOINTS), player.stat(MAXHP), "full life stays full");
+        area.st.units[0].states.lists.clear();
+        area.st.reconcile_state_vitals(0);
+        let player = &area.st.units[0];
+        assert_eq!(ids.map(|id| player.stat(id)), before);
+        assert_eq!(player.stat(stat::HITPOINTS), before[0]);
+    }
+
+    #[test]
+    fn enhanced_defense_on_a_state_is_applied_once() {
+        let mut area = area();
+        let defense = |area: &mut Area| area.with_ctx(|ctx| hit::HitHost::defense(ctx, 0));
+        let before = defense(&mut area);
+        area.st.units[0].states.attach(list(&[(ITEM_ARMOR_PERCENT, 100)]));
+        assert_eq!(area.st.units[0].stat(ARMORCLASS), 100);
+        assert_eq!(defense(&mut area), 2 * before);
+    }
+
+    #[test]
+    fn missed_melee_swing_reaches_the_attack_events() {
+        let mut area = area();
+        area.st.combat.rules = Some(combat::CombatRules::default());
+        // Cast-on-attack draws from its owner's seed once the melee flag is present.
+        let packed = (ENERGY << 16) as i32;
+        for (unit, kind) in [(0, 7), (1, 3)] {
+            area.st.combat.sorc.add_event(unit, combat::skill_sor::UnitEvent { kind, skill: packed, level: 0, func: 20, queue: 2, owner: packed });
+            area.st.units[unit as usize].set(ENERGY, 100);
+        }
+        let before = [area.st.units[0].seed.clone(), area.st.units[1].seed.clone()];
+        area.st.units[0].combat_queue.push(CombatEntry { target: 1, damage: Damage::default() });
+        area.with_ctx(|ctx| ctx.process_combat_queue_entry(0, 1));
+        assert_ne!(area.st.units[0].seed, before[0], "domeleeattack");
+        assert_ne!(area.st.units[1].seed, before[1], "attackedinmelee");
+        assert!(area.st.units[0].combat_queue.is_empty());
+    }
+
+    #[test]
+    fn only_the_attract_skills_target_state_counts_as_attract() {
+        let mut area = area();
+        area.st.rules.states.flags.resize(256, 0);
+        let rules = area.st.rules.states.clone();
+        area.st.units[1].states.set(&rules, STATE_ATTRACT, true);
+        area.st.units[1].states.set(&rules, 120, true);
+        let attracted = |area: &mut Area| area.with_ctx(|ctx| ctx.attracted(1));
+        assert!(attracted(&mut area), "without a skill table the native state counts");
+        let row = |srvdofunc, auratargetstate| combat::SkillRow { srvdofunc, auratargetstate, ..Default::default() };
+        let mut with = |skills: Vec<combat::SkillRow>| {
+            area.st.combat.rules = Some(combat::CombatRules { skills: skills.into(), ..Default::default() });
+            attracted(&mut area)
+        };
+        assert!(!with(vec![row(30, STATE_ATTRACT as i32)]), "a repurposed state");
+        assert!(with(vec![row(59, 120)]));
     }
 }

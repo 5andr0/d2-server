@@ -729,7 +729,7 @@ impl Ctx<'_> {
         let Some(path) = self.u(unit).path.dynamic.as_ref() else { return };
         let moved = path.flags & PATH_FLAG_MOVED != 0;
         let (new_direction, at) = (path.new_direction, self.u(unit).pos);
-        if self.u(unit).state(STATE_BLAZE) && moved {
+        if self.has_blaze(unit) && moved {
             self.blaze_path(unit, at);
         }
         if self.u(unit).state(STATE_SPIDERLAY) && moved {
@@ -880,9 +880,16 @@ impl Ctx<'_> {
     }
 
     /// Dispatch monster skill effects.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn mon_do(&mut self, unit: UnitId, skill: i32, level: i32) -> bool {
+        let func = self.skill_row(skill).srvdofunc;
+        self.mon_do_func(unit, skill, level, func)
+    }
+
+    /// Dispatch a specific monster effect function (used by `dispatch_srvdofunc` and charge releases).
+    pub(super) fn mon_do_func(&mut self, unit: UnitId, skill: i32, level: i32, func: i32) -> bool {
         let row = self.skill_row(skill);
-        match row.srvdofunc {
+        match func {
             83 => self.mon_melee_attack(unit, skill, level),
             84 => self.spawn_minions_and_suicide(unit, skill, level),
             85 => self.fire_upgraded_missile(unit, skill, level),
@@ -2325,7 +2332,7 @@ impl Ctx<'_> {
             return done(scale((dim(2) + 100).min(0xAF)), None);
         }
         if pmode == 9 {
-            let base = if u.state(STATE_HOLY_SHIELD) { 100 } else { 0x32 };
+            let base = if self.has_holy_shield(unit) { 100 } else { 0x32 };
             return done(scale(base + dim(3)).max(1), None);
         }
         if pmode == 4 {
@@ -2372,8 +2379,6 @@ impl Ctx<'_> {
     }
 }
 
-/// Holy Shield state ID.
-const STATE_HOLY_SHIELD: u32 = 101;
 /// Weapon item type.
 const ITYPE_WEAPON: i32 = 45;
 /// Item attack rate stat.

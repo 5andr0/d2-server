@@ -10,7 +10,7 @@ use super::equip::{Wearer, check_equip_requirements};
 use super::generate::{Item, flag, mode};
 use super::pickup::{Inventory, PAGE_INVENTORY};
 use super::skill_select::{OWN, equipment_skills};
-use super::statlist::{Env, Graph, StatCost, UnitRef, unit_type};
+use super::statlist::{Env, Graph, StatCost, UnitRef, is_formula_base, unit_type};
 use super::tables::{ItemTables, Property, i16_at, item_type};
 use crate::monster::ai::UnitId;
 use crate::monster::live::combat::{CombatState, cstat, item_charges, layer, skill_cast, skill_hex};
@@ -409,12 +409,16 @@ fn sync_player_at(st: &mut crate::monster::live::State, at: usize, client: usize
     let unit = &mut st.units[at];
     unit.weapon_graph = None;
     let Some(loot) = st.loot.as_mut() else { return };
+    if let Some(&rates) = usize::try_from(unit.class_id).ok().and_then(|class| charstats_env(&loot.data.charstats).get(class).copied()).as_ref() {
+        unit.vital_rates = rates;
+    }
     let Some(inventory) = loot.inventories.iter_mut().find(|i| i.client == client) else {
         sync_item_states(&loot.data, &st.rules.states, unit, &BTreeMap::new());
         unit.item_stats.clear();
         unit.flat_item_life = 0;
         unit.flat_item_mana = 0;
         unit.flat_item_stamina = 0;
+        unit.flat_item_ops.clear();
         st.combat.sync_pet_skills(unit.id, std::iter::empty());
         return;
     };
@@ -471,7 +475,12 @@ fn sync_inventory(
     unit.flat_item_life = g.flat_bonus(&data.tables.stat_costs, root, stat::MAXHP);
     unit.flat_item_mana = g.flat_bonus(&data.tables.stat_costs, root, cstat::MAXMANA);
     unit.flat_item_stamina = g.flat_bonus(&data.tables.stat_costs, root, cstat::MAXSTAMINA);
+    unit.flat_item_ops = state_percent_flats(&data.tables.stat_costs, rules, &g, root);
     unit.weapon_graph = can_dual_wield(unit.class_id).then(|| Box::new(g));
+}
+
+fn state_percent_flats(costs: &[StatCost], rules: &StateRules, graph: &Graph, root: usize) -> BTreeMap<u32, i32> {
+    rules.ops.percent_targets().map(|stat| (stat, graph.flat_bonus(costs, root, stat))).collect()
 }
 
 /// Only the native third edition has Levitation Mastery. Read the weapon type
@@ -701,7 +710,17 @@ pub(super) fn equipment_graph(
     let player = UnitRef { kind: unit_type::PLAYER, guid: unit.guid, class_id: unit.class_id };
     // No environment clock in the area: the time-of-day ops (6, 7) add nothing.
     let env = Env { charstats: charstats_env(&data.charstats), time: None };
-    let (mut graph, root) = player_graph(&data.tables, &inventory.items, inventory.primary_weapon, &wearer, player, unit.base_stats(), env);
+    let costs = &data.tables.stat_costs;
+    let mut base = unit.base_stats().clone();
+    for id in 0..costs.len() {
+        if is_formula_base(costs, id) {
+            let state_val = unit.states.stat(id as u32);
+            if state_val != 0 {
+                *base.entry(id as u32).or_default() += state_val;
+            }
+        }
+    }
+    let (mut graph, root) = player_graph(&data.tables, &inventory.items, inventory.primary_weapon, &wearer, player, &base, env);
     // The final removal affects the player's set list, not the remaining pieces' own states.
     if let Some(set) = inventory.removed_set_bonus {
         let costs = &data.tables.stat_costs;
@@ -782,6 +801,7 @@ pub(crate) fn update_weapon_stats(st: &mut crate::monster::live::State, id: crat
     unit.flat_item_life = graph.flat_bonus(&tables.stat_costs, root, stat::MAXHP);
     unit.flat_item_mana = graph.flat_bonus(&tables.stat_costs, root, cstat::MAXMANA);
     unit.flat_item_stamina = graph.flat_bonus(&tables.stat_costs, root, cstat::MAXSTAMINA);
+    unit.flat_item_ops = state_percent_flats(&tables.stat_costs, &st.rules.states, &graph, root);
     if owner.kind == unit_type::PLAYER {
         unit.item_stats.retain(|k, _| !excluded_vital_stat(*k >> 16));
     }
@@ -1006,5 +1026,65 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0, "a set with constant bonus properties");
+    }
+}
+
+#[cfg(test)]
+mod state_formula_tests {
+    use super::*;
+    use crate::item::{
+        drop::quality,
+        item_save_replenish_tests::make_item,
+        statlist::build_stat_costs,
+        tables::{ITEMS_STRIDE, ITEMTYPES_STRIDE, ItemRow, ItemTypeRow},
+    };
+
+    const STAT: u32 = 20;
+    const CHARM: &[u8; 4] = b"cm1 ";
+
+    #[test]
+    fn item_op2_reads_a_state_stat_base_without_counting_it_twice() {
+        const BASE: usize = 25;
+        const PER: u32 = STAT + 1;
+        const TARGET: u32 = STAT;
+        let mut row = vec![0; ITEMS_STRIDE];
+        row[0x80..0x84].copy_from_slice(CHARM);
+        row[0x10f..=0x110].copy_from_slice(&[1, 1]);
+        row[0x11e..0x120].copy_from_slice(&13i16.to_le_bytes());
+        let mut tables = ItemTables::synthetic(vec![ItemRow(row)], vec![ItemTypeRow(vec![0; ITEMTYPES_STRIDE]); 14], vec![]);
+        let mut rows = vec![vec![0u8; 0x144]; 32];
+        for r in &mut rows {
+            r[0x56..0x5E].fill(0xFF);
+        }
+        rows[PER as usize][0x54] = 2;
+        rows[PER as usize][0x56..0x58].copy_from_slice(&(BASE as u16).to_le_bytes());
+        rows[PER as usize][0x58..0x5A].copy_from_slice(&(TARGET as u16).to_le_bytes());
+        tables.stat_costs = build_stat_costs(&rows);
+        let mut charm = make_item(&tables, 1, CHARM, mode::CONTAINER, PAGE_INVENTORY, 0);
+        charm.quality = quality::UNIQUE;
+        charm.pos = (0, 0);
+        charm.stats.clear();
+        charm.stats.insert(PER, 2);
+        let data = crate::item::ground::LootData::new(tables);
+        let mut game = crate::egress::frame::Game::default();
+        let vitals = crate::egress::vitals::PlayerVitals { hitpoints: 100 << 8, max_life: 100 << 8, position: (100, 100), ..Default::default() };
+        game.clients.push(crate::egress::frame::Client { guid: 10, room: Some(1), unit: Some(vitals), ..Default::default() });
+        let spec = crate::monster::live::PlayerSpec {
+            client: 0, strength: 20, dexterity: 20, armor_class: 0, tohit: 0, tohit_factor: 5,
+            seed: (1, 2), vitality: 20, energy: 15, stats: &[],
+        };
+        let mut area = crate::monster::live::Area::new(crate::monster::live_tests::fixture_rules(), &game, &[spec], &[]);
+        let inventory = Inventory { items: vec![charm], ..Default::default() };
+        let bonuses = |unit: &crate::monster::live::Unit| {
+            let (g, root) = equipment_graph(&data, &inventory, unit, true);
+            g.bonuses(&data.tables.stat_costs, root)
+        };
+        assert_eq!(bonuses(&area.st.units[0]).get(&(TARGET << 16)), None);
+        let mut list = crate::monster::states::StatList::new(0, 0, 0, 10);
+        list.set_stat(BASE as u32, 10, 0);
+        area.st.units[0].states.attach(list);
+        let after = bonuses(&area.st.units[0]);
+        assert_eq!(after.get(&(TARGET << 16)), Some(&20));
+        assert_eq!(after.get(&((BASE as u32) << 16)), None);
     }
 }

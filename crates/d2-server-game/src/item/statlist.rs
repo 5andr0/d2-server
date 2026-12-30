@@ -136,6 +136,62 @@ pub(crate) fn build_stat_costs(rows: &[Vec<u8>]) -> Vec<StatCost> {
     out
 }
 
+/// One `op` contribution of `source` to a unit stat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DerivedLink {
+    pub(crate) source: u32,
+    pub(crate) op: u8,
+    pub(crate) param: u8,
+    pub(crate) op_base: u16,
+    pub(crate) base_shift: u8,
+}
+
+/// The `op` formulas that state lists on a unit evaluate, keyed by target stat.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct StateOps {
+    targets: BTreeMap<u32, Vec<DerivedLink>>,
+    formula_bases: std::collections::BTreeSet<u32>,
+}
+
+impl StateOps {
+    pub(crate) fn new(costs: &[StatCost]) -> Self {
+        let mut targets: BTreeMap<u32, Vec<DerivedLink>> = BTreeMap::new();
+        for (source, cost) in costs.iter().enumerate() {
+            // Time ops need an act clock, op 13 applies to item owners only.
+            if !matches!(cost.op, 1..=5 | 8 | 9 | 11) {
+                continue;
+            }
+            let base_shift = costs.get(usize::from(cost.op_base)).map_or(0, |c| c.val_shift);
+            let link = DerivedLink { source: source as u32, op: cost.op, param: cost.op_param, op_base: cost.op_base, base_shift };
+            for &target in cost.op_stat.iter().take_while(|&&t| usize::from(t) < costs.len()) {
+                targets.entry(u32::from(target)).or_default().push(link);
+            }
+        }
+        let formula_bases = (0..costs.len()).filter(|&stat| is_formula_base(costs, stat)).map(|stat| stat as u32).collect();
+        Self { targets, formula_bases }
+    }
+
+    pub(crate) fn is_formula_base(&self, stat: u32) -> bool {
+        self.formula_bases.contains(&stat)
+    }
+
+    pub(crate) fn links(&self, target: u32) -> &[DerivedLink] {
+        self.targets.get(&target).map_or(&[], Vec::as_slice)
+    }
+
+    /// Stats that receive a percentage of their direct total.
+    pub(crate) fn percent_targets(&self) -> impl Iterator<Item = u32> + '_ {
+        self.targets.iter().filter(|(_, links)| links.iter().any(|l| matches!(l.op, 1 | 11))).map(|(&target, _)| target)
+    }
+}
+
+/// Whether another stat's formula reads `stat` as its `op_base`, so an item graph needs its value.
+pub(crate) fn is_formula_base(costs: &[StatCost], stat: usize) -> bool {
+    costs.get(stat).is_some_and(|cost| {
+        cost.dependents.iter().take_while(|&&d| usize::from(d) < costs.len()).any(|&d| matches!(costs[usize::from(d)].op, 2..=5))
+    })
+}
+
 /// Unit identified as a list owner or attachment target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UnitRef {

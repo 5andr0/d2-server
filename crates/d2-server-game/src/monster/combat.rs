@@ -31,6 +31,7 @@ type RoomId = usize;
 pub(crate) const COLLIDE_MISSILE: u16 = 0x40;
 /// Recent-hit state.
 pub(crate) const STATE_JUSTHIT: u32 = 86;
+// Vanilla IDs, used only when no skill table is loaded.
 const STATE_SLOW_MISSILES: u32 = 87;
 
 #[path = "combat_tables.rs"]
@@ -276,6 +277,7 @@ pub(crate) const EVENT_STAT_REGEN: u8 = 3;
 const NO_PARTY: u16 = 0xFFFF;
 const STATE_CONCENTRATE: u32 = 15;
 const STATE_CONCENTRATION: u32 = 42;
+const EVENT_DO_MISSILE_ATTACK: u8 = 8;
 /// Carried gold limit per level.
 const GOLD_PER_LEVEL: i32 = 10000;
 /// Fixed stash gold limit.
@@ -1426,12 +1428,17 @@ const OCTANT: [(i32, i32); 128] = [
     (2884, 2907), (2896, 2896),
 ];
 
+#[cfg(test)]
+fn missile_velocity(row: &MissileRow, level: i32, override_velocity: Option<i32>, states: &UnitStates) -> (i32, i32) {
+    slowed_missile_velocity(row, level, override_velocity, states, Some(STATE_SLOW_MISSILES))
+}
 /// Callers supply overrides in fixed point, including the shift for flag 4 without 0x10.
 /// Slow Missiles scales only the launch speed. Each percentage truncates separately.
-fn missile_velocity(row: &MissileRow, level: i32, override_velocity: Option<i32>, states: &UnitStates) -> (i32, i32) {
+fn slowed_missile_velocity(row: &MissileRow, level: i32, override_velocity: Option<i32>, states: &UnitStates, slow_state: Option<u32>) -> (i32, i32) {
     let mut velocity = override_velocity.unwrap_or_else(|| ((row.vel_lev * level) / 8 + row.vel) << 8);
-    if row.flags & 0x08 != 0 && states.get(STATE_SLOW_MISSILES)
-        && let Some(index) = states.by_state(STATE_SLOW_MISSILES)
+    if row.flags & 0x08 != 0
+        && let Some(state) = slow_state.filter(|&state| states.get(state))
+        && let Some(index) = states.by_state(state)
     {
         let percent = states.lists[index].base(cstat::SKILL_HANDOFATHENA);
         velocity = velocity.wrapping_mul(percent) / 100;
@@ -2900,7 +2907,11 @@ impl Ctx<'_> {
         // on a marker that would otherwise skip it.
         let forced = self.charge_movement(player) || self.leap_movement(player);
         if forced || (kind == 1 || kind == 2) && !self.st.combat.do_done.contains(&player) {
-            match self.st.combat.current_skill.get(&player).copied() {
+            let current = self.st.combat.current_skill.get(&player).copied();
+            // Decided before release: spending the last ammunition can change the arms and mode.
+            let weapon_release = current.is_some_and(|s| self.releases_weapon_missile(player, s));
+            let launched_before = self.st.combat.missile_counter;
+            match current {
                 Some(skill::ATTACK) => {
                     self.st.combat.do_done.insert(player);
                     self.shoot_arrow(player);
@@ -2920,8 +2931,27 @@ impl Ctx<'_> {
                 }
                 None => {}
             }
+            if weapon_release && self.st.combat.missile_counter != launched_before {
+                self.dispatch_missile_attack(player);
+            }
         }
         true
+    }
+
+    /// Whether a missile launched by this action comes from the wielded weapon, not a spell.
+    fn releases_weapon_missile(&self, player: UnitId, skill_id: i32) -> bool {
+        match self.u(player).mode {
+            pmode::THROW => true,
+            pmode::ATTACK1 => self.st.combat.arms.get(&player).is_some_and(|arms| self.attack_bow(player, arms).is_some()),
+            pmode::CAST => false,
+            _ => self.skill_row(skill_id).thrown_gate,
+        }
+    }
+
+    /// Item event 8 (`domissileattack`), once per weapon launch.
+    fn dispatch_missile_attack(&mut self, attacker: UnitId) {
+        let other = self.get_target_ex(attacker).map_or(skill_sor::Other::None, skill_sor::Other::Unit);
+        self.dispatch_sorc_events(EVENT_DO_MISSILE_ATTACK, attacker, other, None);
     }
 
     /// Use the largest bonus across matching item type layers. Thrown skills with thrown weapons
@@ -3228,7 +3258,8 @@ impl Ctx<'_> {
         let origin = args.origin.unwrap_or(owner.pos);
         let room = self.nearby_missile_room(from, origin)?;
         let frame = self.now();
-        let (velocity, max_velocity) = missile_velocity(&row, level, args.velocity, &owner.states);
+        let slow_state = self.slow_missiles_state(&owner.states);
+        let (velocity, max_velocity) = slowed_missile_velocity(&row, level, args.velocity, &owner.states, slow_state);
         if velocity != 0 {
             if aim == origin {
                 aim = (aim.0 + 1, aim.1 + 1);
@@ -3344,6 +3375,18 @@ impl Ctx<'_> {
         self.timers.schedule(TimerFamily::Missile, guid, 0, -1, 0, 0);
         self.st.combat.events.push(MissileEvent::Launch { frame, guid, owner: player, missile: id, quantity, aim });
         Some(guid)
+    }
+
+    /// The active state among those the skill table uses to slow missiles.
+    fn slow_missiles_state(&self, states: &UnitStates) -> Option<u32> {
+        let skills = &self.combat_rules()?.skills;
+        if skills.is_empty() {
+            return Some(STATE_SLOW_MISSILES);
+        }
+        skills.iter()
+            .filter(|r| r.srvdofunc == 6 && r.aurastat0 == cstat::SKILL_HANDOFATHENA as i32 && r.auratargetstate >= 0)
+            .map(|r| r.auratargetstate as u32)
+            .find(|&state| states.get(state))
     }
 
     fn native_area_missile(&self, id: usize, skill: i32, func: i32) -> bool {
@@ -4345,9 +4388,13 @@ impl Ctx<'_> {
         let flags = damage.result_flags;
         let frame = self.now();
         if flags & 0x80 != 0 || flags & 0x100 != 0 {
-            let state = if flags & 0x80 != 0 { STATE_DODGE } else { STATE_AVOID };
+            let (stat, state) = if flags & 0x80 != 0 {
+                (hit::stat::PASSIVE_DODGE, STATE_DODGE)
+            } else {
+                (hit::stat::PASSIVE_AVOID, STATE_AVOID)
+            };
             if let HitSource::Unit(attacker) = source
-                && let Some(skill_id) = self.passive_state_skill(victim, state)
+                && let Some(skill_id) = self.passive_skill_for(victim, stat, state)
             {
                 self.dodge_reaction(victim, attacker, skill_id);
             }
@@ -4355,7 +4402,7 @@ impl Ctx<'_> {
         }
         if flags & 0x200 != 0 {
             // Send sound 0x2C only to the victim when the evade skill has a positive start sound.
-            if self.passive_state_skill(victim, STATE_EVADE).is_some_and(|s| self.skill_row(s).stsound > 0) {
+            if self.passive_skill_for(victim, hit::stat::PASSIVE_EVADE, STATE_EVADE).is_some_and(|s| self.skill_row(s).stsound > 0) {
                 attach_player_sound(self.st, victim, EVADE_EVENT_SOUND);
             }
             return;
@@ -4486,6 +4533,16 @@ impl Ctx<'_> {
         self.st.pending_interacts.remove(&client)
     }
 
+    /// The skill behind the unit's passive state granting `stat`, per the skill table.
+    fn passive_skill_for(&self, unit: UnitId, stat: u32, vanilla_state: i32) -> Option<i32> {
+        match self.combat_rules().map(|r| &r.skills).filter(|s| !s.is_empty()) {
+            Some(skills) => skills.iter()
+                .filter(|r| r.passivestate >= 0 && r.passivestat.contains(&(stat as i32)))
+                .find_map(|r| self.passive_state_skill(unit, r.passivestate)),
+            None => self.passive_state_skill(unit, vanilla_state),
+        }
+    }
+
     /// The skill of the passive state `state`: the state list's `modifierlist_skill`.
     fn passive_state_skill(&self, unit: UnitId, state: i32) -> Option<i32> {
         let index = self.u(unit).states.by_state(state as u32)?;
@@ -4540,11 +4597,12 @@ impl Ctx<'_> {
         let Some(row) = self.combat_rules().and_then(|r| r.skills.get(current as usize)).copied() else { return true };
         // skills.txt `interrupt` (flag byte 3, bit 7): cancelable unless concentrating.
         if (row.flags >> 24) & 0x80 != 0 {
-            let concentrate = u.state(STATE_CONCENTRATE);
-            if u.state(STATE_CONCENTRATION) {
+            let concentrate = self.concentrating(player);
+            if self.u(player).state(STATE_CONCENTRATION) {
                 // Only the aura's own layer-zero percentage protects the current action.
-                let pct = u.states.by_state(STATE_CONCENTRATION)
-                    .map_or(0, |index| aura::list_stat(&u.states.lists[index], cstat::SKILL_CONCENTRATION));
+                let states = &self.u(player).states;
+                let pct = states.by_state(STATE_CONCENTRATION)
+                    .map_or(0, |index| aura::list_stat(&states.lists[index], cstat::SKILL_CONCENTRATION));
                 let roll = self.um(player).seed.draw_below(100) as i32;
                 if roll >= pct && !concentrate {
                     return true;
@@ -4560,6 +4618,15 @@ impl Ctx<'_> {
         match new {
             7 | 8 | 10 | 11 | 13 | 0x12 => self.near_end(player),
             _ => false,
+        }
+    }
+
+    /// Whether a strike's own aura state (start function 32) protects the action.
+    fn concentrating(&self, unit: UnitId) -> bool {
+        let u = self.u(unit);
+        match self.combat_rules().map(|r| &r.skills).filter(|s| !s.is_empty()) {
+            Some(skills) => skills.iter().any(|r| r.srvstfunc == 32 && r.aurastate >= 0 && u.state(r.aurastate as u32)),
+            None => u.state(STATE_CONCENTRATE),
         }
     }
 
@@ -5320,6 +5387,188 @@ mod player_reveal_tests {
             assert_eq!(tail[1], set_skill_packet(0, 11, true, 0, u32::MAX));
             assert_eq!(tail[2], set_skill_packet(0, 11, false, 54, 123));
             assert_eq!(player_parts(&area.st, &game, recipient, &area.st.units[0]).queue, tail[1..tail.len() - 1]);
+        }
+    }
+}
+#[cfg(test)]
+mod weapon_event_tests {
+    use super::*;
+    use crate::{
+        egress::{frame::Client, vitals::PlayerVitals},
+        monster::{
+            live::{Area, PlayerSpec, SpawnSpec},
+            live_tests::fixture_rules,
+            states::StateRules,
+        },
+        path::{CollisionMap, RoomGrid},
+    };
+
+    const PLAYER: UnitId = 0;
+
+    fn test_area(skills: Vec<SkillRow>) -> Area {
+        let client = Client {
+            guid: 11,
+            char_name: b"Tester".to_vec(),
+            unit: Some(PlayerVitals { position: (100, 100), ..PlayerVitals::default() }),
+            room: Some(0),
+            ..Client::default()
+        };
+        let game = Game { clients: vec![client], ..Game::default() };
+        let spec = PlayerSpec {
+            client: 0, strength: 100, dexterity: 100, armor_class: 0, tohit: 0, tohit_factor: 0,
+            seed: (5, 0), vitality: 10, energy: 10, stats: &[],
+        };
+        let mut map = CollisionMap::default();
+        map.add_room(RoomGrid::new(90, 90, 30, 30, false));
+        map.adjacent = vec![vec![0]];
+        let spawns = [SpawnSpec { guid: 1001, x: 110, y: 100, room: 0, seed: (1, 2), class: None, creation_level: None }];
+        let mut area = Area::with_map(fixture_rules(), vec![], &game, &[spec], &spawns, Default::default(), map);
+        let missile = MissileRow { vel: 16, range: 20, size: 1, sub_missile: [-1; 3], hit_sub_missile: [-1; 4], ..Default::default() };
+        area.st.combat.rules = Some(CombatRules { missiles: vec![missile; 64], skills: std::sync::Arc::new(skills), ..Default::default() });
+        area
+    }
+
+    fn weapon(guid: u32, types: &[i32], throwable: bool) -> Equipped {
+        Equipped {
+            guid,
+            profile: WeaponProfile { types: types.to_vec(), throwable, stackable: throwable || guid == 2, missile_type: 1, ..Default::default() },
+            stats: [(cstat::QUANTITY, 20)].into(),
+            ..Default::default()
+        }
+    }
+
+    fn missile_area(thrown: bool) -> Area {
+        let mut area = test_area(vec![SkillRow::default(); 8]);
+        let arms = if thrown {
+            Arms { weapon: Some(weapon(1, &[], true)), weapon_anim_class: 9, ..Default::default() }
+        } else {
+            Arms { weapon: Some(weapon(1, &[ITYPE_BOW], false)), other: Some(weapon(2, &[], false)), weapon_anim_class: 1, ..Default::default() }
+        };
+        area.st.combat.arms.insert(PLAYER, arms);
+        // Packed as stat ID over `skill << 6 | level`; the unit stat is the chance, layered by the low half.
+        let (stat_id, param) = (195u32, (1u32 << 6) | 1);
+        let packed = ((stat_id << 16) | param) as i32;
+        area.st.units[0].set((param << 16) | stat_id, 100);
+        area.st.combat.sorc.add_event(PLAYER, skill_sor::UnitEvent { kind: EVENT_DO_MISSILE_ATTACK, skill: packed, level: 0, func: 20, queue: 2, owner: packed });
+        area
+    }
+
+    fn fired(area: &Area) -> usize {
+        area.st.combat.sorc.log.iter()
+            .filter(|e| matches!(e, skill_sor::SorcEvent::UnitEvent { kind: EVENT_DO_MISSILE_ATTACK, unit: PLAYER, func: 20, result: 1, .. }))
+            .count()
+    }
+
+    fn attack(area: &mut Area, skill_id: i32, target: Option<UnitId>) {
+        area.with_ctx(|ctx| {
+            assert!(ctx.bow_attack_with(PLAYER, 1, skill_id));
+            if target.is_none() {
+                ctx.um(PLAYER).target = None;
+                ctx.st.combat.sorc.cursor.insert(PLAYER, (110, 100));
+            }
+            ctx.player_mode_event(PLAYER, 1, 0);
+            ctx.player_mode_event(PLAYER, 2, 0);
+        });
+    }
+
+    #[test]
+    fn weapon_launches_dispatch_the_missile_attack_event_once() {
+        for thrown in [false, true] {
+            for target in [Some(1), None] {
+                let mut area = missile_area(thrown);
+                attack(&mut area, if thrown { skill::THROW } else { skill::ATTACK }, target);
+                assert_eq!(area.st.combat.flights.len(), 1, "thrown {thrown} target {target:?}");
+                assert_eq!(fired(&area), 1, "thrown {thrown} target {target:?}");
+                assert_eq!(area.st.units[0].target, target);
+            }
+        }
+    }
+
+    #[test]
+    fn a_shot_that_launches_nothing_dispatches_no_event() {
+        let mut area = missile_area(false);
+        area.with_ctx(|ctx| {
+            assert!(ctx.bow_attack_with(PLAYER, 1, skill::ATTACK));
+            ctx.st.combat.arms.get_mut(&PLAYER).unwrap().other.as_mut().unwrap().stats.insert(cstat::QUANTITY, 0);
+            ctx.player_mode_event(PLAYER, 1, 0);
+        });
+        assert!(area.st.combat.flights.is_empty());
+        assert_eq!(fired(&area), 0);
+    }
+
+    #[test]
+    fn a_cast_is_not_a_weapon_launch() {
+        let mut area = missile_area(false);
+        area.st.units[0].mode = pmode::CAST;
+        assert!(!area.with_ctx(|ctx| ctx.releases_weapon_missile(PLAYER, 1)));
+    }
+
+    fn give_state(area: &mut Area, state: u32, stat: u32, value: i32) {
+        let rules = StateRules { flags: vec![0; 256], ..Default::default() };
+        let mut list = StatList::new(0, 0, UNIT_PLAYER, 1);
+        list.state = state;
+        list.set_stat(stat, value, 0);
+        let states = &mut area.st.units[0].states;
+        states.attach(list);
+        states.set(&rules, state, true);
+    }
+
+    fn slow_row(state: i32) -> SkillRow {
+        SkillRow { srvdofunc: 6, aurastat0: cstat::SKILL_HANDOFATHENA as i32, auratargetstate: state, ..Default::default() }
+    }
+
+    #[test]
+    fn slow_missiles_state_comes_from_the_skill_table() {
+        for (rows, held, slowed) in [
+            (vec![SkillRow::default()], 87, false),
+            (vec![slow_row(87)], 87, true),
+            (vec![slow_row(200)], 87, false),
+            (vec![slow_row(200)], 200, true),
+            (vec![], 87, true),
+        ] {
+            let mut area = test_area(rows);
+            give_state(&mut area, held, cstat::SKILL_HANDOFATHENA, 33);
+            let found = area.with_ctx(|ctx| {
+                let states = ctx.u(PLAYER).states.clone();
+                ctx.slow_missiles_state(&states)
+            });
+            assert_eq!(found == Some(held), slowed, "state {held}");
+        }
+    }
+
+    #[test]
+    fn concentration_state_comes_from_the_skill_table() {
+        let strike = |state| SkillRow { srvstfunc: 32, aurastate: state, ..Default::default() };
+        for (rows, expected) in [
+            (vec![SkillRow { srvstfunc: 39, aurastate: 15, ..Default::default() }], false),
+            (vec![strike(15)], true),
+            (vec![strike(200)], false),
+            (vec![], true),
+        ] {
+            let mut area = test_area(rows);
+            give_state(&mut area, STATE_CONCENTRATE, 0, 0);
+            assert_eq!(area.with_ctx(|ctx| ctx.concentrating(PLAYER)), expected);
+        }
+    }
+
+    #[test]
+    fn passive_reaction_states_come_from_the_skill_table() {
+        for (stat, vanilla) in [
+            (hit::stat::PASSIVE_DODGE, STATE_DODGE),
+            (hit::stat::PASSIVE_AVOID, STATE_AVOID),
+            (hit::stat::PASSIVE_EVADE, STATE_EVADE),
+        ] {
+            let passive = |state| SkillRow { passivestate: state, passivestat: [stat as i32, -1, -1, -1, -1], ..Default::default() };
+            for (rows, expected) in [
+                (vec![SkillRow::default()], None),
+                (vec![passive(vanilla)], Some(7)),
+                (vec![passive(200)], None),
+                (vec![], Some(7)),
+            ] {
+                let mut area = test_area(rows);
+                give_state(&mut area, vanilla as u32, aura::MODIFIERLIST_SKILL, 7);
+                assert_eq!(area.with_ctx(|ctx| ctx.passive_skill_for(PLAYER, stat, vanilla)), expected, "stat {stat}");
+            }
         }
     }
 }

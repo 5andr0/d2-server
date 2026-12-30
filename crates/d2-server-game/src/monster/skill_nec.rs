@@ -1063,9 +1063,16 @@ impl Ctx<'_> {
     }
 
     /// Golems and Bone Wall report placement failure before release costs are applied.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn nec_do_func(&mut self, player: UnitId, skill_id: i32, level: i32) -> bool {
+        let func = self.skill_row(skill_id).srvdofunc;
+        self.nec_do_with_func(player, skill_id, level, func)
+    }
+
+    /// Dispatch a specific Necromancer effect function (used by `dispatch_srvdofunc` and charge releases).
+    pub(super) fn nec_do_with_func(&mut self, player: UnitId, skill_id: i32, level: i32, func: i32) -> bool {
         let row = self.skill_row(skill_id);
-        match row.srvdofunc {
+        match func {
             30 => {
                 self.cast_curse_aoe(player, skill_id, level, &row);
             }

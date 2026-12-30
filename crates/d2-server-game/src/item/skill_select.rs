@@ -618,6 +618,36 @@ mod tests {
     }
 
     #[test]
+    fn all_ten_default_skill_slots_are_granted_on_join() {
+        use crate::item::ground::{Loot, LootData};
+        use crate::item::tables::ItemTables;
+
+        const CLASS: i32 = 2;
+        let mut rules = vec![SkillRule { charclass: CLASS as i8, ..SkillRule::default() }; 60];
+        for skill in [42, 45, 49] {
+            rules[skill].charclass = -1;
+        }
+        let granted = |slots: [i16; 10]| {
+            let mut charstats = vec![0xFF; (CLASS as usize + 2) * CHARSTATS_STRIDE];
+            for (k, skill) in slots.iter().enumerate() {
+                let at = CLASS as usize * CHARSTATS_STRIDE + 0xAE + 2 * k;
+                charstats[at..at + 2].copy_from_slice(&skill.to_le_bytes());
+            }
+            let mut data = LootData::new(ItemTables::synthetic(vec![], vec![], vec![]));
+            data.charstats = charstats;
+            data.skill_rules = rules.clone();
+            let mut area = crate::monster::live_tests::kill_award_area();
+            area.st.loot = Some(Loot::new(std::sync::Arc::new(data), 1));
+            area.st.units[0].class_id = CLASS;
+            player_skills(&area.st, &area.st.units[0], &Inventory::default())
+        };
+        let level_one = |skills: &[i32]| std::iter::once(SKILL_ATTACK).chain(skills.iter().copied()).map(|s| (s, 1)).collect::<Vec<_>>();
+
+        assert_eq!(granted([40, 41, 42, 43, 44, 45, 46, 47, 48, 49]), level_one(&[40, 41, 42, 43, 44, 45, 46, 47, 48, 49]));
+        assert_eq!(granted([40, -1, 42, 60, 40, -1, 45, -2, -1, 49]), level_one(&[40, 42, 45, 49]));
+    }
+
+    #[test]
     fn set_skill_packet_matches_the_13_byte_0x23() {
         // [0x23][unit type 0][guid][hand 1 = left][skill u16][owner -1].
         assert_eq!(

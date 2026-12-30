@@ -450,10 +450,17 @@ impl Ctx<'_> {
     // ---- do functions ----
 
     /// Dispatch Druid effects 114 through 124, 145 and 146.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn druid_do(&mut self, player: UnitId, skill_id: i32, level: i32) -> bool {
+        let func = self.skill_row(skill_id).srvdofunc;
+        self.druid_do_func(player, skill_id, level, func)
+    }
+
+    /// Dispatch a specific Druid effect function (used directly by `dispatch_srvdofunc` and charge releases).
+    pub(super) fn druid_do_func(&mut self, player: UnitId, skill_id: i32, level: i32, func: i32) -> bool {
         let row = self.skill_row(skill_id);
-        let ok = match row.srvdofunc {
-            114 | 115 | 119 => self.druid_summon(player, skill_id, level, &row),
+        let ok = match func {
+            114 | 115 | 119 => self.druid_summon(player, skill_id, level, &row, func),
             116 => self.werewolf(player, skill_id, level, &row),
             117 => self.firestorm(player, skill_id, level, &row),
             118 => self.twister(player, skill_id, level, &row),
@@ -467,13 +474,13 @@ impl Ctx<'_> {
             _ => false,
         };
         let frame = self.now();
-        self.druid_log(DruidEvent::Skill { frame, unit: player, skill: skill_id, level, func: row.srvdofunc, ok });
+        self.druid_log(DruidEvent::Skill { frame, unit: player, skill: skill_id, level, func, ok });
         ok
     }
 
     /// Validate the monster class and pet type before spawning. Creepers use mode 8 and effect
     /// 119 requires a target point. Apply the pet limit and [`Self::summon_setup`].
-    fn druid_summon(&mut self, player: UnitId, skill_id: i32, level: i32, row: &SkillRow) -> bool {
+    fn druid_summon(&mut self, player: UnitId, skill_id: i32, level: i32, row: &SkillRow, func: i32) -> bool {
         let (class, spawn_mode) = self.summon_class(skill_id);
         let pet_types = self.summon_rules().map_or(0, |r| r.pet_types.len() as i32);
         let pettype = i32::from(row.pettype as i8);
@@ -492,7 +499,7 @@ impl Ctx<'_> {
             let [x, y] = path.dynamic.as_ref().map_or(path.walk_target, |p| p.target);
             (i32::from(x), i32::from(y))
         };
-        let at = if row.srvdofunc == 119 {
+        let at = if func == 119 {
             if aim.0 == 0 || aim.1 == 0 {
                 return false;
             }
@@ -503,7 +510,7 @@ impl Ctx<'_> {
         let max = self.skill_calc_value(player, row.petmax, skill_id, level);
         let summon_level = self.skill_calc_value(player, row.calc[1], skill_id, level).max(1);
         let frame = self.now();
-        let mode = if row.srvdofunc == 115 { 8 } else { spawn_mode };
+        let mode = if func == 115 { 8 } else { spawn_mode };
         let request = SummonRequest {
             frame,
             owner: player,
@@ -512,14 +519,14 @@ impl Ctx<'_> {
             class,
             pettype,
             max,
-            mode: (row.srvdofunc == 115).then_some(8),
+            mode: (func == 115).then_some(8),
             summon_level,
             at,
         };
         self.st.combat.druid.summons.push(request);
         let cast = PetCast { owner: player, class, mode, flags: 1, at: aim, pet_type: pettype, skill_calc: max, function_id: 0 };
         let Some(pet) = self.create_summon(cast) else { return false };
-        self.summon_setup(row.srvdofunc, player, pet, skill_id, level, summon_level);
+        self.summon_setup(func, player, pet, skill_id, level, summon_level);
         true
     }
 

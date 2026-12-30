@@ -667,9 +667,10 @@ impl Ctx<'_> {
         let mode = if class == 6 && skill_id == skill::LEFT_HAND_SWING { 16 } else { row.anim };
         let (new_mode, anim_state, bonus) = match mode {
             // Werewolf and Werebear use the form's monster animation record.
-            7 | 11..=16 => {
+            7 | 8 | 11..=16 => {
                 let (fallback, bonus) = match mode {
                     7 => (arms.attack.clone(), anim::player_frame_bonus(class, arms.weapon_anim_class)),
+                    8 => (self.player_a2_record(class, arms.weapon_anim_class, &arms.attack), anim::player_frame_bonus(class, arms.weapon_anim_class)),
                     11 => (arms.throw.clone(), 0),
                     12 => (arms.kick.clone(), 0),
                     13 => (arms.skill1.clone(), 0),
@@ -727,7 +728,7 @@ impl Ctx<'_> {
                 (pmode::SEQUENCE, AnimState::init_sequence(record, table, speed), 0)
             }
             _ => {
-                self.unported(player, "skill anim mode outside Attack1, Cast, Throw and Sequence");
+                self.unported(player, "skill anim mode outside Attack1, Attack2, Cast, Throw and Sequence");
                 return;
             }
         };
@@ -800,6 +801,17 @@ impl Ctx<'_> {
         if !self.cancel_town_skill(player, skill_id) && !self.srv_start_skill(player, skill_id) {
             self.set_idle_mode(player);
         }
+    }
+
+    /// `{CLASS}A2{wclass}`, else the Attack1 record.
+    fn player_a2_record(&self, class: i32, wclass: u32, attack: &AnimRecord) -> AnimRecord {
+        self.st.combat.player_anim.as_ref()
+            .and_then(|anim| {
+                let token = anim.0.roster.tokens().get(usize::try_from(class).ok()?)?;
+                let wclass = WEAPON_CLASSES.get(wclass as usize)?;
+                anim.0.record(&format!("{token}A2{wclass}")).filter(|record| record.frames > 0).cloned()
+            })
+            .unwrap_or_else(|| attack.clone())
     }
 
     /// The Amazon's single arrows use the attack animation and a primary missile.
@@ -1046,7 +1058,12 @@ impl Ctx<'_> {
 
     // Fend uses its own stored victim and can seek a replacement.
     fn classic_javelin_strike(&self, player: UnitId, skill_id: i32) -> bool {
-        !self.st.rules.native_d2r && self.u(player).kind == UNIT_PLAYER && matches!(skill_id, 10 | 14 | 19 | 24 | 34)
+        if self.st.rules.native_d2r || self.u(player).kind != UNIT_PLAYER {
+            return false;
+        }
+        // Jab, Power Strike, Impale, Charged Strike and Lightning Strike by their h2h handler pairs.
+        let row = self.skill_row(skill_id);
+        row.range == 1 && matches!((row.srvstfunc, row.srvdofunc), (5, 7) | (6, 2) | (7, 2) | (6, 11) | (10, 14))
     }
 
     /// At an action marker, apply the skill effect and launch the primary missile before paying
@@ -1231,25 +1248,25 @@ impl Ctx<'_> {
                 self.sorc_do_func(player, skill_id, level, func);
                 true
             }
-            80 if classic_player => self.pal_do(player, skill_id, level),
+            80 if classic_player => self.pal_do_func(player, skill_id, level, func),
             64..=67 | 73 | 79..=82 | 150 => {
-                self.pal_do(player, skill_id, level) || self.u(player).kind != UNIT_PLAYER || !self.classic_paladin_melee(skill_id)
+                self.pal_do_func(player, skill_id, level, func) || self.u(player).kind != UNIT_PLAYER || !self.classic_paladin_melee(skill_id)
             }
-            116 => self.druid_do(player, skill_id, level),
-            114 | 115 | 119 => self.druid_do(player, skill_id, level) || self.st.rules.native_d2r,
-            117 | 118 | 120..=124 | 145 | 146 => self.druid_do(player, skill_id, level) || !classic_player,
-            9 if self.st.rules.native_d2r && skill_bar::native_frenzy(skill_id, &self.skill_row(skill_id)) => self.bar_do(player, skill_id, level),
-            9 | 70 | 71 | 74 if classic_player => self.bar_do(player, skill_id, level),
+            116 => self.druid_do_func(player, skill_id, level, func),
+            114 | 115 | 119 => self.druid_do_func(player, skill_id, level, func) || self.st.rules.native_d2r,
+            117 | 118 | 120..=124 | 145 | 146 => self.druid_do_func(player, skill_id, level, func) || !classic_player,
+            9 if self.st.rules.native_d2r && skill_bar::native_frenzy(skill_id, &self.skill_row(skill_id)) => self.bar_do_func(player, skill_id, level, func),
+            9 | 70 | 71 | 74 if classic_player => self.bar_do_func(player, skill_id, level, func),
             9 | 68..=72 | 74..=78 | 168 | 170 => {
-                self.bar_do(player, skill_id, level);
+                self.bar_do_func(player, skill_id, level, func);
                 true
             }
             // Frost Nova and Nova select the target-centered ring through ItemEffect.
             36 => self.ass_srv_do(player, func, skill_id, level),
-            47 if !self.st.rules.native_d2r => self.ass_do(player, skill_id, level),
-            33..=54 | 142 | 143 => self.ass_do(player, skill_id, level) || !classic_player,
-            30..=32 | 55..=63 => self.nec_do_func(player, skill_id, level) || !classic_player,
-            83..=112 | 125..=141 | 147..=149 | 152 | 169 | 171 => self.mon_do(player, skill_id, level),
+            47 if !self.st.rules.native_d2r => self.ass_do_func(player, skill_id, level, func),
+            33..=54 | 142 | 143 => self.ass_do_func(player, skill_id, level, func) || !classic_player,
+            30..=32 | 55..=63 => self.nec_do_with_func(player, skill_id, level, func) || !classic_player,
+            83..=112 | 125..=141 | 147..=149 | 152 | 169 | 171 => self.mon_do_func(player, skill_id, level, func),
             167 if self.st.rules.native_d2r && skill_id == skill_miasma::CHAINS => self.miasma_chains(player, level),
             _ => {
                 self.unported(player, "skill do function outside the ported Amazon, Sorceress, Paladin, Druid, Barbarian, Assassin and Necromancer sets");
@@ -2300,5 +2317,172 @@ impl Ctx<'_> {
                 }
             }
         }
+    }
+}
+#[cfg(test)]
+mod reassigned_skill_tests {
+    use super::*;
+    use crate::monster::live::Area;
+    use crate::monster::live_tests::kill_award_area;
+    use crate::monster::tables::AnimData;
+
+    const PLAYER: UnitId = 0;
+    const ALLY: UnitId = 1;
+
+    fn row(anim: i32, range: i32, srvstfunc: i32, srvdofunc: i32) -> SkillRow {
+        SkillRow {
+            native: true, flags: 0x400, anim, range, srvstfunc, srvdofunc, srvmissile: [-1; 4], passivestat: [-1; 5],
+            aurastate: -1, passivestate: -1, delay: -1, global_delay: -1, ..Default::default()
+        }
+    }
+
+    fn area(rows: &[(usize, SkillRow)]) -> Area {
+        let mut area = kill_award_area();
+        area.st.rules.native_d2r = false;
+        area.st.rules.states.flags.resize(186, 0);
+        let mut skills = vec![SkillRow::default(); rows.iter().map(|&(id, _)| id).max().unwrap_or(0) + 1];
+        for &(id, row) in rows {
+            skills[id] = row;
+            area.st.combat.set_player_skill(PLAYER, id as i32, 1);
+        }
+        let missiles = vec![MissileRow { range: 20, vel: 16, ..Default::default() }];
+        area.st.combat.rules = Some(CombatRules { skills: skills.into(), missiles: missiles.into(), ..Default::default() });
+        area.st.units[PLAYER as usize].class = 0;
+        area
+    }
+
+    fn arms() -> Arms {
+        Arms { attack: AnimRecord { frames: 0xA00, ..AnimRecord::default_record() }, ..Default::default() }
+    }
+
+    fn anim_data(name: &str, frames: u32) -> AnimData {
+        let mut key = [0u8; 8];
+        key[..name.len()].copy_from_slice(name.as_bytes());
+        let hash = name.bytes().map(u32::from).sum::<u32>() & 0xFF;
+        let mut bytes = Vec::new();
+        for bucket in 0..256 {
+            bytes.extend(u32::from(bucket == hash).to_le_bytes());
+            if bucket == hash {
+                bytes.extend(key);
+                bytes.extend(frames.to_le_bytes());
+                bytes.extend(256i32.to_le_bytes());
+                bytes.extend([0u8; 144]);
+            }
+        }
+        AnimData::parse(&bytes).unwrap()
+    }
+
+    #[test]
+    fn attack2_skill_starts_with_its_record_or_the_attack1_record() {
+        let present = format!("AMA2{}", WEAPON_CLASSES[0]);
+        for (record, frames) in [(None, 0xA00), (Some("AMA1XXX"), 0xA00), (Some(present.as_str()), 0xC00)] {
+            let mut area = area(&[(7, row(8, 0, 0, 0))]);
+            area.st.combat.player_anim = record.map(|name| crate::monster::live::combat::item_bridge::PlayerAnim(anim_data(name, 0xC00).into()));
+            area.with_ctx(|ctx| {
+                ctx.start_skill(PLAYER, Some(2), 7, &arms());
+                assert_eq!(ctx.u(PLAYER).mode, pmode::ATTACK2, "{record:?}");
+                assert_eq!(ctx.u(PLAYER).anim.frame_count, frames << 8, "{record:?}");
+            });
+            assert!(!area.st.events.iter().any(|event| matches!(event, Event::Unported { .. })), "{record:?}");
+        }
+    }
+
+    #[test]
+    fn attack2_skill_runs_its_start_function() {
+        let mut area = area(&[(7, row(8, 0, 71, 0))]);
+        area.with_ctx(|ctx| {
+            ctx.start_skill(PLAYER, Some(2), 7, &arms());
+            assert_ne!(ctx.u(PLAYER).mode, pmode::ATTACK2, "the refusing start idles the caster");
+        });
+    }
+
+    #[test]
+    fn javelin_recheck_follows_the_row_not_the_skill_id() {
+        let stock = [(10, 5, 7), (14, 6, 2), (19, 7, 2), (24, 6, 11), (34, 10, 14)];
+        for (id, start, func) in stock {
+            let mut area = area(&[(id, SkillRow { srvmissile: [0, -1, -1, -1], ..row(7, 1, start, func) })]);
+            area.st.combat.sorc.cursor.insert(PLAYER, (106, 102));
+            area.with_ctx(|ctx| {
+                assert!(ctx.classic_javelin_strike(PLAYER, id as i32), "stock skill {id}");
+                ctx.spawn_missile_function(PLAYER, id as i32);
+                assert!(ctx.st.combat.flights.is_empty(), "stock skill {id} needs a victim");
+            });
+        }
+        for (id, reassigned) in [(24, SkillRow { srvmissile: [0, -1, -1, -1], ..row(7, 2, 0, 0) }), (34, row(10, 0, 0, 18))] {
+            let mut area = area(&[(id, reassigned)]);
+            area.st.combat.sorc.cursor.insert(PLAYER, (106, 102));
+            area.with_ctx(|ctx| {
+                assert!(!ctx.classic_javelin_strike(PLAYER, id as i32), "reassigned skill {id}");
+                ctx.spawn_missile_function(PLAYER, id as i32);
+                assert_eq!(ctx.st.combat.flights.len(), usize::from(id == 24), "reassigned skill {id}");
+            });
+        }
+    }
+
+    #[test]
+    fn reassigned_paladin_ids_keep_a_cast_on_an_ally() {
+        for (id, reassigned, kept) in [(96, row(10, 0, 0, 68), true), (111, row(10, 0, 0, 0), true), (96, row(7, 1, 29, 64), false)] {
+            // Flag bit 20 makes the strike's mode-start check refuse an ally.
+            let mut area = area(&[(id, SkillRow { flags: 0x10_0400, ..reassigned })]);
+            area.with_ctx(|ctx| {
+                assert_eq!(ctx.classic_paladin_melee(id as i32), !kept, "skill {id}");
+                ctx.start_skill(PLAYER, Some(ALLY), id as i32, &arms());
+                let mode = if kept { pmode::CAST } else { pmode::ATTACK1 };
+                assert_eq!(ctx.u(PLAYER).mode == mode, kept, "skill {id}");
+            });
+        }
+    }
+
+    fn grant(area: &mut Area, state: u32, skill: u32) {
+        let states = area.st.rules.states.clone();
+        let player = &mut area.st.units[PLAYER as usize];
+        let mut list = StatList::new(0, 0, player.kind, player.guid);
+        list.state = state;
+        list.skill = skill;
+        player.states.attach(list);
+        player.states.set(&states, state, true);
+    }
+
+    #[test]
+    fn holy_shield_needs_a_list_from_a_holy_shield_skill() {
+        let poison = SkillRow { aurastate: 101, ..row(10, 0, 0, 17) };
+        let holy_shield = SkillRow { aurastate: 101, ..row(10, 0, 36, 18) };
+        for (skill, source, expected) in [(53, poison, false), (117, holy_shield, true)] {
+            let mut area = area(&[(skill, source)]);
+            grant(&mut area, 101, skill as u32);
+            area.with_ctx(|ctx| {
+                assert_eq!(ctx.has_holy_shield(PLAYER), expected, "skill {skill}");
+                assert_eq!(ctx.holy_shield_defense_percent(PLAYER), 0, "skill {skill} without a shield");
+            });
+        }
+        let mut bare = area(&[]);
+        grant(&mut bare, 101, 0);
+        bare.st.combat.rules = None;
+        assert!(bare.with_ctx(|ctx| ctx.has_holy_shield(PLAYER)));
+    }
+
+    #[test]
+    fn blaze_and_skeleton_mastery_states_need_a_granting_skill() {
+        let shout = SkillRow { aurastate: 13, ..row(10, 0, 0, 17) };
+        let blaze = SkillRow { aurastate: 13, srvmissile: [-1, 0, -1, -1], ..row(10, 0, 0, 23) };
+        for (source, expected) in [(shout, false), (blaze, true)] {
+            let mut area = area(&[(46, source)]);
+            grant(&mut area, 13, 46);
+            assert_eq!(area.with_ctx(|ctx| ctx.has_blaze(PLAYER)), expected);
+        }
+        let mastery = SkillRow { passivestate: 97, ..row(10, 0, 0, 0) };
+        for (source, expected) in [(row(10, 0, 0, 0), false), (mastery, true)] {
+            assert_eq!(area(&[(69, source)]).with_ctx(|ctx| ctx.grants_skeleton_mastery()), expected);
+        }
+    }
+
+    #[test]
+    fn sanctuary_state_comes_from_the_undead_damage_aura() {
+        use crate::monster::defense::sanctuary_state_from_skills;
+        let stance = SkillRow { aurastate: 47, ..row(10, 0, 0, 66) };
+        let sanctuary = SkillRow { passivestat: [122, 124, -1, -1, -1], ..stance };
+        assert_eq!(sanctuary_state_from_skills(&[stance]), None);
+        assert_eq!(sanctuary_state_from_skills(&[stance, sanctuary]), Some(47));
+        assert_eq!(sanctuary_state_from_skills(&[]), Some(47));
     }
 }

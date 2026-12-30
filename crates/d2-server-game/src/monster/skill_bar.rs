@@ -961,9 +961,16 @@ impl Ctx<'_> {
     // ---- do functions ----
 
     /// Dispatch Barbarian skill effects, including the native movement variants.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn bar_do(&mut self, player: UnitId, skill_id: i32, level: i32) -> bool {
+        let func = self.skill_row(skill_id).srvdofunc;
+        self.bar_do_func(player, skill_id, level, func)
+    }
+
+    /// Dispatch a specific Barbarian effect function (used by `dispatch_srvdofunc` and charge releases).
+    pub(super) fn bar_do_func(&mut self, player: UnitId, skill_id: i32, level: i32, func: i32) -> bool {
         let row = self.skill_row(skill_id);
-        let ok = match row.srvdofunc {
+        let ok = match func {
             9 => self.frenzy(player, skill_id, level, &row),
             68 => self.war_cry(player, skill_id, level, &row),
             69 => self.find_potion(player, skill_id, level, &row),
@@ -1002,7 +1009,7 @@ impl Ctx<'_> {
             _ => false,
         };
         let frame = self.now();
-        self.barb_log(BarbEvent::Skill { frame, unit: player, skill: skill_id, level, func: row.srvdofunc, ok });
+        self.barb_log(BarbEvent::Skill { frame, unit: player, skill: skill_id, level, func, ok });
         ok
     }
 

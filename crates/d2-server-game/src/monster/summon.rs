@@ -1394,9 +1394,18 @@ impl Ctx<'_> {
         }
     }
 
+    /// State 97 is Skeleton Mastery only when a passive without handlers or stats grants it.
+    pub(super) fn grants_skeleton_mastery(&self) -> bool {
+        self.combat_rules().map(|r| &r.skills).filter(|s| !s.is_empty()).is_none_or(|skills| {
+            skills.iter().any(|row| {
+                row.passivestate == STATE_SKEL_MASTERY as i32 && row.srvstfunc == 0 && row.srvdofunc == 0 && row.passivestat[0] < 0
+            })
+        })
+    }
+
     /// The `skel_mastery` state list's `modifierlist_level` (1 without the state).
     fn skeleton_mastery_level(&self, unit: UnitId) -> i32 {
-        if !self.u(unit).state(STATE_SKEL_MASTERY) {
+        if !self.u(unit).state(STATE_SKEL_MASTERY) || !self.grants_skeleton_mastery() {
             return 1;
         }
         self.u(unit).states.by_state(STATE_SKEL_MASTERY).map_or(1, |i| self.u(unit).states.lists[i].base(skill_sor::STAT_MODIFIER_LEVEL))

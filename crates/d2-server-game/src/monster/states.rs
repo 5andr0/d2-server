@@ -1,9 +1,11 @@
 //! Unit states, timed stat lists, expiry handlers and full and incremental state messages.
 
 use std::io;
+use std::sync::Arc;
 
 use d2_gs::unit_states::{SendWidth, StateMessage, StateStat};
 
+use crate::item::statlist::{StateOps, build_stat_costs};
 use crate::preset_resources::table_records;
 
 pub(crate) const STATES_MEMBER: &str = r"data\global\excel\states.bin";
@@ -56,6 +58,8 @@ pub(crate) struct StateRules {
     /// Flag bits per state, little endian.
     pub(crate) flags: Vec<u64>,
     pub(crate) stats: Vec<StatSend>,
+    /// ItemStatCost `op` formulas that state lists evaluate.
+    pub(crate) ops: Arc<StateOps>,
 }
 
 impl StateRules {
@@ -69,6 +73,7 @@ impl StateRules {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "states.bin holds 0x100 or more states"));
         }
         let (_, rows) = table_records(itemstatcost, "itemstatcost.bin", ITEMSTATCOST_STRIDE)?;
+        let costs: Vec<Vec<u8>> = rows.chunks_exact(ITEMSTATCOST_STRIDE).map(<[u8]>::to_vec).collect();
         let stats = rows
             .chunks_exact(ITEMSTATCOST_STRIDE)
             .map(|row| StatSend {
@@ -79,7 +84,8 @@ impl StateRules {
                 val_shift: row[0x18],
             })
             .collect();
-        Ok(Self { flags, stats })
+        let ops = Arc::new(StateOps::new(&build_stat_costs(&costs)));
+        Ok(Self { flags, stats, ops })
     }
 
     /// Look up a flag in byte `0x10 + bit / 8`. Unknown states and bits outside the indexed
@@ -218,6 +224,8 @@ impl StatList {
 pub(crate) struct UnitStates {
     active: StateMask,
     changed: StateMask,
+    /// The `op` formulas of the rules these states were set under.
+    pub(crate) ops: Option<Arc<StateOps>>,
     /// Attached lists, oldest first: the active head is the last entry.
     pub(crate) lists: Vec<StatList>,
 }
@@ -248,6 +256,13 @@ impl UnitStates {
         states
     }
 
+    /// Keep the rules' `op` formulas so that derived stats follow every later list change.
+    pub(crate) fn bind(&mut self, rules: &StateRules) {
+        if self.ops.is_none() {
+            self.ops = Some(Arc::clone(&rules.ops));
+        }
+    }
+
     /// Snapshot active bits without copying timed stat lists or pending updates.
     pub(crate) fn active_mask(&self) -> StateMask {
         self.active
@@ -263,6 +278,7 @@ impl UnitStates {
         if !rules.valid(state) {
             return;
         }
+        self.bind(rules);
         let (word, bit) = (state as usize >> 5, 1u32 << (state & 31));
         let was = self.active[word] & bit != 0;
         if on {
@@ -278,6 +294,7 @@ impl UnitStates {
     /// Initialize a state without marking a change. The first full update includes it.
     pub(crate) fn set_from_creation(&mut self, rules: &StateRules, state: u32) {
         if rules.valid(state) {
+            self.bind(rules);
             self.active[state as usize >> 5] |= 1 << (state & 31);
         }
     }
@@ -500,7 +517,7 @@ mod tests {
         // velocitypercent-like: 8 bits signed; a 3-bit unsigned stat with a 2-bit parameter.
         stats[67] = StatSend { bits: 8, signed: true, ..Default::default() };
         stats[70] = StatSend { bits: 3, param_bits: 2, ..Default::default() };
-        StateRules { flags, stats }
+        StateRules { flags, stats, ..Default::default() }
     }
 
     #[test]
