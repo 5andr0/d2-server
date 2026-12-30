@@ -1,5 +1,7 @@
 //! Departure releases every pet list after saving, without retaining a hireling for revival.
 
+use std::collections::BTreeSet;
+
 use crate::{
     egress::frame::Game,
     monster::{ai::{UNIT_PLAYER, UnitId}, live::{Area, Ctx, combat::{flush_direct, merc_load::PETTYPE_HIREABLE}}},
@@ -7,9 +9,8 @@ use crate::{
 
 impl Area {
     pub(crate) fn free_departing_pets(&mut self, game: &mut Game, client: usize) {
-        let Some(owner) = self.st.units.iter().find(|u| u.kind == UNIT_PLAYER && u.client == Some(client)).map(|u| u.id) else {
-            return;
-        };
+        self.forget_hirelings(client);
+        let Some(owner) = self.player_of(client) else { return };
         let Some(lists) = self.st.combat.summon.pets.remove(&owner) else { return };
         self.with_ctx(|ctx| {
             for (index, list) in lists.into_iter().enumerate().skip(1) {
@@ -22,15 +23,43 @@ impl Area {
                 }
             }
         });
+        self.forget_pet_owner(owner);
+        // Deliver the summon log before disconnect callbacks and any immediate rejoin.
+        flush_direct(&mut self.st, game);
+    }
+
+    /// Free the pets of a joiner nobody has seen, with the `hireling` that may not be listed yet.
+    pub(crate) fn discard_joining_pets(&mut self, client: usize, hireling: Option<u32>) {
+        self.forget_hirelings(client);
+        let Some(owner) = self.player_of(client) else { return };
+        let lists = self.st.combat.summon.pets.remove(&owner).unwrap_or_default();
+        let pets: BTreeSet<u32> = lists.into_iter().flat_map(|list| list.pets).chain(hireling).collect();
+        self.with_ctx(|ctx| {
+            for guid in pets {
+                if let Some(pet) = ctx.find_monster(guid) {
+                    ctx.free_unlisted_hireling(pet);
+                }
+            }
+        });
+        self.forget_pet_owner(owner);
+    }
+
+    fn player_of(&self, client: usize) -> Option<UnitId> {
+        self.st.units.iter().find(|u| u.kind == UNIT_PLAYER && u.client == Some(client)).map(|u| u.id)
+    }
+
+    fn forget_pet_owner(&mut self, owner: UnitId) {
         self.st.combat.summon.necro_pet.remove(&owner);
         self.st.combat.summon.skill_order.remove(&owner);
         self.st.combat.merc.pet_data.retain(|&(unit, _), _| unit != owner);
+    }
+
+    /// The equipment is restored before the hireling, so it can exist without one.
+    fn forget_hirelings(&mut self, client: usize) {
         if let Some(loot) = self.st.loot.as_mut() {
             loot.inventory(client).hireling = None;
             loot.remove_hireling_inventories(|h| h.owner_client == client);
         }
-        // Deliver the summon log before disconnect callbacks and any immediate rejoin.
-        flush_direct(&mut self.st, game);
     }
 }
 

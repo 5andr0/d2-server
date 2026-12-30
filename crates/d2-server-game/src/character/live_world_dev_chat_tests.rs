@@ -228,6 +228,7 @@ fn synthetic_world() -> LiveWorld {
         party: live_party::PartyControl::default(),
         npc: live_world_npc::NpcHost::new(Some(Arc::new(npc_tables))),
         data_root: DataRoot::legacy("."),
+        joining: None,
         expansion: true,
         sync_warp: live_world_points::SyncWarpState::default(),
         save_file_requests: VecDeque::new(),

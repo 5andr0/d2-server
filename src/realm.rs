@@ -2789,10 +2789,10 @@ impl RealmApplication<'_> {
         if native {
             world.configure_terror_zones(enabled, creator);
         }
-        world.admit(peer, client, &player, bootstrap, priming_at, queue_load)?;
         if let Some(stash) = stash {
-            world.validate_shared_stash(peer, &stash).map_err(multi_peer::AdmitError::Rejected)?;
+            world.validate_shared_stash(&player, &stash).map_err(multi_peer::AdmitError::Rejected)?;
         }
+        world.stage_admit(peer, client, &player, bootstrap, priming_at, queue_load)?;
         if native {
             let original = world.save_state(peer);
             self.character_mut(peer)?
@@ -2800,6 +2800,8 @@ impl RealmApplication<'_> {
                 .establish_baseline(original)
                 .map_err(multi_peer::AdmitError::Rejected)?;
         }
+        let world = self.live.as_mut().and_then(LiveRealm::installed).expect("installed above");
+        world.commit_admit(peer)?;
         Ok(())
     }
     fn claim_realm_at(

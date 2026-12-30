@@ -458,15 +458,9 @@ impl LiveWorld {
         }
         let registered_base = self.area.register_act_map(act, rules, classes, regions, map);
         debug_assert_eq!(registered_base, room_base);
-        let mut env = ActEnvironment::new();
+        let env = self.new_environment(act);
         if let Some(quests) = self.area.quests_mut() {
             quests.acts_loaded[idx] = true;
-            // A saved eclipse can be pending while only Act I is loaded. Apply it
-            // before the first traveller or joining player samples the new clock.
-            if act == 1 {
-                crate::quest::acts::init_tainted_sun_for_act(quests, act);
-                quests.requests.retain(|request| !super::apply_sun_request(&mut env, request));
-            }
             if source.staff_tomb_level != 0 {
                 quests.staff_tomb_level = Some(source.staff_tomb_level);
             }
@@ -486,6 +480,27 @@ impl LiveWorld {
             env_active: true,
         });
         Ok(())
+    }
+
+    /// A saved eclipse can be pending while only Act I is loaded. Apply it
+    /// before the first traveller or joining player samples the new clock.
+    fn new_environment(&mut self, act: u8) -> ActEnvironment {
+        let mut env = ActEnvironment::new();
+        if act == 1
+            && let Some(quests) = self.area.quests_mut()
+        {
+            crate::quest::acts::init_tainted_sun_for_act(quests, act);
+            quests.requests.retain(|request| !super::apply_sun_request(&mut env, request));
+        }
+        env
+    }
+
+    /// Start an installed act's clock over, without the eclipse of a joiner who was turned away.
+    pub(super) fn restart_environment(&mut self, act: u8) {
+        let env = self.new_environment(act);
+        if let Some(slot) = &mut self.acts[usize::from(act)] {
+            slot.env = env;
+        }
     }
 
     /// Whether `client` waits for an act build (`PendingTravel`).

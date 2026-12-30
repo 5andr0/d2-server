@@ -196,7 +196,11 @@ impl NativeItems {
         let Some(saved) = &self.golem else { return Ok(None) };
         let guid = loot.restore_golem_item(&saved.tree(), (0, 0), None).ok_or_else(|| invalid("invalid native golem item"))?;
         let root = loot.items.iter_mut().find(|g| g.item.guid == guid).ok_or_else(|| invalid("missing native golem item"))?;
-        native::bind(&loot.data.tables, std::slice::from_mut(&mut root.item), std::slice::from_ref(saved)).map_err(invalid)?;
+        let bound = native::bind(&loot.data.tables, std::slice::from_mut(&mut root.item), std::slice::from_ref(saved));
+        if let Err(error) = bound {
+            loot.discard_unplaced_item(guid);
+            return Err(invalid(error));
+        }
         Ok(Some(guid))
     }
 
