@@ -1,6 +1,7 @@
 //! Interruption of pending player interactions by combat and spellcasting.
 
 use super::*;
+use super::skill_ass::AssEvent;
 use crate::item::pickup::UNIT_ITEM;
 use crate::item::walk::{WalkAction, WalkRequest};
 
@@ -1040,4 +1041,115 @@ fn knockback_retries_a_new_pickup_at_the_final_cell() {
     assert!(!area.st.pending_interacts.contains_key(&0));
     let inventory = area.st.loot.as_mut().unwrap().inventory(0);
     assert_eq!(inventory.items[inventory.hand_item().unwrap()].guid, guid);
+}
+
+const CLAW_SEQUENCE: i32 = 326;
+const OTHER_CLAW_SEQUENCE: i32 = 327;
+
+// Mirrors an SQ claw row: seqnum 16, interrupt and UseAttackRate set, stfunc 23, dofunc 35.
+fn claw_sequence_area(dual: bool, d2r: bool, seqinput: i32) -> Area {
+    let mut area = melee_area();
+    if d2r {
+        area.st.rules.native_d2r = true;
+    }
+    let row = SkillRow {
+        anim: pmode::SEQUENCE as i32, seqnum: 16, seqinput, srvstfunc: 23, srvdofunc: 35,
+        srvmissile: [-1; 4], delay: -1, flags: (0x80 << 24) | (1 << 19) | 0x400,
+        aurastate: 122, aurastat: [100; 6], ..Default::default()
+    };
+    let mut rows = vec![SkillRow::default(); 328];
+    rows[CLAW_SEQUENCE as usize] = row;
+    rows[OTHER_CLAW_SEQUENCE as usize] = row;
+    let classes = vec![ClassLevel::default(); 7];
+    area.st.combat.rules = Some(CombatRules { classes, skills: rows.into(), ..Default::default() });
+    area.st.rules.states.flags.resize(200, 0);
+    area.st.rules.states.stats.resize(400, Default::default());
+    area.st.units[0].class = 6;
+    area.st.units[0].class_id = 6;
+    for skill in [CLAW_SEQUENCE, OTHER_CLAW_SEQUENCE] {
+        area.st.combat.set_player_skill(0, skill, 1);
+    }
+    area.st.units[1].set(stat::HITPOINTS, 1000 << 8);
+    let claw = |guid| Equipped {
+        guid,
+        profile: WeaponProfile { types: vec![crate::item::tables::item_type::WEAPON], ..Default::default() },
+        ..Default::default()
+    };
+    let arms = Arms {
+        weapon: Some(claw(1)),
+        other: dual.then(|| claw(2)),
+        weapon_anim_class: if dual { 13 } else { 12 },
+        sequence: AnimRecord { speed: 256, ..AnimRecord::default_record() },
+        ..Default::default()
+    };
+    area.st.combat.arms.insert(0, arms);
+    area
+}
+
+/// Issue the unit command each tick in `repeats` and return the ticks on which strikes ran.
+fn claw_strikes(area: &mut Area, repeats: &[u32], until: u32) -> Vec<u32> {
+    let repeat = |area: &mut Area| {
+        area.player_right_attack(&game(), 0, UNIT_MONSTER, ZOMBIE_GUID);
+    };
+    area.select_skill(0, CLAW_SEQUENCE, false);
+    repeat(area);
+    assert_eq!((area.st.units[0].mode, area.st.combat.current_skill.get(&0)), (pmode::SEQUENCE, Some(&CLAW_SEQUENCE)));
+    for tick in 1..=until {
+        step_player(area);
+        if repeats.contains(&tick) {
+            repeat(area);
+        }
+    }
+    area.st.combat.ass.log.iter().filter_map(|e| match e {
+        AssEvent::Skill { frame, func: 35, .. } => Some(*frame),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn repeating_a_sequence_skill_keeps_its_pending_strikes() {
+    let mut failures = Vec::new();
+    for d2r in [false, true] {
+        for (dual, repeats, strikes) in [
+            (false, &[7][..], &[9][..]),
+            (false, &[1, 3, 5, 7, 8], &[9]),
+            (true, &[7], &[9, 15]),
+            (true, &[10], &[9, 15]),
+            (true, &[1, 3, 5, 7, 10, 12, 14], &[9, 15]),
+        ] {
+            let mut area = claw_sequence_area(dual, d2r, 0);
+            let ran = claw_strikes(&mut area, repeats, 40);
+            if (ran.as_slice(), area.st.units[0].mode) != (strikes, pmode::NEUTRAL) {
+                failures.push(format!("d2r {d2r}, dual {dual}, repeats {repeats:?}: strikes {ran:?}, want {strikes:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn a_sequence_skill_restarts_once_its_last_strike_has_run() {
+    for d2r in [false, true] {
+        for (dual, last) in [(false, 9), (true, 15)] {
+            let mut area = claw_sequence_area(dual, d2r, 0);
+            claw_strikes(&mut area, &[], last);
+            let timers = swing_timers(&area);
+            area.player_right_attack(&game(), 0, UNIT_MONSTER, ZOMBIE_GUID);
+            assert_ne!(swing_timers(&area), timers, "d2r {d2r}, dual {dual}");
+            assert!(!area.st.combat.do_done.contains(&0));
+        }
+    }
+}
+
+#[test]
+fn another_skill_or_an_input_sequence_still_replaces_a_pending_strike() {
+    for (seqinput, next) in [(0, OTHER_CLAW_SEQUENCE), (10, CLAW_SEQUENCE)] {
+        let mut area = claw_sequence_area(false, false, seqinput);
+        claw_strikes(&mut area, &[], 7);
+        let timers = swing_timers(&area);
+        area.select_skill(0, next, false);
+        area.player_right_attack(&game(), 0, UNIT_MONSTER, ZOMBIE_GUID);
+        assert_eq!(area.st.combat.current_skill[&0], next);
+        assert_ne!(swing_timers(&area), timers, "seqinput {seqinput}, next {next}");
+    }
 }
