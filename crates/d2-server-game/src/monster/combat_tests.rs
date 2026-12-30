@@ -2808,6 +2808,8 @@ mod bow_hands;
 mod ass_tests;
 #[path = "kick_boots_tests.rs"]
 mod kick_boots;
+#[path = "item_event_state_tests.rs"]
+mod item_event_state;
 #[path = "nec_tests.rs"]
 mod nec;
 #[path = "demon_tests.rs"]

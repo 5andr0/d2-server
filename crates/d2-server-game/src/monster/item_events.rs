@@ -73,31 +73,15 @@ pub(crate) fn open_wounds_hp_regen(level: i32) -> i32 {
     }
 }
 
-/// Include player skill bonuses that share a callback with equipment.
+/// Equipment and every attached state list share one queue-2 callback per packed stat key.
 pub(crate) fn sync_player_item_events(st: &mut State, unit: UnitId) {
-    let mut item_stats = st.units[unit as usize].item_stats.clone();
-    // Siphon and equipment share a single callback for each after-kill stat.
-    // The callback reads the combined value from the unit when the kill occurs.
-    if st.rules.native_d2r {
-        let states = &st.units[unit as usize].states;
-        if let Some(index) = skill_hex::siphon_state(st).and_then(|state| states.by_state(state)) {
-            for &(key, value) in &states.lists[index].stats {
-                if value != 0 {
-                    item_stats.insert(key, value);
-                }
-            }
-        }
+    let player = &st.units[unit as usize];
+    let mut stats = player.item_stats.clone();
+    for &(key, value) in player.states.lists.iter().flat_map(|list| &list.stats) {
+        let total = stats.entry(key).or_insert(0);
+        *total = total.wrapping_add(value);
     }
-    // A consumed Goatman grants Crushing Blow even with no equipment. Merge
-    // the packed keys so an equipped source still triggers only one roll.
-    if st.rules.native_d2r {
-        for list in &st.units[unit as usize].states.lists {
-            if list.skill == skill_demons::CONSUME as u32 {
-                item_stats.extend(list.stats.iter().copied().filter(|&(_, value)| value != 0));
-            }
-        }
-    }
-    sync_item_events(st, unit, &item_stats);
+    sync_item_events(st, unit, &stats);
 }
 
 /// Refresh queue 2 from nonzero carried stats with item events in `ItemStatCost`. Register both

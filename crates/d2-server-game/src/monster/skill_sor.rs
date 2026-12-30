@@ -649,16 +649,12 @@ impl Ctx<'_> {
         if row.aurastat[0] < -1 || row.aurastate < 0 {
             return false;
         }
-        let hex = self.st.rules.native_d2r && skill_hex::is_hex(skill_id);
-        if hex {
+        if self.st.rules.native_d2r && skill_hex::is_hex(skill_id) {
             self.update_state_group(player, row.aurastate, false);
         }
         let Some(index) = self.skill_state(player, player, skill_id, level, row) else { return false };
         self.set_passive_stats(player, index, skill_id, level, row);
         self.set_aura_events(player, skill_id, level, row);
-        if hex && skill_id == skill_hex::SIPHON {
-            item_events::sync_player_item_events(self.st, player);
-        }
         true
     }
 
@@ -1282,6 +1278,10 @@ impl Ctx<'_> {
     /// Dispatch matching events newest first. Remove one-shot entries after use and return the
     /// last result.
     pub(crate) fn dispatch_sorc_events(&mut self, kind: u8, unit: UnitId, other: Other, mut damage: Option<&mut Damage>) -> i32 {
+        // Player state lists change on many paths, so their item events are derived at use.
+        if self.u(unit).kind == UNIT_PLAYER {
+            item_events::sync_player_item_events(self.st, unit);
+        }
         let Some(events) = self.st.combat.sorc.unit_events.get(&unit).cloned() else { return 0 };
         let mut result = 0;
         for event in events.into_iter().filter(|e| e.kind == kind) {

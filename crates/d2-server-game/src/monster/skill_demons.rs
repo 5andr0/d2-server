@@ -335,13 +335,11 @@ impl Ctx<'_> {
             }
         }
         self.reconcile_state_vitals(caster);
-        item_events::sync_player_item_events(self.st, caster);
         self.remove_pet_by_guid(caster, self.u(pet).guid, true);
         true
     }
 
     pub(in crate::monster::live) fn consume_expired(&mut self, caster: UnitId) {
-        item_events::sync_player_item_events(self.st, caster);
         let max = self.u(caster).stat(stat::MAXHP);
         if self.u(caster).stat(stat::HITPOINTS) > max {
             self.um(caster).set(stat::HITPOINTS, max);
