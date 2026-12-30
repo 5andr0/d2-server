@@ -74,6 +74,7 @@ pub(crate) fn open_wounds_hp_regen(level: i32) -> i32 {
 }
 
 /// Equipment and every attached state list share one queue-2 callback per packed stat key.
+/// No list is filtered out: `UnitStates::stat` reads them all, foreign-owned party auras included.
 pub(crate) fn sync_player_item_events(st: &mut State, unit: UnitId) {
     let player = &st.units[unit as usize];
     let mut stats = player.item_stats.clone();
@@ -82,6 +83,19 @@ pub(crate) fn sync_player_item_events(st: &mut State, unit: UnitId) {
         *total = total.wrapping_add(value);
     }
     sync_item_events(st, unit, &stats);
+}
+
+/// Call after state stats are written or detached. `stats` are the ids touched, so a stat
+/// that dropped to zero still unregisters; other ids cost one table lookup.
+pub(crate) fn sync_state_item_events(st: &mut State, unit: UnitId, stats: impl IntoIterator<Item = i32>) {
+    if st.units[unit as usize].kind != UNIT_PLAYER {
+        return;
+    }
+    let Some(events) = st.combat.rules.as_ref().map(|r| &r.summon.stat_events) else { return };
+    let has_event = |id: i32| usize::try_from(id).ok().and_then(|i| events.get(i)).is_some_and(|ev| ev[0] > 0);
+    if stats.into_iter().any(has_event) {
+        sync_player_item_events(st, unit);
+    }
 }
 
 /// Refresh queue 2 from nonzero carried stats with item events in `ItemStatCost`. Register both

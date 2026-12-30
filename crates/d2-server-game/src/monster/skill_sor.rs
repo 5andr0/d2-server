@@ -595,6 +595,7 @@ impl Ctx<'_> {
                 list.set_stat(stat::OTHER_ANIMRATE, value, 0);
             }
         }
+        item_events::sync_state_item_events(self.st, unit, row.aurastat);
         self.update_anim_speed(unit);
     }
 
@@ -611,6 +612,7 @@ impl Ctx<'_> {
         let list = &mut self.um(unit).states.lists[index];
         list.set_stat(STAT_MODIFIER_SKILL, skill_id, 0);
         list.set_stat(STAT_MODIFIER_LEVEL, level, 0);
+        item_events::sync_state_item_events(self.st, unit, row.passivestat);
     }
 
     /// Replace queue-one events for this aura with up to three new handlers.
@@ -720,6 +722,7 @@ impl Ctx<'_> {
             let value = self.skill_calc_value(player, row.aurastatcalc[k], skill_id, level);
             self.um(target).states.lists[index].set_stat(id as u32, value, 0);
         }
+        item_events::sync_state_item_events(self.st, target, row.aurastat);
         true
     }
 
@@ -1278,10 +1281,6 @@ impl Ctx<'_> {
     /// Dispatch matching events newest first. Remove one-shot entries after use and return the
     /// last result.
     pub(crate) fn dispatch_sorc_events(&mut self, kind: u8, unit: UnitId, other: Other, mut damage: Option<&mut Damage>) -> i32 {
-        // Player state lists change on many paths, so their item events are derived at use.
-        if self.u(unit).kind == UNIT_PLAYER {
-            item_events::sync_player_item_events(self.st, unit);
-        }
         let Some(events) = self.st.combat.sorc.unit_events.get(&unit).cloned() else { return 0 };
         let mut result = 0;
         for event in events.into_iter().filter(|e| e.kind == kind) {

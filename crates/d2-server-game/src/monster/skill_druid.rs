@@ -726,6 +726,7 @@ impl Ctx<'_> {
                 self.um(target).states.lists[index].set_stat(id as u32, value, 0);
             }
         }
+        item_events::sync_state_item_events(self.st, target, row.aurastat);
         self.reconcile_state_vitals(target);
         self.update_anim_speed(target);
         let frame = self.now();
@@ -1028,6 +1029,7 @@ impl Ctx<'_> {
         let (left, pct) = cyclone_absorb(damage, absorb, max, old);
         if absorb != 0 {
             self.um(unit).states.lists[index].set_stat(row.aurastat[0] as u32, left, 0);
+            item_events::sync_state_item_events(self.st, unit, [row.aurastat[0]]);
         }
         let frame = self.now();
         self.druid_log(DruidEvent::Absorb { frame, unit, left, pct: pct.map(|p| p.0) });

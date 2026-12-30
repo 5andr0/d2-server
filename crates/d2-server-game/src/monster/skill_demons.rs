@@ -210,6 +210,7 @@ impl Ctx<'_> {
             let value = self.skill_calc_value(caster, calc, skill, level);
             self.um(target).states.lists[index].set_stat(id as u32, value, 0);
         }
+        item_events::sync_state_item_events(self.st, target, row.aurastat);
         self.toggle_gfx(target, state as u32);
         self.update_anim_speed(target);
         Some(index)
@@ -310,7 +311,7 @@ impl Ctx<'_> {
         applied
     }
 
-    fn consume_demon(&mut self, caster: UnitId, pet: UnitId, level: i32, row: &SkillRow) -> bool {
+    pub(super) fn consume_demon(&mut self, caster: UnitId, pet: UnitId, level: i32, row: &SkillRow) -> bool {
         let species = if self.check_monster_type(pet, summon::montype::SUPERUNIQUE) {
             self.st.combat.monskill.boss_no.get(&pet).copied().map(Species::Superunique)
         } else {
@@ -335,6 +336,7 @@ impl Ctx<'_> {
             }
         }
         self.reconcile_state_vitals(caster);
+        item_events::sync_player_item_events(self.st, caster);
         self.remove_pet_by_guid(caster, self.u(pet).guid, true);
         true
     }

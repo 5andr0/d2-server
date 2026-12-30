@@ -178,7 +178,8 @@ pub(crate) fn update_passive_skill_stats(st: &mut State, unit: UnitId, skill_id:
     let index = st.units[unit as usize].states.by_state(state);
     if level == 0 {
         if let Some(index) = index {
-            st.units[unit as usize].states.lists.remove(index);
+            let list = st.units[unit as usize].states.lists.remove(index);
+            item_events::sync_state_item_events(st, unit, list.stat_ids());
         }
         return;
     }
@@ -213,6 +214,7 @@ pub(crate) fn update_passive_skill_stats(st: &mut State, unit: UnitId, skill_id:
     list.set_stat(MODIFIERLIST_LEVEL, level, 0);
     let rules = &st.rules.states;
     st.units[unit as usize].states.toggle_gfx(rules, state);
+    item_events::sync_state_item_events(st, unit, row.passivestat);
 }
 
 /// Missile formula inputs include row parameters, damage codes 0x13 through 0x1B, range rolls and

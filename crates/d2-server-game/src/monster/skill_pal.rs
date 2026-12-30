@@ -645,6 +645,7 @@ impl Ctx<'_> {
                         list.set_stat(stat as u32, value, 0);
                     }
                 }
+                item_events::sync_state_item_events(self.st, unit, row.passivestat);
             }
         }
         if !self.pal_valid_state(row.auratargetstate) {

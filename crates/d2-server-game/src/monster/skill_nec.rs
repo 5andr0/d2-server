@@ -324,6 +324,7 @@ impl Ctx<'_> {
                 self.um(unit).states.lists[index].set_stat(a.stats[k] as u32, v, 0);
             }
         }
+        item_events::sync_state_item_events(self.st, unit, a.stats);
         if a.anim {
             self.update_anim_speed(unit);
         }
@@ -551,6 +552,7 @@ impl Ctx<'_> {
                 self.um(unit).states.lists[index].set_stat(a.stats[k] as u32, v, 0);
             }
         }
+        item_events::sync_state_item_events(self.st, unit, a.stats);
         if a.anim {
             self.update_anim_speed(unit);
         }
@@ -1301,6 +1303,7 @@ impl Ctx<'_> {
             }
             // Treat the remaining armor as the new stat value.
             self.um(unit).states.lists[index].set_stat(stat_id, left, 0);
+            item_events::sync_state_item_events(self.st, unit, [row.aurastat[0]]);
         }
         if left != 0 {
             let value = apply_percent(left, 100, delta);

@@ -104,6 +104,7 @@ impl Ctx<'_> {
                 self.um(target).states.lists[index].set_stat(stat as u32, value, 0);
             }
         }
+        item_events::sync_state_item_events(self.st, target, row.aurastat);
         if skill == PURGE && row.param[0] == 39 {
             let charges = self.skill_calc_value(unit, row.calc[2], skill, level);
             self.um(target).states.lists[index].set_stat(skill_druid::STAT_UNSENTPARAM1, charges, 0);

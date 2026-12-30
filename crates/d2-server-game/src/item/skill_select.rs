@@ -551,14 +551,17 @@ fn apply_selection_in_game(st: &mut State, client: usize, game: Option<&crate::e
     if clear_regen {
         unit.states.set(rules, STATE_NOMANAREGEN, false);
     }
+    let mut detached = Vec::new();
     for state in auras {
         let state = state as i32 as u32;
         if let Some(index) = unit.states.by_state(state) {
             // Expiration clears the state when its list is removed.
-            unit.states.lists.remove(index);
+            detached.push(unit.states.lists.remove(index));
         }
         unit.states.set(rules, state, false);
     }
+    let ids = detached.iter().flat_map(|list| list.stat_ids());
+    crate::monster::live::combat::item_events::sync_state_item_events(st, id, ids);
     hands
 }
 

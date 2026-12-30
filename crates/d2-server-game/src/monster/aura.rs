@@ -303,8 +303,9 @@ impl Ctx<'_> {
                 let state = row.aurastate as u32;
                 if let Some(index) = self.u(unit).states.by_state(state) {
                     if self.st.rules.native_d2r {
-                        self.um(unit).states.lists.remove(index);
+                        let list = self.um(unit).states.lists.remove(index);
                         self.reconcile_state_vitals(unit);
+                        item_events::sync_state_item_events(self.st, unit, list.stat_ids());
                     } else {
                         // Detaching the aura restores suppressed passives even when
                         // the same skill is immediately selected again.
@@ -540,6 +541,7 @@ impl Ctx<'_> {
                 }
             }
         }
+        item_events::sync_state_item_events(self.st, target, arg.stats);
         self.reconcile_state_vitals(target);
         self.update_anim_speed(target);
         let list = &mut self.um(target).states.lists[index];

@@ -426,6 +426,7 @@ impl Ctx<'_> {
                 let value = list_stat(list, id).wrapping_add(add);
                 list.set_stat(id, value, 0);
             }
+            item_events::sync_state_item_events(self.st, unit, [row.aurastat[0], row.aurastat[1]]);
             self.set_state(unit, state, true);
             // Later charges change the visible stats while the state stays active.
             self.toggle_gfx(unit, state);
@@ -621,6 +622,7 @@ impl Ctx<'_> {
                     let step = self.skill_calc_value(unit, row.aurastatcalc[1], skill, level);
                     let list = &mut self.um(unit).states.lists[index];
                     list.set_stat(id, list_stat(list, id).wrapping_sub(step.wrapping_mul(spent)), 0);
+                    item_events::sync_state_item_events(self.st, unit, [row.aurastat[1]]);
                 }
                 self.toggle_gfx(unit, state);
             } else {
@@ -1542,6 +1544,7 @@ impl Ctx<'_> {
         let list = &mut self.um(player).states.lists[index];
         list.set_stat(STAT_MODIFIER_SKILL, skill_id, 0);
         list.set_stat(STAT_MODIFIER_LEVEL, level, 0);
+        item_events::sync_state_item_events(self.st, player, row.passivestat);
         self.toggle_gfx(player, row.aurastate as u32);
         self.update_anim_speed(player);
         if !self.ass_valid_state(row.auratargetstate) {
@@ -1569,6 +1572,7 @@ impl Ctx<'_> {
                     ctx.um(unit).states.lists[index].set_stat(id as u32, value, 0);
                 }
             }
+            item_events::sync_state_item_events(ctx.st, unit, row.aurastat);
             ctx.update_anim_speed(unit);
             if ctx.u(unit).kind == UNIT_MONSTER && ctx.can_switch_ai(unit, 10) {
                 ctx.attach_ai(unit, 10);

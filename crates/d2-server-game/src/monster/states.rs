@@ -196,6 +196,10 @@ impl StatList {
         }
     }
 
+    pub(crate) fn stat_ids(&self) -> impl Iterator<Item = i32> + '_ {
+        self.stats.iter().map(|&(key, _)| (key >> 16) as i32)
+    }
+
     /// Read the list's own layer-zero value.
     pub(crate) fn base(&self, stat: u32) -> i32 {
         let key = stat << 16;

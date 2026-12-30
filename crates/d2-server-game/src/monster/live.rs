@@ -2540,6 +2540,7 @@ impl Area {
         {
             self.init_right_aura(Some(game), unit, previous);
         }
+        combat::item_events::sync_player_item_events(&mut self.st, used.player);
         self.with_ctx(|ctx| {
             if let Some(at) = used.state_event {
                 ctx.set_event_kind(used.player, EVENT_REMOVE_STATE, at, 0, 0);
@@ -2611,6 +2612,7 @@ impl Area {
     ) -> Option<(Option<crate::item::pickup::Status>, bool)> {
         self.sync_players_in(game);
         let used = crate::item::belt_use::use_stored_in_area(&mut self.st, game, client, guid, in_town, town_portal)?;
+        combat::item_events::sync_player_item_events(&mut self.st, used.player);
         self.with_ctx(|ctx| {
             if let Some(at) = used.state_event {
                 ctx.set_event_kind(used.player, EVENT_REMOVE_STATE, at, 0, 0);
@@ -5649,8 +5651,14 @@ impl Ctx<'_> {
     /// Detach the list, recalculate stats and free it.
     fn remove_stat_list(&mut self, unit: UnitId, index: usize) {
         let list = self.um(unit).states.lists.remove(index);
+        self.finish_detach(unit, &list);
+    }
+
+    /// Settle vitals and item events for a detached list before its expiry callback.
+    fn finish_detach(&mut self, unit: UnitId, list: &StatList) {
         self.reconcile_state_vitals(unit);
-        self.run_expire(unit, &list);
+        combat::item_events::sync_state_item_events(self.st, unit, list.stat_ids());
+        self.run_expire(unit, list);
     }
 
     /// Rescale current vitals (and monster life regeneration) when attached state lists
@@ -5678,8 +5686,7 @@ impl Ctx<'_> {
     fn remove_stat_lists_after_timeout(&mut self, unit: UnitId) {
         let frame = self.now() as i32;
         while let Some(list) = self.um(unit).states.take_expired(frame) {
-            self.reconcile_state_vitals(unit);
-            self.run_expire(unit, &list);
+            self.finish_detach(unit, &list);
         }
     }
 
@@ -7951,6 +7958,7 @@ impl Ctx<'_> {
         }
         list.expire = expire;
         self.um(target).states.attach(list);
+        combat::item_events::sync_state_item_events(self.st, target, [args.stat as i32]);
         self.reconcile_state_vitals(target);
         Some(self.u(target).states.lists.len() - 1)
     }

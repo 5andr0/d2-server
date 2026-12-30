@@ -485,6 +485,7 @@ impl Ctx<'_> {
     pub(in crate::monster::live) fn free_temp_lists(&mut self, unit: UnitId) {
         while let Some(index) = self.u(unit).states.lists.iter().position(|l| l.flags & 4 != 0) {
             let list = self.um(unit).states.lists.remove(index);
+            item_events::sync_state_item_events(self.st, unit, list.stat_ids());
             if list.state != 0 {
                 self.set_state(unit, list.state, false);
             }
@@ -509,6 +510,7 @@ impl Ctx<'_> {
                 list.set_stat(stat::OTHER_ANIMRATE, value, 0);
             }
         }
+        item_events::sync_state_item_events(self.st, owner, row.aurastat);
         self.update_anim_speed(calc);
     }
 
