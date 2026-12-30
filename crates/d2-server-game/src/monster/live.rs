@@ -869,6 +869,14 @@ pub(crate) struct Unit {
     terror: Option<TerrorStats>,
 }
 
+/// Current equipment snapshot supplied when evaluating state-list deltas during `equipment_graph`.
+#[derive(Clone, Copy)]
+struct EquipOverlay<'a> {
+    item_stats: &'a BTreeMap<u32, i32>,
+    flat_ops: &'a BTreeMap<u32, i32>,
+    flat_vitals: [i32; 3],
+}
+
 impl Unit {
     pub(crate) fn desecrated(&self) -> bool {
         self.terror.is_some()
@@ -977,17 +985,30 @@ impl Unit {
         ]
     }
 
-    /// State-list value of `id` plus derived state bonuses computed independently of equipment percentages.
-    pub(crate) fn state_formula_base(&self, id: u32) -> i32 {
-        self.states.stat(id).wrapping_add(self.state_derived_inner(id, 0, false))
+    /// State-list (flat + derived + vital %) contribution to `id` evaluated against a current equipment snapshot.
+    pub(crate) fn state_formula_base_with(
+        &self,
+        id: u32,
+        item_stats: &BTreeMap<u32, i32>,
+        flat_ops: &BTreeMap<u32, i32>,
+        flat_vitals: [i32; 3],
+    ) -> i32 {
+        let equip = EquipOverlay { item_stats, flat_ops, flat_vitals };
+        if matches!(id, stat::MAXHP | combat::cstat::MAXMANA | combat::cstat::MAXSTAMINA) {
+            let base = self.stats.get(&id).copied().unwrap_or(0);
+            let combat = self.combat.get(&id).copied().unwrap_or(0);
+            let item = item_stats.get(&(id << 16)).copied().unwrap_or(0);
+            return self.stat_at_with(id, 0, Some(equip)).wrapping_sub(base.wrapping_add(combat).wrapping_add(item));
+        }
+        self.states.stat(id).wrapping_add(self.state_derived_with(id, 0, Some(equip)))
     }
 
     /// What the `op` formulas of the state lists add to `id` beyond the lists' own values.
     fn state_derived(&self, id: u32, depth: u8) -> i32 {
-        self.state_derived_inner(id, depth, true)
+        self.state_derived_with(id, depth, None)
     }
 
-    fn state_derived_inner(&self, id: u32, depth: u8, with_equipment_percent: bool) -> i32 {
+    fn state_derived_with(&self, id: u32, depth: u8, equip: Option<EquipOverlay<'_>>) -> i32 {
         // The depth bound stops a cyclic table.
         if depth >= 4 || self.states.lists.is_empty() || !matches!(self.kind, UNIT_PLAYER | UNIT_MONSTER) {
             return 0;
@@ -1008,24 +1029,14 @@ impl Unit {
             ) {
                 continue;
             }
-            let source = self.states.stat(link.source).wrapping_add(self.state_derived_inner(link.source, depth + 1, with_equipment_percent));
+            let source = self.states.stat(link.source).wrapping_add(self.state_derived_with(link.source, depth + 1, equip));
             match link.op {
-                1 | 11 => {
-                    let part = if with_equipment_percent {
-                        self.state_percent(id, link.source, source)
-                    } else if source != 0 {
-                        let direct = self.direct_stat(id);
-                        if direct != 0 { apply_percent(direct, source, 100) } else { 0 }
-                    } else {
-                        0
-                    };
-                    total = total.wrapping_add(part);
-                }
+                1 | 11 => total = total.wrapping_add(self.state_percent_with(id, link.source, source, equip)),
                 2..=5 => {
                     if source == 0 || link.op_base == u16::MAX {
                         continue;
                     }
-                    let base = self.stat_at(u32::from(link.op_base), depth + 1) >> (u32::from(link.base_shift) & 31);
+                    let base = self.stat_at_with(u32::from(link.op_base), depth + 1, equip) >> (u32::from(link.base_shift) & 31);
                     if base <= 0 {
                         continue;
                     }
@@ -1033,7 +1044,7 @@ impl Unit {
                     total = total.wrapping_add(if link.op % 2 == 0 {
                         part
                     } else {
-                        apply_percent(self.direct_stat(id), part, 100)
+                        apply_percent(self.direct_stat_with(id, equip), part, 100)
                     });
                 }
                 8 | 9 => {
@@ -1055,8 +1066,12 @@ impl Unit {
     }
 
     /// Base, combat and state-list values of `id`, plus equipment flat bonuses.
-    fn direct_stat(&self, id: u32) -> i32 {
-        let item = self.flat_item_ops.get(&id).copied().unwrap_or_else(|| self.item_stats.get(&(id << 16)).copied().unwrap_or(0));
+    fn direct_stat_with(&self, id: u32, equip: Option<EquipOverlay<'_>>) -> i32 {
+        let (item_stats, flat_ops) = match equip {
+            Some(e) => (e.item_stats, e.flat_ops),
+            None => (&self.item_stats, &self.flat_item_ops),
+        };
+        let item = flat_ops.get(&id).copied().unwrap_or_else(|| item_stats.get(&(id << 16)).copied().unwrap_or(0));
         self.stats
             .get(&id)
             .copied()
@@ -1067,14 +1082,15 @@ impl Unit {
     }
 
     /// The state percentage of `source` over `id`, additive with the equipment percentage.
-    fn state_percent(&self, id: u32, source: u32, state_pct: i32) -> i32 {
-        let equipped = self.item_stats.get(&(source << 16)).copied().unwrap_or(0);
+    fn state_percent_with(&self, id: u32, source: u32, state_pct: i32, equip: Option<EquipOverlay<'_>>) -> i32 {
+        let item_stats = equip.map_or(&self.item_stats, |e| e.item_stats);
+        let equipped = item_stats.get(&(source << 16)).copied().unwrap_or(0);
         let state_flat = self.states.stat(id);
         let extra = state_flat.wrapping_add(self.combat.get(&id).copied().unwrap_or(0));
         if state_pct == 0 && (equipped == 0 || extra == 0) {
             return 0;
         }
-        let direct = self.direct_stat(id);
+        let direct = self.direct_stat_with(id, equip);
         let equip_base = direct.wrapping_sub(extra);
         let percent = |value: i32, pct: i32| if value != 0 && pct != 0 { apply_percent(value, pct, 100) } else { 0 };
         percent(direct, equipped.wrapping_add(state_pct)).wrapping_sub(percent(equip_base, equipped))
@@ -1085,16 +1101,25 @@ impl Unit {
     /// (base + flat item + state + combat) maxima, while subtracting the equipment-only
     /// percentage share already folded into `item_stats`.
     fn vital_max_with_state(&self, maximum: u32, sv: [i32; 10]) -> i32 {
+        self.vital_max_with_state_overlay(maximum, sv, None)
+    }
+
+    fn vital_max_with_state_overlay(&self, maximum: u32, sv: [i32; 10], equip: Option<EquipOverlay<'_>>) -> i32 {
+        let item_stats = equip.map_or(&self.item_stats, |e| e.item_stats);
+        let [flat_life, flat_mana, flat_stamina] = equip.map_or(
+            [self.flat_item_life, self.flat_item_mana, self.flat_item_stamina],
+            |e| e.flat_vitals,
+        );
         let base = self.stats.get(&maximum).copied().unwrap_or(0);
         let combat = self.combat.get(&maximum).copied().unwrap_or(0);
-        let item = self.item_stats.get(&(maximum << 16)).copied().unwrap_or(0);
+        let item = item_stats.get(&(maximum << 16)).copied().unwrap_or(0);
         let (state_flat, derived, flat_item, pcts): (i32, i32, i32, &[(u32, i32)]) = match maximum {
-            stat::MAXHP => (sv[0], sv[7], self.flat_item_life, &[(stat::ITEM_MAXHP_PERCENT, sv[1])]),
-            combat::cstat::MAXMANA => (sv[2], sv[8], self.flat_item_mana, &[(stat::ITEM_MAXMANA_PERCENT, sv[3])]),
+            stat::MAXHP => (sv[0], sv[7], flat_life, &[(stat::ITEM_MAXHP_PERCENT, sv[1])]),
+            combat::cstat::MAXMANA => (sv[2], sv[8], flat_mana, &[(stat::ITEM_MAXMANA_PERCENT, sv[3])]),
             combat::cstat::MAXSTAMINA => (
                 sv[4],
                 sv[9],
-                self.flat_item_stamina,
+                flat_stamina,
                 &[(stat::SKILL_STAMINAPERCENT, sv[5]), (stat::SKILL_PASSIVE_STAMINAPERCENT, sv[6])],
             ),
             _ => return base.wrapping_add(combat).wrapping_add(self.states.stat(maximum)).wrapping_add(item),
@@ -1107,7 +1132,7 @@ impl Unit {
         let extra_direct = combat.wrapping_add(state_flat);
         let direct_total = direct_equip.wrapping_add(extra_direct);
         for &(source, state_pct) in pcts {
-            let equipped = self.item_stats.get(&(source << 16)).copied().unwrap_or(0);
+            let equipped = item_stats.get(&(source << 16)).copied().unwrap_or(0);
             let state_and_combat = state_pct.wrapping_add(self.combat.get(&source).copied().unwrap_or(0));
             if state_and_combat == 0 && (equipped == 0 || extra_direct == 0) {
                 continue;
@@ -1129,10 +1154,10 @@ impl Unit {
     }
 
     pub(crate) fn stat(&self, id: u32) -> i32 {
-        self.stat_at(id, 0)
+        self.stat_at_with(id, 0, None)
     }
 
-    fn stat_at(&self, id: u32, depth: u8) -> i32 {
+    fn stat_at_with(&self, id: u32, depth: u8, equip: Option<EquipOverlay<'_>>) -> i32 {
         if matches!(id, stat::MAXHP | combat::cstat::MAXMANA | combat::cstat::MAXSTAMINA) {
             let mut sv = [
                 self.states.stat(stat::MAXHP),
@@ -1147,13 +1172,14 @@ impl Unit {
                 0,
             ];
             match id {
-                stat::MAXHP => sv[7] = self.state_derived(stat::MAXHP, depth),
-                combat::cstat::MAXMANA => sv[8] = self.state_derived(combat::cstat::MAXMANA, depth),
-                combat::cstat::MAXSTAMINA => sv[9] = self.state_derived(combat::cstat::MAXSTAMINA, depth),
+                stat::MAXHP => sv[7] = self.state_derived_with(stat::MAXHP, depth, equip),
+                combat::cstat::MAXMANA => sv[8] = self.state_derived_with(combat::cstat::MAXMANA, depth, equip),
+                combat::cstat::MAXSTAMINA => sv[9] = self.state_derived_with(combat::cstat::MAXSTAMINA, depth, equip),
                 _ => {}
             }
-            return self.vital_max_with_state(id, sv);
+            return self.vital_max_with_state_overlay(id, sv, equip);
         }
+        let item_stats = equip.map_or(&self.item_stats, |e| e.item_stats);
         let list = if id == stat::VELOCITYPERCENT { self.velocity_list.wrapping_add(self.form_run_bonus) } else { 0 };
         self.stats
             .get(&id)
@@ -1163,8 +1189,8 @@ impl Unit {
             .wrapping_add(list)
             .wrapping_add(self.states.stat(id))
             // A layered id (`layer << 16 | stat`) reads the item-stat key `stat << 16 | layer`.
-            .wrapping_add(self.item_stats.get(&(((id & 0xFFFF) << 16) | (id >> 16))).copied().unwrap_or(0))
-            .wrapping_add(self.state_derived(id, depth))
+            .wrapping_add(item_stats.get(&(((id & 0xFFFF) << 16) | (id >> 16))).copied().unwrap_or(0))
+            .wrapping_add(self.state_derived_with(id, depth, equip))
     }
 
     pub(crate) fn set(&mut self, id: u32, value: i32) {

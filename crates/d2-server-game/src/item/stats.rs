@@ -708,29 +708,48 @@ pub(super) fn equipment_graph(
     // Only charms check requirements when attaching the stat lists.
     let wearer = equipment_wearer(unit, expansion, 0);
     let player = UnitRef { kind: unit_type::PLAYER, guid: unit.guid, class_id: unit.class_id };
-    // No environment clock in the area: the time-of-day ops (6, 7) add nothing.
     let costs = &data.tables.stat_costs;
+    let charstats = charstats_env(&data.charstats);
+    let build = |state_base: BTreeMap<u32, i32>| {
+        // No environment clock in the area: the time-of-day ops (6, 7) add nothing.
+        let env = Env { charstats: charstats.clone(), time: None, state_base };
+        let (mut graph, root) = player_graph(&data.tables, &inventory.items, inventory.primary_weapon, &wearer, player, unit.base_stats(), env);
+        // The final removal affects the player's set list, not the remaining pieces' own states.
+        if let Some(set) = inventory.removed_set_bonus {
+            let list = SET_BONUS_STATES.iter().filter_map(|&state| graph.by_state(player, state))
+                .find(|&list| graph.base_stat(costs, list, STAT_VALUE, 0) == i32::from(set));
+            if let Some(list) = list {
+                graph.detach(costs, list);
+            }
+        }
+        (graph, root)
+    };
+    let (graph, root) = build(BTreeMap::new());
+    if unit.states.lists.is_empty() {
+        return (graph, root);
+    }
+    let cur_bonuses = graph.bonuses(costs, root);
+    let mut flat_ops = BTreeMap::new();
+    if let Some(ops) = unit.states.ops.as_deref() {
+        for id in ops.percent_targets() {
+            flat_ops.insert(id, graph.flat_bonus(costs, root, id));
+        }
+    }
+    let flat_vitals = [
+        graph.flat_bonus(costs, root, stat::MAXHP),
+        graph.flat_bonus(costs, root, cstat::MAXMANA),
+        graph.flat_bonus(costs, root, cstat::MAXSTAMINA),
+    ];
     let mut state_base = BTreeMap::new();
     for id in 0..costs.len() {
         if is_formula_base(costs, id) {
-            let state_val = unit.state_formula_base(id as u32);
+            let state_val = unit.state_formula_base_with(id as u32, &cur_bonuses, &flat_ops, flat_vitals);
             if state_val != 0 {
                 state_base.insert(id as u32, state_val);
             }
         }
     }
-    let env = Env { charstats: charstats_env(&data.charstats), time: None, state_base };
-    let (mut graph, root) = player_graph(&data.tables, &inventory.items, inventory.primary_weapon, &wearer, player, unit.base_stats(), env);
-    // The final removal affects the player's set list, not the remaining pieces' own states.
-    if let Some(set) = inventory.removed_set_bonus {
-        let costs = &data.tables.stat_costs;
-        let list = SET_BONUS_STATES.iter().filter_map(|&state| graph.by_state(player, state))
-            .find(|&list| graph.base_stat(costs, list, STAT_VALUE, 0) == i32::from(set));
-        if let Some(list) = list {
-            graph.detach(costs, list);
-        }
-    }
-    (graph, root)
+    if state_base.is_empty() { (graph, root) } else { build(state_base) }
 }
 
 pub(crate) enum WeaponStats {
@@ -1146,5 +1165,42 @@ mod state_formula_tests {
         area.st.units[0].flat_item_ops.insert(VITALITY as u32, g.flat_bonus(&data.tables.stat_costs, root, VITALITY as u32));
         area.st.units[0].item_stats = bonuses;
         assert_eq!(area.st.units[0].stat(VITALITY as u32), 50);
+
+        // Case 3: newly equipped +10 flat vitality alongside +100% vitality state and op 2 multiplier 2.
+        // First sync (stale unit.item_stats/flat_item_ops) and second sync must both yield 60 vitality / +120 TARGET.
+        let mut charm_flat = copy(&data.tables, 1, PAGE_INVENTORY, (0, 0), 0);
+        charm_flat.stats.clear();
+        charm_flat.stats.insert(PER_VIT, 2);
+        charm_flat.stats.insert(VITALITY as u32, 10);
+        area.st.units[0].item_stats.clear();
+        area.st.units[0].flat_item_ops.clear();
+        let inv_flat = Inventory { items: vec![charm_flat], ..Default::default() };
+        for pass in 0..2 {
+            let (g, root) = equipment_graph(&data, &inv_flat, &area.st.units[0], true);
+            let bonuses = g.bonuses(&data.tables.stat_costs, root);
+            assert_eq!(bonuses.get(&((VITALITY as u32) << 16)), Some(&10), "pass {pass}");
+            assert_eq!(bonuses.get(&(TARGET << 16)), Some(&120), "pass {pass}");
+            area.st.units[0].flat_item_ops.insert(VITALITY as u32, g.flat_bonus(&data.tables.stat_costs, root, VITALITY as u32));
+            area.st.units[0].item_stats = bonuses;
+            assert_eq!(area.st.units[0].stat(VITALITY as u32), 60, "pass {pass}");
+        }
+
+        // Case 4: +10 flat state vitality + +50% equipped vitality + op 2 multiplier 2.
+        // Graph and Unit::stat both see 20 + 10 + 50% of 30 = 45 vitality (+90 TARGET), idempotent across syncs.
+        area.st.units[0].states.lists.clear();
+        let mut flat_state = crate::monster::states::StatList::new(0, 0, 0, 10);
+        flat_state.set_stat(VITALITY as u32, 10, 0);
+        area.st.units[0].states.attach(flat_state);
+        area.st.units[0].item_stats.clear();
+        area.st.units[0].flat_item_ops.clear();
+        for pass in 0..2 {
+            let (g, root) = equipment_graph(&data, &inv_pct, &area.st.units[0], true);
+            let bonuses = g.bonuses(&data.tables.stat_costs, root);
+            assert_eq!(bonuses.get(&((VITALITY as u32) << 16)), Some(&10), "pass {pass}");
+            assert_eq!(bonuses.get(&(TARGET << 16)), Some(&90), "pass {pass}");
+            area.st.units[0].flat_item_ops.insert(VITALITY as u32, g.flat_bonus(&data.tables.stat_costs, root, VITALITY as u32));
+            area.st.units[0].item_stats = bonuses;
+            assert_eq!(area.st.units[0].stat(VITALITY as u32), 45, "pass {pass}");
+        }
     }
 }
