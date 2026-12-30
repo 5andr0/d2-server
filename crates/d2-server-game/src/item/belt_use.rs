@@ -1951,7 +1951,7 @@ mod tests {
     /// state only in removal mode.
     #[test]
     fn update_state_clears_the_group() {
-        let rules = StateRules { flags: vec![0; 8], stats: Vec::new() };
+        let rules = StateRules { flags: vec![0; 8], stats: Vec::new(), ..Default::default() };
         let groups = [0i16, 3, 3, 0, 3, 5, 0, 0];
         let mut states = UnitStates::default();
         for state in [1u32, 2, 3, 4, 5] {

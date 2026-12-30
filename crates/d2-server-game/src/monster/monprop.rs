@@ -49,7 +49,7 @@ mod tests {
         }
         row[52..56].copy_from_slice(&(-1i32).to_le_bytes());
         let props = MonProps::parse(&table, &properties).unwrap();
-        let rules = StateRules { flags: vec![], stats: vec![StatSend::default(), StatSend { val_shift: 1, ..Default::default() }] };
+        let rules = StateRules { flags: vec![], stats: vec![StatSend::default(), StatSend { val_shift: 1, ..Default::default() }], ..Default::default() };
         let mut states = UnitStates::default();
         let mut seed = Seed::from_words(0, 50);
         let mut expected = seed.clone();

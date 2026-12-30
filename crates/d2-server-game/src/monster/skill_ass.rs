@@ -2155,7 +2155,6 @@ mod fire_blast_tests {
 #[cfg(test)]
 mod charge_release_tests {
     use super::*;
-    use crate::RuntimeProfile;
     use crate::monster::live::{Area, Event};
     use crate::monster::live_tests::kill_award_area;
 
@@ -2170,7 +2169,7 @@ mod charge_release_tests {
 
     fn area(stacks: bool) -> Area {
         let mut area = kill_award_area();
-        area.st.rules.runtime_profile = RuntimeProfile::d2r34_classic_113c();
+        area.st.rules.native_d2r = false;
         area.st.rules.states.flags = vec![0; STATE as usize + 1];
         area.st.rules.states.flags[STATE as usize] = 1 << STATES_FLAG_PROGRESSIVE;
         area.st.rules.states.stats = vec![Default::default(); STAT as usize + 1];

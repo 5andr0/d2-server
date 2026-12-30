@@ -730,8 +730,6 @@ impl Ctx<'_> {
 
     /// Apply walking trails before advancing movement.
     pub(crate) fn mon_walk_trails(&mut self, unit: UnitId) {
-        const STATE_BLAZE: u32 = 13;
-        const STATE_SPIDERLAY: u32 = 22;
         let Some(path) = self.u(unit).path.dynamic.as_ref() else { return };
         let moved = path.flags & PATH_FLAG_MOVED != 0;
         let (new_direction, at) = (path.new_direction, self.u(unit).pos);

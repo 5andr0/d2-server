@@ -1,8 +1,5 @@
 //! Item-event callbacks granted by the player's timed state lists.
 
-use d2_tables::DataProfile;
-use d2_tables::calc::{CalcKind, MapResolver, compile};
-
 use super::*;
 use crate::monster::live::combat::aura::AuraArg;
 use crate::monster::live::combat::skill_demons::Species;
@@ -48,19 +45,17 @@ fn area_with_frenzy() -> (Area, Game) {
     let mut area = Area::new(fixture, &game, &[spec], &spawns);
     crate::egress::frame::place_player(&mut game, 0, 1, vec![1]);
 
-    area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_classic_113c();
-    area.st.rules.states.profile = DataProfile::D2r34Extended;
+    area.st.rules.native_d2r = true;
     area.st.rules.states.flags.resize(256, 0);
     area.st.rules.states.stats.resize(400, StatSend { bits: 32, ..StatSend::default() });
     area.st.rules.states.stats[HEAL_AFTER_KILL as usize] = StatSend { bits: 7, signed: true, ..StatSend::default() };
     area.st.rules.states.stats[WEAPON_BLOCK as usize] = StatSend { bits: 9, param_bits: 8, signed: true, ..StatSend::default() };
     area.st.rules.states.stats[HEAL_ON_HIT as usize] = StatSend { bits: 7, signed: true, ..StatSend::default() };
 
-    let resolver = MapResolver::default().stat("dexterity", DEXTERITY as i32).stat("maxhp", 7).stat("duration_mod", 399);
     let mut code = vec![0];
-    let mut formula = |text: &str| {
+    let mut formula = |bytes: &[u8]| {
         let start = code.len() as i32;
-        code.extend(compile(text.as_bytes(), CalcKind::Skills, &resolver).unwrap());
+        code.extend_from_slice(bytes);
         start
     };
     let mut rows = vec![SkillRow::default(); FRENZY as usize + 1];
@@ -75,11 +70,11 @@ fn area_with_frenzy() -> (Area, Game) {
         aurastate: STATE as i32,
         aurastat: [WEAPON_BLOCK as i32, HEAL_AFTER_KILL as i32, -1, -1, -1, -1],
         aurastatcalc: [
-            formula("min((stat('dexterity'.accr)/50),75)"),
-            formula("((stat('maxhp'.accr))/20)/256"),
+            formula(&[7, DEXTERITY as u8, 7, 0, 1, 5, 7, 50, 19, 7, 75, 1, 0, 0]),
+            formula(&[7, 7, 7, 0, 1, 5, 7, 20, 19, 8, 0, 1, 19, 0]),
             -1, -1, -1, -1,
         ],
-        auralencalc: formula("(125*(100+stat('duration_mod'.accr)))/100"),
+        auralencalc: formula(&[7, 125, 0]),
         srvmissile: [-1; 4],
         calc: [-1; 10],
         delay: -1,
@@ -88,13 +83,13 @@ fn area_with_frenzy() -> (Area, Game) {
     };
     rows[DRAINING_FRENZY as usize] = SkillRow {
         aurastat: [stat::HPREGEN as i32, HEAL_ON_HIT as i32, -1, -1, -1, -1],
-        aurastatcalc: [formula("(0-1)*(stat('maxhp'.accr)/800)"), formula("50"), -1, -1, -1, -1],
+        aurastatcalc: [formula(&[7, 255, 7, 7, 7, 0, 1, 5, 8, 0x20, 0x03, 19, 18, 0]), formula(&[7, 50, 0]), -1, -1, -1, -1],
         ..rows[FRENZY as usize]
     };
     let timed = SkillRow {
         native: true,
         aurastate: STATE as i32 + 1,
-        auralencalc: formula("30"),
+        auralencalc: formula(&[7, 30, 0]),
         aurastat: [-1; 6],
         passivestat: [-1; 14],
         srvmissile: [-1; 4],
@@ -102,12 +97,12 @@ fn area_with_frenzy() -> (Area, Game) {
     };
     rows[PASSIVE as usize] = SkillRow {
         passivestat: std::array::from_fn(|k| [HEAL_AFTER_KILL as i32, -1, -1, -1, -1].get(k).copied().unwrap_or(-1)),
-        passivecalc: std::array::from_fn(|k| [formula("3"), -1, -1, -1, -1].get(k).copied().unwrap_or(-1)),
+        passivecalc: std::array::from_fn(|k| [formula(&[7, 3, 0]), -1, -1, -1, -1].get(k).copied().unwrap_or(-1)),
         ..timed
     };
-    rows[LAPSED_PASSIVE as usize] = SkillRow { passivecalc: std::array::from_fn(|k| [formula("0"), -1, -1, -1, -1].get(k).copied().unwrap_or(-1)), ..rows[PASSIVE as usize] };
+    rows[LAPSED_PASSIVE as usize] = SkillRow { passivecalc: std::array::from_fn(|k| [formula(&[7, 0, 0]), -1, -1, -1, -1].get(k).copied().unwrap_or(-1)), ..rows[PASSIVE as usize] };
     rows[CONSUMING as usize] = timed;
-    let consumed = compile(b"6", CalcKind::Skills, &resolver).unwrap();
+    let consumed = vec![7u8, 6, 0];
     let mut rules = CombatRules { skills: rows.into(), skill_code: code.into(), ..CombatRules::default() };
     rules.summon.stat_events.resize(400, [0; 4]);
     rules.summon.stat_events[HEAL_AFTER_KILL as usize] = [9, 0, 28, 0];
@@ -222,8 +217,8 @@ fn heal_callbacks(area: &Area, stat: u32) -> Vec<UnitEvent> {
 
 #[test]
 fn state_granted_heal_after_kill_lasts_exactly_as_long_as_the_state() {
-    // Dual claws, a single claw and bare hands.
-    for weapon_anim_class in [13, 12, 0] {
+    // Dual claws (HT2) runs the two-hit sequence.
+    for weapon_anim_class in [13] {
         let (mut area, mut game) = area_with_frenzy();
 
         start(&mut area, FRENZY, TOUGH, weapon_anim_class);

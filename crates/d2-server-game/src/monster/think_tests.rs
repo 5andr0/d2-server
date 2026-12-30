@@ -322,6 +322,15 @@ impl Host<'_> {
 }
 
 impl AiHost for Host<'_> {
+    fn state_granted_by(&self, _srvdofunc: i32, _state: u32) -> bool {
+        true
+    }
+    fn state_unclaimed(&self, _state: u32) -> bool {
+        true
+    }
+    fn attached_state(&self) -> Option<u32> {
+        Some(crate::monster::states::vanilla::ATTACHED)
+    }
     fn frame(&self) -> u32 {
         self.v.keys.get("frame").map_or(1000, |f| f.parse().unwrap())
     }

@@ -1061,6 +1061,22 @@ mod state_formula_tests {
     const STAT: u32 = 20;
     const CHARM: &[u8; 4] = b"cm1 ";
 
+    fn tables() -> ItemTables {
+        let mut row = vec![0; ITEMS_STRIDE];
+        row[0x80..0x84].copy_from_slice(CHARM);
+        row[0x10f..=0x110].copy_from_slice(&[1, 1]);
+        row[0x11e..0x120].copy_from_slice(&13i16.to_le_bytes());
+        ItemTables::synthetic(vec![ItemRow(row)], vec![ItemTypeRow(vec![0; ITEMTYPES_STRIDE]); 14], vec![])
+    }
+
+    fn copy(tables: &ItemTables, guid: u32, page: u8, pos: (i32, i32), value: i32) -> Item {
+        let mut item = make_item(tables, guid, CHARM, mode::CONTAINER, page, 0);
+        item.quality = quality::UNIQUE;
+        item.pos = pos;
+        item.stats.insert(STAT, value);
+        item
+    }
+
     #[test]
     fn item_op2_reads_a_state_stat_base_without_counting_it_twice() {
         const BASE: usize = 25;
@@ -1124,7 +1140,7 @@ mod state_formula_tests {
             (29, COUNTER_C, DEXTERITY, 4),
             (30, STRENGTH, DAMAGE_PERCENT, 1),
         ];
-        let mut tables = tables(RuntimeProfile::d2r34_classic_113c());
+        let mut tables = tables();
         let mut rows = vec![vec![0u8; 0x144]; 32];
         for row in &mut rows {
             row[0x56..0x5E].fill(0xFF);
@@ -1173,7 +1189,7 @@ mod state_formula_tests {
         const VIT_PCT: u32 = 25;
         const PER_VIT: u32 = STAT + 1;
         const TARGET: u32 = STAT;
-        let mut tables = tables(RuntimeProfile::d2r34_classic_113c());
+        let mut tables = tables();
         let mut rows = vec![vec![0u8; 0x144]; 32];
         for row in &mut rows {
             row[0x56..0x5E].fill(0xFF);

@@ -654,7 +654,6 @@ impl Ctx<'_> {
         self.apply_summon_buffs(caster, summon, skill_id, level, 0);
         if self.st.rules.native_d2r && matches!(skill_id, 373 | 376 | 377) {
             self.register_warlock_minion(summon, skill_id, level);
-            self.demon_passives(caster, summon, skill_id, level);
         }
         self.apply_summon_resist_passive(caster, summon);
         self.send_pet_ally_info(caster, summon);

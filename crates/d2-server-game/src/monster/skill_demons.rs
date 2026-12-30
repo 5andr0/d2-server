@@ -11,8 +11,8 @@ mod blood_oath;
 
 pub(super) const GOATMAN: i32 = 373;
 const DEATH_MARK: i32 = 375;
-const TAINTED: i32 = 376;
-const DEFILER: i32 = 377;
+pub(super) const TAINTED: i32 = 376;
+pub(super) const DEFILER: i32 = 377;
 const BLOOD_OATH: i32 = 378;
 const ENGORGE: i32 = 379;
 const BLOOD_BOIL: i32 = 380;
@@ -175,21 +175,6 @@ impl Ctx<'_> {
             }
         }
         applied
-    }
-
-    /// The common summon path has applied slots 1 through 5. Pierce is inherited separately.
-    pub(super) fn demon_passives(&mut self, caster: UnitId, pet: UnitId, skill: i32, level: i32) {
-        let Some(slots) = self.summon_rules().and_then(|r| r.native_passives.get(skill as usize)).copied() else { return };
-        for (id, calc) in slots {
-            // Physical resistance, added damage and crushing blow.
-            if !matches!(id, 36 | 111 | 136) {
-                continue;
-            }
-            let bonus = self.skill_calc_value(caster, calc, skill, level);
-            let base = self.u(pet).base_stats().get(&(id as u32)).copied().unwrap_or(0);
-            self.um(pet).set(id as u32, base.wrapping_add(bonus));
-            self.stat_item_events(pet, id);
-        }
     }
 
     fn demon_buff(&mut self, caster: UnitId, target: UnitId, skill: i32, level: i32, row: &SkillRow) -> Option<usize> {

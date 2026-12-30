@@ -8742,17 +8742,18 @@ mod state_derived_tests {
         let mut area = area();
         let queries = |area: &mut Area| {
             area.with_ctx(|ctx| {
-                (
-                    AiHost::state_granted_by(ctx, 23, 22),
-                    AiHost::state_unclaimed(ctx, 184),
-                    AiHost::attached_state(ctx),
-                )
+                let view = ai_view::AiView { ctx, unit: 2 };
+                (view.state_granted_by(23, 22), view.state_unclaimed(184), view.attached_state())
             })
         };
         assert_eq!(queries(&mut area), (true, true, Some(143)));
         let row = combat::SkillRow { srvdofunc: 30, auratargetstate: 184, aurastate: 22, ..Default::default() };
         area.st.combat.rules = Some(combat::CombatRules { skills: vec![row].into(), ..Default::default() });
         assert_eq!(queries(&mut area), (false, false, None));
+        let retail = [(23, 22), (129, 143)]
+            .map(|(srvdofunc, aurastate)| combat::SkillRow { srvdofunc, aurastate, auratargetstate: -1, passivestate: -1, ..Default::default() });
+        area.st.combat.rules = Some(combat::CombatRules { skills: retail.to_vec().into(), ..Default::default() });
+        assert_eq!(queries(&mut area), (true, true, Some(143)));
     }
 
     #[test]

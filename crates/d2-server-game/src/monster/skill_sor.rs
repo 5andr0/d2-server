@@ -1750,7 +1750,7 @@ mod class_gate_tests {
         assert_eq!(row.passivestat, std::array::from_fn(|k| 100 + k as i32));
         assert_eq!(row.passivecalc[5..], std::array::from_fn::<i32, 9, _>(|k| k as i32 + 5));
 
-        let code = d2_tables::calc::compile(b"7", d2_tables::calc::CalcKind::Skills, &d2_tables::calc::MapResolver::default()).unwrap();
+        let code = vec![7u8, 7, 0];
         row.passivecalc = [0; 14];
         let mut area = kill_award_area();
         area.st.combat.rules = Some(CombatRules { skills: vec![row].into(), skill_code: code.into(), ..Default::default() });

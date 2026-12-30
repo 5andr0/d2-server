@@ -333,7 +333,6 @@ impl Ctx<'_> {
 
         self.um(target).set(stat::MAXHP, life);
         self.apply_summon_buffs(caster, target, BIND, level, 0);
-        self.demon_passives(caster, target, BIND, level);
         self.apply_summon_resist_passive(caster, target);
         for &calc in &row.calc[1..5] {
             let affix = self.skill_calc_value(caster, calc, BIND, level);
@@ -357,5 +356,61 @@ impl Ctx<'_> {
         self.lifecycle_transition(target, change, true);
         self.reschedule_think(target);
         self.send_pet_ally_info(caster, target);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monster::live_tests::kill_award_area;
+
+    #[test]
+    fn extended_demon_passives_apply_exactly_once_in_every_rules_profile() {
+        use skill_demons::{DEFILER, GOATMAN, TAINTED};
+        const SLOTS: [(usize, i32, i32); 5] = [(5, 189, 5), (7, 36, 10), (8, 111, 20), (11, 136, 30), (13, 192, 40)];
+        for native_d2r in [false, true] {
+            for skill in [GOATMAN, TAINTED, DEFILER, BIND] {
+                let mut area = kill_award_area();
+                area.st.rules.native_d2r = native_d2r;
+                let class = area.st.rules.class.id;
+                let mut row = SkillRow {
+                    native: true, summon: class, passivestat: [-1; 14], passivecalc: [-1; 14],
+                    aurastat: [-1; 6], auraevent: [-1; 3], sumskill: [-1; 5], calc: [-1; 10], ..Default::default()
+                };
+                let mut code = Vec::new();
+                let mut native = [(-1, -1); 9];
+                for (slot, stat, value) in SLOTS {
+                    let calc = code.len() as i32;
+                    code.extend([7, value as u8, 0]);
+                    (row.passivestat[slot], row.passivecalc[slot]) = (stat, calc);
+                    native[slot - MAIN_PASSIVE_SLOTS] = (stat, calc);
+                }
+                let mut rows = vec![SkillRow::default(); BIND as usize + 1];
+                rows[skill as usize] = row;
+                let mut rules = CombatRules { skills: rows.into(), skill_code: code.into(), ..Default::default() };
+                rules.summon.monstats_count = class + 1;
+                rules.summon.stat_events.resize(368, [0; 4]);
+                rules.summon.native_passives = vec![[(-1, -1); 9]; BIND as usize + 1];
+                rules.summon.native_passives[skill as usize] = native;
+                area.st.combat.rules = Some(rules);
+                area.st.combat.sorc.cursor.insert(0, (104, 100));
+                let before = area.st.units.len();
+                area.with_ctx(|ctx| {
+                    let row = ctx.skill_row(skill);
+                    let pet = if skill == BIND {
+                        for (_, stat, _) in SLOTS {
+                            ctx.um(2).set(stat as u32, 0);
+                        }
+                        ctx.bind_monster(0, 2, 1, &row, 1, 100 << 8);
+                        2
+                    } else {
+                        assert!(ctx.summon_servant(0, skill, 1, &row));
+                        before as UnitId
+                    };
+                    let got = SLOTS.map(|(_, stat, _)| ctx.u(pet).stat(stat as u32));
+                    assert_eq!(got, SLOTS.map(|(.., value)| value), "skill {skill} native_d2r={native_d2r}");
+                });
+            }
+        }
     }
 }

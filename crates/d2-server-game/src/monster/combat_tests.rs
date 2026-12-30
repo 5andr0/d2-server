@@ -714,7 +714,7 @@ fn monster_rules(ac: i16, hp: [i16; 3]) -> Rules {
             anims
         },
         player_attack: vec![shared().anim.record_or_default("AMA1HTH"); 7],
-        states: StateRules { flags: vec![0; 120], stats },
+        states: StateRules { flags: vec![0; 120], stats, ..Default::default() },
         native_d2r: false,
         cold_divisor: 2,
     }

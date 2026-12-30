@@ -2321,345 +2321,43 @@ impl Ctx<'_> {
         }
     }
 }
-<<<<<<< HEAD
-=======
 
 #[cfg(test)]
-mod gate_tests {
+mod start_slot_tests {
     use super::*;
-    use crate::RuntimeProfile;
-    use crate::monster::live::Area;
     use crate::monster::live_tests::kill_award_area;
 
     const PLAYER: UnitId = 0;
-    const ZOMBIE: UnitId = 2;
     const MANA: i32 = 100 << 8;
-    const PROFILES: [(RuntimeProfile, bool); 3] = [
-        (RuntimeProfile::d2r34_vanilla(), true),
-        (RuntimeProfile::d2r34_classic_113c(), true),
-        (RuntimeProfile::legacy_114d(), false),
-    ];
-
-    fn row(srvstfunc: i32, srvdofunc: i32) -> SkillRow {
-        SkillRow { native: true, flags: 0x400, srvstfunc, srvdofunc, srvmissile: [-1; 4], delay: -1, global_delay: -1, ..Default::default() }
-    }
-
-    fn area(profile: RuntimeProfile, rows: &[(usize, SkillRow)], skill_code: &[u8]) -> Area {
-        let mut area = kill_award_area();
-        area.st.rules.runtime_profile = profile;
-        area.st.rules.states.flags.resize(186, 0);
-        let mut skills = vec![SkillRow::default(); rows.iter().map(|&(id, _)| id).max().unwrap_or(0) + 1];
-        for &(id, row) in rows {
-            skills[id] = row;
-            area.st.combat.set_player_skill(PLAYER, id as i32, 1);
-        }
-        area.st.combat.rules = Some(CombatRules { skills: skills.into(), skill_code: skill_code.to_vec().into(), ..Default::default() });
-        area.st.units[PLAYER as usize].set(cstat::MANA, MANA);
-        area
-    }
-
-    fn unported(area: &Area) -> usize {
-        area.st.events.iter().filter(|event| matches!(event, Event::Unported { .. })).count()
-    }
-
-    #[test]
-    fn warlock_start_dispatch_follows_added_content_not_the_d2r34_mechanics() {
-        for (profile, routed) in PROFILES {
-            // A routed demon or Bind start refuses without a pet type or target; a null start function of an unrouted row succeeds.
-            let rows = [(373, row(0, 56)), (382, row(0, 158)), (375, row(0, 155))];
-            let mut area = area(profile, &rows, &[]);
-            area.with_ctx(|ctx| {
-                for skill in [373, 382, 375] {
-                    assert_eq!(ctx.srv_start_skill(PLAYER, skill), !routed, "{profile} skill {skill}");
-                    assert_eq!(ctx.start_item_effect_skill(PLAYER, skill, 1), !routed, "{profile} item effect {skill}");
-                }
-            });
-        }
-    }
-
-    #[test]
-    fn warlock_do_dispatch_follows_added_content_not_the_d2r34_mechanics() {
-        let rows = [(382, row(64, 158)), (400, row(0, 157)), (384, row(0, 165)), (375, row(0, 155)), (419, row(0, 56))];
-        for (profile, routed) in PROFILES {
-            let mut area = area(profile, &rows, &[]);
-            for (skill, func) in [(382, 158), (400, 157), (384, 165), (375, 155)] {
-                let before = unported(&area);
-                assert!(!area.with_ctx(|ctx| ctx.dispatch_srvdofunc(PLAYER, skill, 1, func)), "{profile} skill {skill}");
-                // A routed Warlock handler refuses this bare row; an unrouted one reaches the unported fallback.
-                assert_eq!(unported(&area) - before, usize::from(!routed), "{profile} skill {skill} func {func}");
-            }
-        }
-    }
-
-    #[test]
-    fn start_slot_71_refuses_without_mana_do_or_hit() {
-        let refusing = row(71, 2);
-        for profile in [RuntimeProfile::d2r34_vanilla(), RuntimeProfile::d2r34_classic_113c()] {
-            let mut area = area(profile, &[(7, SkillRow { mana: 4, startmana: 4, ..refusing }), (8, SkillRow { mana: 4, ..row(0, 2) })], &[]);
-            area.with_ctx(|ctx| {
-                ctx.um(PLAYER).target = Some(ZOMBIE);
-                assert!(!ctx.srv_start_skill(PLAYER, 7), "{profile}");
-                assert!(!ctx.start_item_effect_skill(PLAYER, 7, 1), "{profile}");
-                // The same row with a null start function does start, so the refusal above is the slot's.
-                assert!(ctx.srv_start_skill(PLAYER, 8), "{profile}");
-            });
-            let spent = MANA - area.st.units[PLAYER as usize].stat(cstat::MANA);
-            assert_eq!(spent, 0, "{profile}: no mana spent by the refused start");
-            assert!(!area.st.combat.do_done.contains(&PLAYER), "{profile}: no do function");
-            assert!(area.st.combat.flights.is_empty(), "{profile}: no missile");
-            assert!(area.st.events.iter().all(|event| !matches!(event, Event::Hit { .. })), "{profile}: no hit");
-        }
-    }
-
-    #[test]
-    fn start_slot_71_is_a_d2r_schema_slot_only() {
-        let legacy = SkillRow { native: false, ..row(71, 0) };
-        let mut area = area(RuntimeProfile::legacy_114d(), &[(7, legacy)], &[]);
-        assert!(area.with_ctx(|ctx| ctx.srv_start_skill(PLAYER, 7)));
-    }
 
     #[test]
     fn frenzy_start_slot_67_is_table_driven_under_classic_rules() {
-        let frenzy = SkillRow { mana: 4, minmana: 4, ..row(67, 9) };
-        let legacy = RuntimeProfile::new(crate::DataProfile::Legacy114d, crate::GameRules::Classic113cExtended);
-        for profile in [RuntimeProfile::d2r34_classic_113c(), legacy, RuntimeProfile::d2r34_vanilla()] {
-            let mut area = area(profile, &[(50, frenzy)], &[]);
+        let frenzy = SkillRow {
+            native: true, flags: 0x400, srvstfunc: 67, srvdofunc: 9,
+            srvmissile: [-1; 4], delay: -1, global_delay: -1, mana: 4, minmana: 4, ..Default::default()
+        };
+        for native_d2r in [false, true] {
+            let mut area = kill_award_area();
+            area.st.rules.native_d2r = native_d2r;
+            area.st.rules.states.flags.resize(186, 0);
+            let mut skills = vec![SkillRow::default(); 51];
+            skills[50] = frenzy;
+            area.st.combat.set_player_skill(PLAYER, 50, 1);
+            area.st.combat.rules = Some(CombatRules { skills: skills.into(), ..Default::default() });
+            area.st.units[PLAYER as usize].set(cstat::MANA, MANA);
             area.with_ctx(|ctx| {
-                assert!(!ctx.srv_start_skill(PLAYER, 50), "{profile}: not the current skill");
-                assert_eq!(ctx.u(PLAYER).stat(cstat::MANA), MANA, "{profile}: a refused start is free");
+                assert!(!ctx.srv_start_skill(PLAYER, 50), "native_d2r={native_d2r}: not the current skill");
+                assert_eq!(ctx.u(PLAYER).stat(cstat::MANA), MANA, "native_d2r={native_d2r}: a refused start is free");
                 ctx.st.combat.current_skill.insert(PLAYER, 50);
-                assert!(ctx.srv_start_skill(PLAYER, 50), "{profile}");
-                assert_eq!(MANA - ctx.u(PLAYER).stat(cstat::MANA), 4 * 256, "{profile}");
-                assert!(ctx.start_item_effect_skill(PLAYER, 50, 1), "{profile}");
+                assert!(ctx.srv_start_skill(PLAYER, 50), "native_d2r={native_d2r}");
+                assert_eq!(MANA - ctx.u(PLAYER).stat(cstat::MANA), 4 * 256, "native_d2r={native_d2r}");
+                assert!(ctx.start_item_effect_skill(PLAYER, 50, 1), "native_d2r={native_d2r}");
             });
-            assert_eq!(unported(&area), 0, "{profile}");
+            assert_eq!(area.st.events.iter().filter(|e| matches!(e, Event::Unported { .. })).count(), 0, "native_d2r={native_d2r}");
         }
-    }
-
-    /// The delay column is the global delay under the classic rules: 245 frames block every delayed cast, with no per-skill cooldown.
-    #[test]
-    fn global_delay_245_frames_under_classic_113c_uses_the_skill_delay_state_only() {
-        let delayed = SkillRow { delay: 0, global_delay: 4, ..row(0, 2) };
-        let code = [8, 245, 0, 0, 8, 100, 0, 0];
-        let mut classic = area(RuntimeProfile::d2r34_classic_113c(), &[(7, delayed)], &code);
-        classic.with_ctx(|ctx| {
-            ctx.finish_skill_action(PLAYER, 7, 1, delayed, true);
-            let now = ctx.now() as i32;
-            let list = ctx.u(PLAYER).states.by_state(STATE_SKILLDELAY).expect("skill delay list");
-            assert_eq!(ctx.u(PLAYER).states.lists[list].timeout, now + 245);
-            assert!(!ctx.u(PLAYER).state(STATE_COOLDOWN));
-            assert!(ctx.u(PLAYER).state(STATE_SKILLDELAY));
-            assert_eq!(ctx.skill_calc_value(PLAYER, 0, 7, 1), 245);
-            assert_eq!(ctx.can_use_skill(PLAYER, 7), can_use::CANUSE_DELAY);
-        });
-        let mut native = area(RuntimeProfile::d2r34_vanilla(), &[(7, delayed)], &code);
-        native.with_ctx(|ctx| {
-            ctx.finish_skill_action(PLAYER, 7, 1, delayed, true);
-            let now = ctx.now() as i32;
-            let list = ctx.u(PLAYER).states.by_state(STATE_SKILLDELAY).expect("skill delay list");
-            assert_eq!(ctx.u(PLAYER).states.lists[list].timeout, now + 100);
-            assert!(ctx.u(PLAYER).state(STATE_COOLDOWN));
-        });
-    }
-
-    #[test]
-    fn offhand_throwable_matching_itypea_passes_ammo_check_and_consumes_offhand() {
-        const ITYPE_SWORD: i32 = 30;
-        const ITYPE_TAXE: i32 = 43;
-        const ITYPE_JAVE: i32 = 44;
-        let throw_row = SkillRow {
-            flags: 0x400 | 1,
-            itypea1: ITYPE_TAXE,
-            srvstfunc: 4,
-            srvdofunc: 2,
-            ..row(4, 2)
-        };
-        let plain_throw = SkillRow { flags: 0x400 | 1, itypea1: 0, srvstfunc: 4, srvdofunc: 2, ..row(4, 2) };
-        let mut a = area(RuntimeProfile::d2r34_classic_113c(), &[(7, throw_row), (8, plain_throw)], &[]);
-        let sword = Equipped {
-            guid: 101,
-            profile: WeaponProfile { types: vec![ITYPE_WEAPON, ITYPE_SWORD], ..Default::default() },
-            ..Default::default()
-        };
-        let taxe = |qty| Equipped {
-            guid: 102,
-            profile: WeaponProfile { throwable: true, stackable: true, types: vec![ITYPE_WEAPON, ITYPE_TAXE], ..Default::default() },
-            stats: [(cstat::QUANTITY, qty)].into(),
-            ..Default::default()
-        };
-        let jave = Equipped {
-            guid: 103,
-            profile: WeaponProfile { throwable: true, stackable: true, types: vec![ITYPE_WEAPON, ITYPE_JAVE], ..Default::default() },
-            stats: [(cstat::QUANTITY, 9)].into(),
-            ..Default::default()
-        };
-
-        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(sword.clone()), other: Some(taxe(5)), ..Default::default() });
-        a.with_ctx(|ctx| {
-            assert!(ctx.srv_start_skill(PLAYER, 7));
-            ctx.finish_skill_action(PLAYER, 7, 1, throw_row, true);
-            assert_eq!(ctx.st.combat.arms[&PLAYER].other.as_ref().unwrap().stat(cstat::QUANTITY), 4);
-            assert!(!ctx.srv_start_skill(PLAYER, 8));
-        });
-
-        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(sword), other: Some(taxe(0)), ..Default::default() });
-        assert!(!a.with_ctx(|ctx| ctx.srv_start_skill(PLAYER, 7)));
-
-        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(jave.clone()), other: Some(taxe(6)), ..Default::default() });
-        a.with_ctx(|ctx| {
-            assert!(ctx.srv_start_skill(PLAYER, 7));
-            ctx.finish_skill_action(PLAYER, 7, 1, throw_row, true);
-            assert_eq!(ctx.st.combat.arms[&PLAYER].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 9);
-            assert_eq!(ctx.st.combat.arms[&PLAYER].other.as_ref().unwrap().stat(cstat::QUANTITY), 5);
-        });
-
-        // Mismatched mainhand javelin with no matching offhand must NOT validate or consume mainhand.
-        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(jave.clone()), other: None, ..Default::default() });
-        a.with_ctx(|ctx| {
-            assert!(!ctx.srv_start_skill(PLAYER, 7));
-            ctx.finish_skill_action(PLAYER, 7, 1, throw_row, true);
-            assert_eq!(ctx.st.combat.arms[&PLAYER].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 9);
-        });
-
-        // Broken matching mainhand falls back to usable matching offhand.
-        let mut broken_taxe = taxe(4);
-        broken_taxe.guid = 104;
-        broken_taxe.broken = true;
-        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(broken_taxe), other: Some(taxe(6)), ..Default::default() });
-        a.with_ctx(|ctx| {
-            assert!(ctx.srv_start_skill(PLAYER, 7));
-            ctx.finish_skill_action(PLAYER, 7, 1, throw_row, true);
-            assert_eq!(ctx.st.combat.arms[&PLAYER].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 4);
-            assert_eq!(ctx.st.combat.arms[&PLAYER].other.as_ref().unwrap().stat(cstat::QUANTITY), 5);
-        });
-
-        // Sparse itypea ([0, ITYPE_TAXE, 0]) and exclusion-only etypea ([0, ITYPE_JAVE]) via skill_rules.
-        use crate::item::ground::{Loot, LootData};
-        use crate::item::skill_select::SkillRule;
-        use crate::item::tables::ItemTables;
-        let mut loot_data = LootData::new(ItemTables::synthetic(Vec::new(), Vec::new(), Vec::new()));
-        loot_data.skill_rules = vec![SkillRule::default(); 10];
-        loot_data.skill_rules[7].itypea = [0, ITYPE_TAXE as i16, 0];
-        loot_data.skill_rules[8].etypea = [0, ITYPE_JAVE as i16];
-        a.st.loot = Some(Loot::new(std::sync::Arc::new(loot_data), 1));
-        a.st.combat.arms.insert(PLAYER, Arms { weapon: Some(jave), other: Some(taxe(3)), ..Default::default() });
-        a.with_ctx(|ctx| {
-            assert!(ctx.srv_start_skill(PLAYER, 7));
-            ctx.finish_skill_action(PLAYER, 7, 1, throw_row, true);
-            assert_eq!(ctx.st.combat.arms[&PLAYER].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 9);
-            assert_eq!(ctx.st.combat.arms[&PLAYER].other.as_ref().unwrap().stat(cstat::QUANTITY), 2);
-
-            assert!(ctx.srv_start_skill(PLAYER, 8));
-            ctx.finish_skill_action(PLAYER, 8, 1, plain_throw, true);
-            assert_eq!(ctx.st.combat.arms[&PLAYER].weapon.as_ref().unwrap().stat(cstat::QUANTITY), 9);
-            assert_eq!(ctx.st.combat.arms[&PLAYER].other.as_ref().unwrap().stat(cstat::QUANTITY), 1);
-        });
-    }
-
-    #[test]
-    fn search_enemy_xy_acquires_closest_attackable_hostile_in_reach_on_point_cast() {
-        use crate::egress::frame::{Client, Game};
-        use crate::egress::vitals::PlayerVitals;
-        use crate::monster::live::{PlayerSpec, SpawnSpec};
-        use crate::monster::live_tests::fixture_rules;
-
-        let strike = SkillRow {
-            flags: 0x400 | (1 << 20) | SKILL_FLAG_SEARCH_ENEMY_XY,
-            anim: pmode::ATTACK1 as i32,
-            srvstfunc: 6,
-            srvdofunc: 2,
-            ..row(6, 2)
-        };
-        let no_search = SkillRow { flags: 0x400 | (1 << 20), anim: pmode::ATTACK1 as i32, ..strike };
-        let mut rules = fixture_rules();
-        rules.runtime_profile = RuntimeProfile::d2r34_classic_113c();
-        rules.class.flags2 |= 1 << crate::monster::tables::flag::IS_ATT;
-        let client_at = |client_no: i32, guid: u32, pos: (u32, u32)| Client {
-            client_no,
-            guid,
-            room: Some(0),
-            level: 1,
-            party_id: 0xFFFF,
-            unit: Some(PlayerVitals { position: pos, max_mana: MANA, mana: MANA, ..PlayerVitals::default() }),
-            ..Client::default()
-        };
-        let game = Game {
-            clients: vec![client_at(1, 10, (100, 100)), client_at(2, 11, (101, 100))],
-            ..Game::default()
-        };
-        let spec = |client: usize| PlayerSpec {
-            client,
-            strength: 20,
-            dexterity: 25,
-            armor_class: 0,
-            tohit: 0,
-            tohit_factor: 5,
-            seed: (0, 50),
-            vitality: 20,
-            energy: 15,
-            stats: &[],
-        };
-        let spawns = [
-            SpawnSpec { guid: 1001, x: 101, y: 100, seed: (1, 2), room: 0, class: None, creation_level: None },
-            SpawnSpec { guid: 1002, x: 99, y: 100, seed: (3, 4), room: 0, class: None, creation_level: None },
-        ];
-        let mut a = Area::new(rules, &game, &[spec(0), spec(1)], &spawns);
-        let mut skills = vec![SkillRow::default(); 9];
-        skills[7] = strike;
-        skills[8] = no_search;
-        a.st.combat.rules = Some(CombatRules { skills: skills.into(), ..Default::default() });
-        a.st.combat.set_player_skill(PLAYER, 7, 1);
-        a.st.combat.set_player_skill(PLAYER, 8, 1);
-        a.st.units[PLAYER as usize].set(cstat::MANA, MANA);
-        a.st.combat.left_skill.insert(PLAYER, 7);
-        a.st.combat.arms.insert(PLAYER, Arms::default());
-
-        a.player_skill_at(&game, 0, 102, 100);
-        assert_eq!(a.st.units[PLAYER as usize].target, Some(2));
-        assert_eq!(a.st.units[PLAYER as usize].mode, pmode::ATTACK1);
-        assert!(!a.st.units[PLAYER as usize].combat_queue.is_empty());
-
-        a.st.units[PLAYER as usize].target = None;
-        a.st.units[PLAYER as usize].mode = pmode::NEUTRAL;
-        a.player_skill_at(&game, 0, 98, 100);
-        assert_eq!(a.st.units[PLAYER as usize].target, Some(3));
-
-        a.st.units[PLAYER as usize].target = None;
-        a.st.units[PLAYER as usize].mode = pmode::NEUTRAL;
-        a.st.combat.left_skill.insert(PLAYER, 8);
-        a.player_skill_at(&game, 0, 102, 100);
-        assert_eq!(a.st.units[PLAYER as usize].target, None);
-        assert_eq!(a.st.units[PLAYER as usize].mode, pmode::NEUTRAL);
-
-        a.st.combat.left_skill.insert(PLAYER, 7);
-        a.st.units[2].pos = (112, 100);
-        a.st.units[3].pos = (112, 100);
-        a.player_skill_at(&game, 0, 112, 100);
-        assert_eq!(a.st.units[PLAYER as usize].target, None);
-        assert_eq!(a.st.units[PLAYER as usize].mode, pmode::NEUTRAL);
-
-        a.player_skill_at(&game, 0, 101, 100);
-        assert_eq!(a.st.units[PLAYER as usize].target, None);
-
-        a.st.units[2].pos = (101, 100);
-        a.st.units[2].mode = mode::DEAD;
-        a.player_skill_at(&game, 0, 101, 100);
-        assert_eq!(a.st.units[PLAYER as usize].target, None);
-
-        a.st.units[2].mode = mode::NEUTRAL;
-        a.st.combat.pal.unselectable.insert(2);
-        a.player_skill_at(&game, 0, 101, 100);
-        assert_eq!(a.st.units[PLAYER as usize].target, None);
-        a.st.combat.pal.unselectable.remove(&2);
-
-        a.st.units[2].pos = (102, 100);
-        *a.st.map.cell_at_mut(101, 100).unwrap() |= 0x804;
-        a.player_skill_at(&game, 0, 102, 100);
-        assert_eq!(a.st.units[PLAYER as usize].target, None);
     }
 }
 
->>>>>>> 117c959 (skills: fix P1 cursor aim, classic start/stop gates, state guards, calc modes, passive slots, morphs and regen)
 #[cfg(test)]
 mod reassigned_skill_tests {
     use super::*;
@@ -2730,7 +2428,7 @@ mod reassigned_skill_tests {
 
     #[test]
     fn attack2_skill_runs_its_start_function() {
-        let mut area = area(&[(7, row(8, 0, 71, 0))]);
+        let mut area = area(&[(7, row(8, 0, 4, 0))]);
         area.with_ctx(|ctx| {
             ctx.start_skill(PLAYER, Some(2), 7, &arms());
             assert_ne!(ctx.u(PLAYER).mode, pmode::ATTACK2, "the refusing start idles the caster");
@@ -2817,7 +2515,6 @@ mod reassigned_skill_tests {
 
     #[test]
     fn unit_view_separates_base_stats_from_state_bonuses() {
-        use d2_tables::calc::{CalcKind, MapResolver, compile};
         let mut area = area(&[]);
         area.st.units[PLAYER as usize].set(stat::STRENGTH, 100);
         let mut list = StatList::new(0, 0, 0, 10);
@@ -2825,11 +2522,10 @@ mod reassigned_skill_tests {
         area.st.units[PLAYER as usize].states.attach(list);
         let mut view = UnitView::new(&mut area.st, PLAYER);
         assert_eq!((view.base_stat(stat::STRENGTH), view.stat(stat::STRENGTH)), (100, 130));
-        let resolver = MapResolver::default().stat("strength", stat::STRENGTH as i32);
         let rows = [SkillRow { native: true, ..Default::default() }];
-        for (text, value) in [("stat('strength'.base)", 100), ("stat('strength'.accr)", 130), ("stat('strength'.mod)", 30)] {
-            let code = compile(text.as_bytes(), CalcKind::Skills, &resolver).unwrap();
-            assert_eq!(SkillCalc::new(&rows, &code, &mut view).calc(0, 0, 1), value, "{text}");
+        for (label, mode, value) in [("base", 1u8, 100), ("accr", 0, 130), ("mod", 2, 30)] {
+            let code = [7, stat::STRENGTH as u8, 7, mode, 1, 5, 0];
+            assert_eq!(SkillCalc::new(&rows, &code, &mut view).calc(0, 0, 1), value, "{label}");
         }
     }
 

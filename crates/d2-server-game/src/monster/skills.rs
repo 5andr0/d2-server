@@ -589,17 +589,11 @@ mod stat_part_tests {
 
     #[test]
     fn stat_part_selectors_read_total_base_and_added_values() {
-        use d2_tables::calc::{CalcKind, MapResolver, compile};
-        let resolver = MapResolver::default().stat("strength", 0);
         let rows = [SkillRow { native: true, ..Default::default() }];
-        for (text, value) in [
-            ("stat('strength'.accr)", 130),
-            ("stat('strength'.base)", 100),
-            ("stat('strength'.mod)", 30),
-        ] {
-            let code = compile(text.as_bytes(), CalcKind::Skills, &resolver).unwrap();
+        for (label, mode, value) in [("accr", 0u8, 130), ("base", 1, 100), ("mod", 2, 30)] {
+            let code = [7, 0, 7, mode, 1, 5, 0];
             let mut unit = PartUnit(Seed::from_words(1, 2));
-            assert_eq!(SkillCalc::new(&rows, &code, &mut unit).calc(0, 0, 1), value, "{text}");
+            assert_eq!(SkillCalc::new(&rows, &code, &mut unit).calc(0, 0, 1), value, "{label}");
         }
     }
 }

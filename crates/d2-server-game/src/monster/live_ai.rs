@@ -1226,6 +1226,15 @@ impl AiView<'_, '_> {
 }
 
 impl AiHost for AiView<'_, '_> {
+    fn state_granted_by(&self, srvdofunc: i32, state: u32) -> bool {
+        AiHost::state_granted_by(&*self.ctx, srvdofunc, state)
+    }
+    fn state_unclaimed(&self, state: u32) -> bool {
+        AiHost::state_unclaimed(&*self.ctx, state)
+    }
+    fn attached_state(&self) -> Option<u32> {
+        AiHost::attached_state(&*self.ctx)
+    }
     fn frame(&self) -> u32 {
         AiHost::frame(&*self.ctx)
     }

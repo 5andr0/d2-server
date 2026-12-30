@@ -85,7 +85,7 @@ fn fixture_rules() -> Rules {
         experience,
         monster_anims: vec![rec.clone(); 16],
         player_attack: vec![rec; 7],
-        states: StateRules { flags: vec![0; 120], stats: vec![StatSend::default(); 360] },
+        states: StateRules { flags: vec![0; 120], stats: vec![StatSend::default(); 360], ..Default::default() },
         native_d2r: false,
         cold_divisor: 2,
     }

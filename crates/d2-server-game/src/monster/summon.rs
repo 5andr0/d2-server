@@ -1501,12 +1501,15 @@ impl Ctx<'_> {
         let stat_count = self.summon_rules().map_or(0, |r| r.stat_events.len() as i32);
         let extra = self.summon_rules().filter(|_| self.st.rules.native_d2r)
             .and_then(|r| r.native_passives.get(skill_id as usize)).copied();
-        // D2R rules take only the sunder, mastery and pierce bonuses from the slots past the main record.
-        let direct = if self.st.rules.uses_d2r34_rules() { MAIN_PASSIVE_SLOTS } else { PASSIVE_SLOTS };
+        // D2R rules take only selected bonuses from the slots past the main record.
+        let direct = if self.st.rules.native_d2r { MAIN_PASSIVE_SLOTS } else { PASSIVE_SLOTS };
+        let demon = matches!(skill_id, skill_demons::GOATMAN | skill_demons::TAINTED | skill_demons::DEFILER | skill_bind::BIND);
         let bonuses = extra.into_iter().flatten().filter(|&(id, _)| {
-            // Native summons specify individual sunder, mastery and pierce formulas.
-            matches!(id, 187 | 189..=193 | 329..=336)
-                && !(skill_id == skill_bind::BIND && row.passivestat[..direct].contains(&id))
+            // Demons take physical resistance, added damage and crushing blow.
+            demon && matches!(id, 36 | 111 | 136)
+                // Native summons specify individual sunder, mastery and pierce formulas.
+                || matches!(id, 187 | 189..=193 | 329..=336)
+                    && !(skill_id == skill_bind::BIND && row.passivestat[..direct].contains(&id))
         });
         for (id, calc) in row.passivestat.into_iter().zip(row.passivecalc).take(direct).chain(bonuses) {
             if id < 0 || id >= stat_count {
