@@ -234,7 +234,7 @@ fn restore_join_equipment(client: &mut Client, player: &LivePlayer, loot: &mut L
         base.insert(STAT_MAXHP, vitals.max_life);
         base.insert(STAT_MAXMANA, vitals.max_mana);
     }
-    let env = Env { charstats: charstats_env(&loot.data.charstats), time: None };
+    let env = Env { charstats: charstats_env(&loot.data.charstats), time: None, ..Env::default() };
     let tables = &loot.data.tables;
     let (graph, root) = player_graph(tables, &inv.items, inv.primary_weapon, &wearer, owner, &base, env);
     inv.item_stats = graph.bonuses(&tables.stat_costs, root);

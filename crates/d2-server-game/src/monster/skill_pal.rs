@@ -197,7 +197,7 @@ impl Ctx<'_> {
         }
         // Sacrifice, Smite, Zeal, Charge, Vengeance and Conversion by their start and do handlers.
         let row = self.skill_row(skill);
-        matches!((row.srvstfunc, row.srvdofunc), (29, 64) | (0, 150) | (37, 13) | (31, 67) | (35, 2) | (32, 79))
+        row.range != 2 && matches!((row.srvstfunc, row.srvdofunc), (29, 64) | (0, 150) | (37, 13) | (31, 67) | (35, 2) | (32, 79))
     }
 
     /// The unit's active state list from a Holy Shield skill (start 36); state 101 without a skill table.
@@ -1324,8 +1324,10 @@ mod class_gate_tests {
             area.st.rules.native_d2r = native_d2r;
             let mut skills = vec![SkillRow::default(); 395];
             for (id, srvstfunc, srvdofunc) in STOCK {
-                skills[id as usize] = SkillRow { srvstfunc, srvdofunc, ..Default::default() };
+                skills[id as usize] = SkillRow { range: 1, srvstfunc, srvdofunc, ..Default::default() };
             }
+            // A reassigned ranged row keeping a stock handler pair must not enter the melee path.
+            skills[112] = SkillRow { range: 2, srvstfunc: 35, srvdofunc: 2, ..Default::default() };
             area.st.combat.rules = Some(CombatRules { skills: skills.into(), ..Default::default() });
             area.with_ctx(|ctx| {
                 for (skill, ..) in STOCK {

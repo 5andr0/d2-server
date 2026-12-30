@@ -299,7 +299,7 @@ fn equipped_life_percent(
         return None;
     }
     let player = UnitRef { kind: unit_type::PLAYER, guid, class_id: wearer.class_id };
-    let env = Env { charstats: charstats_env(&data.charstats), time: None };
+    let env = Env { charstats: charstats_env(&data.charstats), time: None, ..Env::default() };
     env.charstats.get(usize::try_from(wearer.class_id).ok()?)?;
     tables.stat_costs.get(stat::LEVEL as usize)?;
     let (graph, root) = player_graph(

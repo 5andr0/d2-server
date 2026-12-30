@@ -1107,6 +1107,8 @@ pub(crate) struct CombatState {
     pub(crate) player_anim: Option<item_bridge::PlayerAnim>,
     /// Parent missile GUID for sub-missiles that inherit damage through `SrcMissDmg`.
     pub(crate) source_missile: Option<u32>,
+    /// Player currently releasing weapon missiles, for per-missile `domissileattack` dispatch.
+    weapon_missile_owner: Option<UnitId>,
     /// Extra missile server function log and portal-flag state (`missile_extra`).
     pub(crate) extra: missile_extra::ExtraMissileState,
 }
@@ -1267,6 +1269,7 @@ impl Default for CombatState {
             reloads: Vec::new(),
             player_anim: None,
             source_missile: None,
+            weapon_missile_owner: None,
             extra: missile_extra::ExtraMissileState::default(),
             corpses: Vec::new(),
             new_corpses: Vec::new(),
@@ -2910,7 +2913,10 @@ impl Ctx<'_> {
             let current = self.st.combat.current_skill.get(&player).copied();
             // Decided before release: spending the last ammunition can change the arms and mode.
             let weapon_release = current.is_some_and(|s| self.releases_weapon_missile(player, s));
-            let launched_before = self.st.combat.missile_counter;
+            let prev_weapon_owner = std::mem::replace(
+                &mut self.st.combat.weapon_missile_owner,
+                weapon_release.then_some(player),
+            );
             match current {
                 Some(skill::ATTACK) => {
                     self.st.combat.do_done.insert(player);
@@ -2931,9 +2937,7 @@ impl Ctx<'_> {
                 }
                 None => {}
             }
-            if weapon_release && self.st.combat.missile_counter != launched_before {
-                self.dispatch_missile_attack(player);
-            }
+            self.st.combat.weapon_missile_owner = prev_weapon_owner;
         }
         true
     }
@@ -2942,7 +2946,7 @@ impl Ctx<'_> {
     fn releases_weapon_missile(&self, player: UnitId, skill_id: i32) -> bool {
         match self.u(player).mode {
             pmode::THROW => true,
-            pmode::ATTACK1 => self.st.combat.arms.get(&player).is_some_and(|arms| self.attack_bow(player, arms).is_some()),
+            pmode::ATTACK1 | pmode::ATTACK2 => self.st.combat.arms.get(&player).is_some_and(|arms| self.attack_bow(player, arms).is_some()),
             pmode::CAST => false,
             _ => self.skill_row(skill_id).thrown_gate,
         }
@@ -3374,6 +3378,11 @@ impl Ctx<'_> {
         // Recurring missile timers start on the next missile pass.
         self.timers.schedule(TimerFamily::Missile, guid, 0, -1, 0, 0);
         self.st.combat.events.push(MissileEvent::Launch { frame, guid, owner: player, missile: id, quantity, aim });
+        if self.st.combat.weapon_missile_owner == Some(player) {
+            let active = self.st.combat.weapon_missile_owner.take();
+            self.dispatch_missile_attack(player);
+            self.st.combat.weapon_missile_owner = active;
+        }
         Some(guid)
     }
 
@@ -5501,6 +5510,50 @@ mod weapon_event_tests {
         let mut area = missile_area(false);
         area.st.units[0].mode = pmode::CAST;
         assert!(!area.with_ctx(|ctx| ctx.releases_weapon_missile(PLAYER, 1)));
+    }
+
+    #[test]
+    fn multi_projectile_volley_dispatches_event_per_created_missile() {
+        const VOLLEY: i32 = 4;
+        let mut area = missile_area(false);
+        let rules = area.st.combat.rules.as_mut().unwrap();
+        let skills = std::sync::Arc::make_mut(&mut rules.skills);
+        skills[VOLLEY as usize] = SkillRow {
+            anim: pmode::ATTACK1 as i32,
+            srvstfunc: 0,
+            srvdofunc: 8,
+            srvmissile: [-1, 1, 1, -1],
+            calc: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        // Bytecode at offset 1 pushes constant 3 for Multiple Shot missile count.
+        rules.skill_code = vec![0, 7, 3, 0].into();
+        area.st.combat.skill_levels.insert(PLAYER, [(VOLLEY, 1)].into());
+        attack(&mut area, VOLLEY, Some(1));
+        assert_eq!(area.st.combat.flights.len(), 3);
+        assert_eq!(fired(&area), 3);
+    }
+
+    #[test]
+    fn attack2_bow_skill_dispatches_missile_attack_event() {
+        const BOW_A2: i32 = 5;
+        let mut area = missile_area(false);
+        let skills = std::sync::Arc::make_mut(&mut area.st.combat.rules.as_mut().unwrap().skills);
+        skills[BOW_A2 as usize] = SkillRow {
+            anim: pmode::ATTACK2 as i32,
+            srvstfunc: 0,
+            srvdofunc: 0,
+            srvmissile: [1, -1, -1, -1],
+            ..Default::default()
+        };
+        area.st.combat.skill_levels.insert(PLAYER, [(BOW_A2, 1)].into());
+        area.with_ctx(|ctx| {
+            assert!(ctx.bow_attack_with(PLAYER, 1, BOW_A2));
+            assert_eq!(ctx.u(PLAYER).mode, pmode::ATTACK2);
+            ctx.player_mode_event(PLAYER, 1, 0);
+        });
+        assert_eq!(area.st.combat.flights.len(), 1);
+        assert_eq!(fired(&area), 1);
     }
 
     fn give_state(area: &mut Area, state: u32, stat: u32, value: i32) {

@@ -150,7 +150,6 @@ pub(crate) struct DerivedLink {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct StateOps {
     targets: BTreeMap<u32, Vec<DerivedLink>>,
-    formula_bases: std::collections::BTreeSet<u32>,
 }
 
 impl StateOps {
@@ -167,12 +166,7 @@ impl StateOps {
                 targets.entry(u32::from(target)).or_default().push(link);
             }
         }
-        let formula_bases = (0..costs.len()).filter(|&stat| is_formula_base(costs, stat)).map(|stat| stat as u32).collect();
-        Self { targets, formula_bases }
-    }
-
-    pub(crate) fn is_formula_base(&self, stat: u32) -> bool {
-        self.formula_bases.contains(&stat)
+        Self { targets }
     }
 
     pub(crate) fn links(&self, target: u32) -> &[DerivedLink] {
@@ -237,6 +231,15 @@ pub(crate) struct Env {
     pub(crate) charstats: Vec<(u8, u8, u8)>,
     /// Act clock as `(period, base_time)`. Without an act, operations 6 and 7 add nothing.
     pub(crate) time: Option<(i32, i32)>,
+    /// State-list (flat + derived) contributions added to `op_base` lookups for ops 2–5 only,
+    /// without altering the unit's base stats for percentage ops or equipment bonuses.
+    pub(crate) state_base: BTreeMap<u32, i32>,
+}
+
+impl Env {
+    fn state_base_value(&self, op_base: u16) -> i32 {
+        self.state_base.get(&u32::from(op_base)).copied().unwrap_or(0)
+    }
 }
 
 /// The stat lists of one set of units.
@@ -446,6 +449,7 @@ impl Graph {
                             continue;
                         }
                         self.value_by_key(costs, list, u32::from(rel.op_base) << 16, false)
+                            .wrapping_add(self.env.state_base_value(rel.op_base))
                     } else {
                         let Some(att) = l.attached else { continue };
                         if !matches!(att.kind, unit_type::PLAYER | unit_type::MONSTER) || rel.op_base == 0xFFFF {
@@ -455,6 +459,7 @@ impl Graph {
                             continue;
                         }
                         self.current_stat(costs, att, u32::from(rel.op_base))
+                            .wrapping_add(self.env.state_base_value(rel.op_base))
                     };
                     let base_value = scaled(base_value, rel.op_base);
                     if base_value > 0 {
@@ -585,7 +590,9 @@ impl Graph {
                 2 | 3 => {
                     if matches!(l.owner_type, unit_type::PLAYER | unit_type::MONSTER)
                         && rel.op_base != 0xFFFF
-                        && self.value_by_key(costs, list, u32::from(rel.op_base) << 16, false) > 0
+                        && self.value_by_key(costs, list, u32::from(rel.op_base) << 16, false)
+                            .wrapping_add(self.env.state_base_value(rel.op_base))
+                            > 0
                     {
                         all_zero = false;
                     }
@@ -594,7 +601,9 @@ impl Graph {
                     if let Some(att) = l.attached
                         && matches!(att.kind, unit_type::PLAYER | unit_type::MONSTER)
                         && rel.op_base != 0xFFFF
-                        && self.current_stat(costs, att, u32::from(rel.op_base)) > 0
+                        && self.current_stat(costs, att, u32::from(rel.op_base))
+                            .wrapping_add(self.env.state_base_value(rel.op_base))
+                            > 0
                     {
                         all_zero = false;
                     }

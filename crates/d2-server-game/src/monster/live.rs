@@ -977,8 +977,17 @@ impl Unit {
         ]
     }
 
+    /// State-list value of `id` plus derived state bonuses computed independently of equipment percentages.
+    pub(crate) fn state_formula_base(&self, id: u32) -> i32 {
+        self.states.stat(id).wrapping_add(self.state_derived_inner(id, 0, false))
+    }
+
     /// What the `op` formulas of the state lists add to `id` beyond the lists' own values.
     fn state_derived(&self, id: u32, depth: u8) -> i32 {
+        self.state_derived_inner(id, depth, true)
+    }
+
+    fn state_derived_inner(&self, id: u32, depth: u8, with_equipment_percent: bool) -> i32 {
         // The depth bound stops a cyclic table.
         if depth >= 4 || self.states.lists.is_empty() || !matches!(self.kind, UNIT_PLAYER | UNIT_MONSTER) {
             return 0;
@@ -999,9 +1008,19 @@ impl Unit {
             ) {
                 continue;
             }
-            let source = self.states.stat(link.source).wrapping_add(self.state_derived(link.source, depth + 1));
+            let source = self.states.stat(link.source).wrapping_add(self.state_derived_inner(link.source, depth + 1, with_equipment_percent));
             match link.op {
-                1 | 11 => total = total.wrapping_add(self.state_percent(id, link.source, source)),
+                1 | 11 => {
+                    let part = if with_equipment_percent {
+                        self.state_percent(id, link.source, source)
+                    } else if source != 0 {
+                        let direct = self.direct_stat(id);
+                        if direct != 0 { apply_percent(direct, source, 100) } else { 0 }
+                    } else {
+                        0
+                    };
+                    total = total.wrapping_add(part);
+                }
                 2..=5 => {
                     if source == 0 || link.op_base == u16::MAX {
                         continue;
@@ -1056,11 +1075,7 @@ impl Unit {
             return 0;
         }
         let direct = self.direct_stat(id);
-        let mut equip_base = direct.wrapping_sub(extra);
-        // A formula base entered the item graph, so `item_stats` holds its equipment percentage.
-        if self.states.ops.as_deref().is_some_and(|ops| ops.is_formula_base(id)) {
-            equip_base = equip_base.wrapping_add(state_flat);
-        }
+        let equip_base = direct.wrapping_sub(extra);
         let percent = |value: i32, pct: i32| if value != 0 && pct != 0 { apply_percent(value, pct, 100) } else { 0 };
         percent(direct, equipped.wrapping_add(state_pct)).wrapping_sub(percent(equip_base, equipped))
     }
@@ -1119,7 +1134,25 @@ impl Unit {
 
     fn stat_at(&self, id: u32, depth: u8) -> i32 {
         if matches!(id, stat::MAXHP | combat::cstat::MAXMANA | combat::cstat::MAXSTAMINA) {
-            return self.vital_max_with_state(id, self.state_vitals());
+            let mut sv = [
+                self.states.stat(stat::MAXHP),
+                self.states.stat(stat::ITEM_MAXHP_PERCENT),
+                self.states.stat(combat::cstat::MAXMANA),
+                self.states.stat(stat::ITEM_MAXMANA_PERCENT),
+                self.states.stat(combat::cstat::MAXSTAMINA),
+                self.states.stat(stat::SKILL_STAMINAPERCENT),
+                self.states.stat(stat::SKILL_PASSIVE_STAMINAPERCENT),
+                0,
+                0,
+                0,
+            ];
+            match id {
+                stat::MAXHP => sv[7] = self.state_derived(stat::MAXHP, depth),
+                combat::cstat::MAXMANA => sv[8] = self.state_derived(combat::cstat::MAXMANA, depth),
+                combat::cstat::MAXSTAMINA => sv[9] = self.state_derived(combat::cstat::MAXSTAMINA, depth),
+                _ => {}
+            }
+            return self.vital_max_with_state(id, sv);
         }
         let list = if id == stat::VELOCITYPERCENT { self.velocity_list.wrapping_add(self.form_run_bonus) } else { 0 };
         self.stats
@@ -8632,5 +8665,31 @@ mod state_derived_tests {
         };
         assert!(!with(vec![row(30, STATE_ATTRACT as i32)]), "a repurposed state");
         assert!(with(vec![row(59, 120)]));
+    }
+
+    #[test]
+    fn cyclic_vital_ops_terminate_without_overflow() {
+        const HP_FROM_MANA: u32 = 95;
+        const MANA_FROM_HP: u32 = 96;
+        const HP_SELF: u32 = 97;
+        let mut rows = vec![vec![0u8; 0x144]; 100];
+        for row in &mut rows {
+            row[0x56..0x5E].fill(0xFF);
+        }
+        let mut set_op2 = |id: u32, base: u32, target: u32| {
+            rows[id as usize][0x54] = 2;
+            rows[id as usize][0x55] = 8; // shift right by 8 so scaled values stay bounded
+            rows[id as usize][0x56..0x58].copy_from_slice(&(base as u16).to_le_bytes());
+            rows[id as usize][0x58..0x5A].copy_from_slice(&(target as u16).to_le_bytes());
+        };
+        set_op2(HP_FROM_MANA, MAXMANA, MAXHP);
+        set_op2(MANA_FROM_HP, MAXHP, MAXMANA);
+        set_op2(HP_SELF, MAXHP, MAXHP);
+        let mut area = area();
+        let player = &mut area.st.units[0];
+        player.states.ops = Some(std::sync::Arc::new(StateOps::new(&build_stat_costs(&rows))));
+        player.states.attach(list(&[(HP_FROM_MANA, 1), (MANA_FROM_HP, 1), (HP_SELF, 1)]));
+        assert!(player.stat(MAXHP) > 100 << 8);
+        assert!(player.stat(MAXMANA) > 50 << 8);
     }
 }

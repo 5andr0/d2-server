@@ -709,18 +709,18 @@ pub(super) fn equipment_graph(
     let wearer = equipment_wearer(unit, expansion, 0);
     let player = UnitRef { kind: unit_type::PLAYER, guid: unit.guid, class_id: unit.class_id };
     // No environment clock in the area: the time-of-day ops (6, 7) add nothing.
-    let env = Env { charstats: charstats_env(&data.charstats), time: None };
     let costs = &data.tables.stat_costs;
-    let mut base = unit.base_stats().clone();
+    let mut state_base = BTreeMap::new();
     for id in 0..costs.len() {
         if is_formula_base(costs, id) {
-            let state_val = unit.states.stat(id as u32);
+            let state_val = unit.state_formula_base(id as u32);
             if state_val != 0 {
-                *base.entry(id as u32).or_default() += state_val;
+                state_base.insert(id as u32, state_val);
             }
         }
     }
-    let (mut graph, root) = player_graph(&data.tables, &inventory.items, inventory.primary_weapon, &wearer, player, &base, env);
+    let env = Env { charstats: charstats_env(&data.charstats), time: None, state_base };
+    let (mut graph, root) = player_graph(&data.tables, &inventory.items, inventory.primary_weapon, &wearer, player, unit.base_stats(), env);
     // The final removal affects the player's set list, not the remaining pieces' own states.
     if let Some(set) = inventory.removed_set_bonus {
         let costs = &data.tables.stat_costs;
@@ -1086,5 +1086,65 @@ mod state_formula_tests {
         let after = bonuses(&area.st.units[0]);
         assert_eq!(after.get(&(TARGET << 16)), Some(&20));
         assert_eq!(after.get(&((BASE as u32) << 16)), None);
+    }
+
+    #[test]
+    fn item_op2_reads_derived_state_base_without_double_counting() {
+        const VITALITY: usize = 3;
+        const VIT_PCT: u32 = 25;
+        const PER_VIT: u32 = STAT + 1;
+        const TARGET: u32 = STAT;
+        let mut tables = tables(RuntimeProfile::d2r34_classic_113c());
+        let mut rows = vec![vec![0u8; 0x144]; 32];
+        for row in &mut rows {
+            row[0x56..0x5E].fill(0xFF);
+        }
+        rows[VIT_PCT as usize][0x54] = 11;
+        rows[VIT_PCT as usize][0x58..0x5A].copy_from_slice(&(VITALITY as u16).to_le_bytes());
+        rows[PER_VIT as usize][0x54] = 2;
+        rows[PER_VIT as usize][0x56..0x58].copy_from_slice(&(VITALITY as u16).to_le_bytes());
+        rows[PER_VIT as usize][0x58..0x5A].copy_from_slice(&(TARGET as u16).to_le_bytes());
+        tables.stat_costs = build_stat_costs(&rows);
+        let ops = std::sync::Arc::new(crate::item::statlist::StateOps::new(&tables.stat_costs));
+        let mut charm_only_op2 = copy(&tables, 1, PAGE_INVENTORY, (0, 0), 0);
+        charm_only_op2.stats.clear();
+        charm_only_op2.stats.insert(PER_VIT, 2);
+        let mut charm_with_pct = charm_only_op2.clone();
+        charm_with_pct.stats.insert(VIT_PCT, 50);
+        let data = crate::item::ground::LootData::new(tables);
+        let mut game = crate::egress::frame::Game::default();
+        let vitals = crate::egress::vitals::PlayerVitals { hitpoints: 100 << 8, max_life: 100 << 8, position: (100, 100), ..Default::default() };
+        game.clients.push(crate::egress::frame::Client { guid: 10, room: Some(1), unit: Some(vitals), ..Default::default() });
+        let spec = crate::monster::live::PlayerSpec {
+            client: 0, strength: 20, dexterity: 20, armor_class: 0, tohit: 0, tohit_factor: 5,
+            seed: (1, 2), vitality: 20, energy: 15, stats: &[],
+        };
+        let mut area = crate::monster::live::Area::new(crate::monster::live_tests::fixture_rules(), &game, &[spec], &[]);
+        area.st.units[0].states.ops = Some(ops);
+        // With base vitality 20 and +100% vitality state, derived vitality is +20 (total 40).
+        let mut list = crate::monster::states::StatList::new(0, 0, 0, 10);
+        list.set_stat(VIT_PCT, 100, 0);
+        area.st.units[0].states.attach(list);
+
+        // Case 1: item op 2 only — reads base 20 + state-derived 20 = 40 -> +80 TARGET, no VITALITY bonus in item_stats.
+        let inv_plain = Inventory { items: vec![charm_only_op2], ..Default::default() };
+        let (g, root) = equipment_graph(&data, &inv_plain, &area.st.units[0], true);
+        let bonuses = g.bonuses(&data.tables.stat_costs, root);
+        assert_eq!(bonuses.get(&(TARGET << 16)), Some(&80));
+        assert_eq!(bonuses.get(&((VITALITY as u32) << 16)), None);
+        area.st.units[0].item_stats = bonuses;
+        assert_eq!(area.st.units[0].stat(VITALITY as u32), 40);
+
+        // Case 2: item adds both op 2 and +50% VITALITY_PERCENT — equipment % applies once to base 20 (+10),
+        // op 2 sees 20 + 10 + 20 = 50 (+100 TARGET), and total unit vitality is 20 + (50% + 100%) = 50.
+        area.st.units[0].item_stats.clear();
+        let inv_pct = Inventory { items: vec![charm_with_pct], ..Default::default() };
+        let (g, root) = equipment_graph(&data, &inv_pct, &area.st.units[0], true);
+        let bonuses = g.bonuses(&data.tables.stat_costs, root);
+        assert_eq!(bonuses.get(&((VITALITY as u32) << 16)), Some(&10));
+        assert_eq!(bonuses.get(&(TARGET << 16)), Some(&100));
+        area.st.units[0].flat_item_ops.insert(VITALITY as u32, g.flat_bonus(&data.tables.stat_costs, root, VITALITY as u32));
+        area.st.units[0].item_stats = bonuses;
+        assert_eq!(area.st.units[0].stat(VITALITY as u32), 50);
     }
 }

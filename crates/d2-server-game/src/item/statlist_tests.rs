@@ -103,7 +103,7 @@ fn check_derived(costs: &[StatCost]) {
 
 fn replay(costs: &[StatCost], charstats: &[(u8, u8, u8)], sc: &Scenario) {
     // Only time-of-day scenarios attach an act clock to their single unit.
-    let mut g = Graph::new(Env { charstats: charstats.to_vec(), time: sc.time });
+    let mut g = Graph::new(Env { charstats: charstats.to_vec(), time: sc.time, ..Env::default() });
     // Vector list id -> graph list; vector list id of a unit's Ex list -> its unit.
     let mut lists: BTreeMap<usize, usize> = BTreeMap::new();
     let mut units: BTreeMap<usize, UnitRef> = BTreeMap::new();
