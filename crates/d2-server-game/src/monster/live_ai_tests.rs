@@ -862,6 +862,59 @@ fn monster_melee_skips_the_hit_roll_when_the_target_leaves_during_windup() {
 }
 
 #[test]
+fn mode_changes_skip_path_updates_for_a_monster_without_a_dynamic_path() {
+    let changes = [
+        (mode::ATTACK1, Some(1), 0, 0),
+        (mode::WALK, None, 110, 100),
+        (mode::SKILL1, None, 104, 100),
+        (mode::GET_HIT, Some(0), 0, 0),
+        (mode::NEUTRAL, None, 106, 100),
+        (mode::DEATH, None, 106, 100),
+        (mode::KNOCKBACK, None, 106, 100),
+    ];
+    for (anim, target, x, y) in changes {
+        let mut area = crate::monster::live_tests::kill_award_area();
+        area.st.rules.class.mdt[0] |= 1 << 3;
+        area.st.rules.class.mdt[1] |= 1 << (0xd - 8);
+        area.with_ctx(|ctx| {
+            if let Some(path) = ctx.um(2).path.dynamic.take() {
+                path.remove_unit_collision(&mut ctx.st.map);
+            }
+            let change = super::ModeChange { mode: anim, target, x, y, path_type: None };
+            ctx.lifecycle_transition(2, change, true);
+            let unit = ctx.u(2);
+            assert!(unit.path.dynamic.is_none());
+            if anim != mode::GET_HIT {
+                assert_eq!(unit.target, target);
+            }
+            assert_ne!(unit.mode, mode::KNOCKBACK, "{anim}: knockback needs a path");
+            ctx.mode_update(2);
+            ctx.walk_step(2);
+            assert_eq!(ctx.mon_process_unit_movement(2), 2, "{anim}: movement ends without a path");
+            assert!(ctx.u(2).path.dynamic.is_none());
+        });
+    }
+}
+
+#[test]
+fn charge_refuses_a_monster_without_a_dynamic_path() {
+    use super::combat::{CombatRules, SkillRow};
+    const CHARGE: i32 = 107;
+    let mut area = crate::monster::live_tests::kill_award_area();
+    let mut skills = vec![SkillRow::default(); CHARGE as usize + 1];
+    skills[CHARGE as usize] = SkillRow { srvstfunc: 31, flags: 1 << 8, ..Default::default() };
+    area.st.combat.rules = Some(CombatRules { skills: skills.into(), ..Default::default() });
+    area.with_ctx(|ctx| {
+        if let Some(path) = ctx.um(2).path.dynamic.take() {
+            path.remove_unit_collision(&mut ctx.st.map);
+        }
+        ctx.st.combat.current_skill.insert(2, CHARGE);
+        assert_eq!(ctx.mon_start_current_skill(2), 0);
+        assert!(ctx.u(2).path.dynamic.is_none());
+    });
+}
+
+#[test]
 fn animation_completion_keeps_a_live_external_target() {
     let rules = crate::monster::live_tests::fixture_rules();
     let game = Game { clients: vec![client(0, (104, 100))], ..Game::default() };
