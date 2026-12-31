@@ -165,6 +165,37 @@ const BLADE_FURY: [SeqRow; 19] = [
     r(10, 14, 0), r(10, 15, 0), r(10, 16, 0),
 ];
 
+/// `N` Cast rows with frame 9 held `held` extra times, capped at the cast animation's last frame.
+const fn cast_rows<const N: usize>(action: usize, held: usize) -> [SeqRow; N] {
+    let mut rows = [r(10, 0, 0); N];
+    let mut i = 0;
+    while i < N {
+        let frame = if i <= 9 { i } else if i <= 9 + held { 9 } else { i - held };
+        rows[i].frame = if frame > 15 { 15 } else { frame as u8 };
+        i += 1;
+    }
+    rows[action].event = 1;
+    rows
+}
+
+/// Cleave (`seqnum` 24) by weapon index.
+const CLEAVE_1H: [SeqRow; 16] = cast_rows(9, 0);
+const CLEAVE_2HT: [SeqRow; 20] = cast_rows(10, 0);
+const CLEAVE_2HS: [SeqRow; 18] = cast_rows(10, 0);
+const CLEAVE_STF: [SeqRow; 22] = cast_rows(10, 0);
+const CLEAVE_OTHER: [SeqRow; 19] = cast_rows(12, 2);
+
+/// Mirrored Blades (`seqnum` 25) by weapon index.
+const MIRROR_1H: [SeqRow; 16] = cast_rows(10, 0);
+const MIRROR_2HT: [SeqRow; 21] = cast_rows(11, 0);
+const MIRROR_2HS: [SeqRow; 19] = cast_rows(12, 0);
+const MIRROR_BOW: [SeqRow; 18] = cast_rows(11, 0);
+const MIRROR_STF: [SeqRow; 17] = cast_rows(8, 0);
+const MIRROR_OTHER: [SeqRow; 17] = cast_rows(12, 2);
+
+/// Desert Turret (`seqnum` 26, every weapon index).
+const DESERT_TURRET: [SeqRow; 15] = cast_rows(10, 1);
+
 const fn table(rows: &'static [SeqRow]) -> Option<SeqTable> {
     Some(SeqTable { rows, counter1: rows.len() as i32, counter2: rows.len() as i32 })
 }
@@ -204,6 +235,18 @@ pub(crate) fn player_table(seqnum: i32, weapon_class: u32) -> Option<SeqTable> {
         (16, 13) => table(&CLAW_STRIKE_HT2),
         (21, _) => table(&DRAGON_FLIGHT),
         (23, _) => table(&BLADE_FURY),
+        (24, 1 | 3) => table(&CLEAVE_1H),
+        (24, 2) => table(&CLEAVE_2HT),
+        (24, 4) => table(&CLEAVE_2HS),
+        (24, 7) => table(&CLEAVE_STF),
+        (24, _) => table(&CLEAVE_OTHER),
+        (25, 1 | 3 | 8..=11) => table(&MIRROR_1H),
+        (25, 2) => table(&MIRROR_2HT),
+        (25, 4) => table(&MIRROR_2HS),
+        (25, 5 | 6) => table(&MIRROR_BOW),
+        (25, 7) => table(&MIRROR_STF),
+        (25, _) => table(&MIRROR_OTHER),
+        (26, _) => table(&DESERT_TURRET),
         _ => None,
     }
 }
@@ -277,5 +320,47 @@ mod tests {
         assert_eq!(events(player_table(14, 6).unwrap()), [5, 11, 18]);
         assert_eq!(events(player_table(14, 5).unwrap()), [5, 11, 17]);
         assert_eq!(events(player_table(15, 0).unwrap()), [5, 9]);
+    }
+
+    #[test]
+    fn warlock_weapon_tables_match_the_cast_timing() {
+        use crate::monster::live::combat::skill_warlock_weapon::sequence_timing;
+        let mut indexes = Vec::new();
+        for class in 0..14 {
+            indexes.push(weapon_anim_index(class).unwrap());
+            for (skill, seqnum) in [(391, 24), (392, 25)] {
+                let table = player_table(seqnum, class).unwrap();
+                let timing = sequence_timing(skill, class);
+                let actions: Vec<_> = table.rows.iter().enumerate().filter(|(_, row)| row.event != 0).map(|(i, _)| i).collect();
+                let flags: Vec<_> = (0..timing.flags.len()).filter(|&i| timing.flags[i] != 0).collect();
+                assert_eq!(table.rows.len(), timing.frames as usize, "seq {seqnum} class {class}");
+                assert_eq!((table.counter1, table.counter2), (timing.frames as i32, timing.frames as i32));
+                assert_eq!(actions, flags, "seq {seqnum} class {class}");
+                assert!(table.rows.iter().all(|row| row.mode == 10 && row.dir == 0 && row.frame <= 15));
+            }
+        }
+        indexes.sort_unstable();
+        assert_eq!(indexes, (0..14).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn warlock_cast_rows_hold_frame_nine_and_stop_at_the_last_cast_frame() {
+        let frames = |seqnum, class| player_table(seqnum, class).unwrap().rows.iter().map(|row| row.frame).collect::<Vec<_>>();
+        assert_eq!(frames(24, 0), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 10, 11, 12, 13, 14, 15, 15]);
+        assert_eq!(frames(25, 0), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 10, 11, 12, 13, 14]);
+        // Weapon class 4 is the staff (index 7).
+        assert_eq!(frames(24, 4)[14..], [14, 15, 15, 15, 15, 15, 15, 15]);
+    }
+
+    #[test]
+    fn desert_turret_is_fifteen_cast_rows_for_every_weapon() {
+        for class in 0..14 {
+            let table = player_table(26, class).unwrap();
+            assert_eq!((table.rows.len(), table.counter1, table.counter2), (15, 15, 15), "class {class}");
+            assert!(table.rows.iter().all(|row| row.mode == 10 && row.dir == 0));
+            assert_eq!(table.rows.iter().map(|row| row.frame).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 10, 11, 12, 13]);
+            assert_eq!(table.rows.iter().position(|row| row.event == 1), Some(10));
+            assert_eq!(table.rows.iter().filter(|row| row.event != 0).count(), 1);
+        }
     }
 }

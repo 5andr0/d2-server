@@ -71,7 +71,7 @@ pub(crate) mod skill_sor;
 #[path = "skill_hex.rs"]
 pub(crate) mod skill_hex;
 #[path = "skill_warlock_weapon.rs"]
-mod skill_warlock_weapon;
+pub(crate) mod skill_warlock_weapon;
 
 #[path = "aura.rs"]
 pub(crate) mod aura;

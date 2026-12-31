@@ -18,7 +18,7 @@ pub(super) fn sequence(skill: i32, row: &SkillRow) -> bool {
 
 /// Both swings have a single action. Count elapsed sequence rows, including
 /// holds of the same displayed frame, independently of the basic attack.
-pub(super) fn sequence_timing(skill: i32, weapon_class: u32) -> AnimRecord {
+pub(crate) fn sequence_timing(skill: i32, weapon_class: u32) -> AnimRecord {
     let index = crate::monster::sequences::weapon_anim_index(weapon_class).unwrap_or(0);
     let (frames, action) = match (skill, index) {
         (CLEAVE, 1 | 3) => (16, 9),
