@@ -432,6 +432,15 @@ pub(crate) struct StatSave {
 }
 
 impl StatSave {
+    /// The nearest value the item record field can store. A field without a width or 32 bits wide holds any value.
+    pub(crate) fn fit(&self, value: i32) -> i32 {
+        if !(1..32).contains(&self.save_bits) {
+            return value;
+        }
+        let low = -i64::from(self.save_add);
+        i64::from(value).clamp(low, low + (1i64 << self.save_bits) - 1) as i32
+    }
+
     /// Flag bit 1 selects signed clamping for state updates.
     pub(crate) fn signed(&self) -> bool {
         self.flags & 2 != 0

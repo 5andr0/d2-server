@@ -214,3 +214,48 @@ fn native_death_and_room_retirement_keep_the_filler_record() {
     assert_eq!(recovered.socketed, original.socketed);
     assert_eq!(recovered.d2r, original.d2r);
 }
+
+#[test]
+fn an_item_picked_from_the_ground_saves_while_on_the_cursor() {
+    let loot = loot();
+    let mut held = make_item(&loot.data.tables, 81, b"rin ", mode::CURSOR, PAGE_NONE, 0);
+    held.pos = (4890, 4246);
+    let saved = native::snapshot(&loot.data.tables, &held).unwrap();
+    record(&saved, &Tables).unwrap();
+}
+
+/// Swordguard carries 64 of stat 214, whose field holds 63 at most.
+#[test]
+fn every_installed_unique_and_set_item_saves_and_reloads() {
+    use crate::character::native_load::NativeTables;
+    use crate::item::{drop::quality, generate::{create_item_instance, drop_context}};
+
+    let paths = ["D2_SERVER_TEST_DATA_D2R", "D2_SERVER_TEST_DATA_D2R_INSTALL"].into_iter().filter_map(std::env::var_os);
+    for path in paths.flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>()) {
+        let mut source = crate::data_source::DataSource::open_native_d2r(&path).unwrap();
+        let native = NativeTables::read(&mut source).unwrap();
+        let save = native.save_tables();
+        let mut loot = Loot::new(Arc::new(LootData::load(&mut source).unwrap()), 42);
+        let data = Arc::clone(&loot.data);
+        let tables = &data.tables;
+        let mut failed = Vec::new();
+        for (kind, rows) in [(quality::UNIQUE, &tables.uniques), (quality::SET, &tables.sets)] {
+            for (index, row) in rows.iter().enumerate() {
+                let Some(class_id) = tables.class_from_code(row.code) else { continue };
+                let ctx = drop_context(class_id, kind, index as i32 + 1, 0, 0, 99, (0, 0), true, 2);
+                let Some(mut item) = create_item_instance(tables, &mut loot, &ctx).filter(|item| item.quality == kind) else { continue };
+                item.flags |= flag::IDENTIFIED;
+                (item.mode, item.page) = (mode::CONTAINER, 0);
+                let stored = native::snapshot(tables, &item).map_err(|e| e.to_string()).and_then(|saved| {
+                    let bytes = record(&saved, save).map_err(|e| e.to_string())?;
+                    assert_eq!(read_record(&bytes, false, save).unwrap(), saved);
+                    Ok(())
+                });
+                if let Err(e) = stored {
+                    failed.push(format!("{} (rolled row {}): {e}", String::from_utf8_lossy(&row.name), item.file_index));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+}
