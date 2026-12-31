@@ -200,7 +200,7 @@ pub struct MoorRoomTiles {
     pub origin: [i32; 2],
     pub size: [i32; 2],
     grids: Grids,
-    projects: TileProjects,
+    projects: Arc<TileProjects>,
     /// Room seed restarted before drawing grid cells.
     pub(crate) seed: Seed,
     has_tiles: bool,
@@ -322,7 +322,7 @@ impl MoorRoomTiles {
         size: [i32; 2],
         flags: u32,
         initial_seed: u32,
-        projects: TileProjects,
+        projects: Arc<TileProjects>,
         walls: Vec<Vec<u32>>,
         orientations: Vec<Vec<u32>>,
         floors: Vec<Vec<u32>>,

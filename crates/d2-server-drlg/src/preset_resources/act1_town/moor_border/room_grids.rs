@@ -32,7 +32,7 @@ use crate::{
     },
     seed::Seed,
 };
-use std::{collections::HashMap, io, rc::Rc, sync::Arc};
+use std::{collections::{HashMap, hash_map::Entry}, io, rc::Rc, sync::Arc};
 
 const BLOOD_MOOR: usize = 2;
 const LEVEL_SUB_MEMBER: &str = r"data\global\excel\lvlsub.bin";
@@ -128,7 +128,7 @@ pub(crate) enum RoomGrids {
 /// Room grids and their DT1 slots.
 pub(super) struct RoomSource {
     pub(super) grids: RoomGrids,
-    pub(super) projects: TileProjects,
+    pub(super) projects: Arc<TileProjects>,
 }
 
 impl RoomGrids {
@@ -633,8 +633,7 @@ impl SubTable<'_> {
     }
 }
 
-/// Room DT1 slots and their tile lookup chains.
-#[derive(Clone)]
+/// Room DT1 slots and their tile lookup chains, shared by every room with the same slots.
 pub(crate) struct TileProjects {
     slots: Vec<TileFile>,
     candidates: HashMap<(i32, i32, i32), Vec<(TileDescriptor, i32)>>,
@@ -1111,6 +1110,7 @@ impl PrimaryBorder {
         let preset_rows =
             compiled_rows::<LEVEL_PRESET_RECORD_SIZE>(&presets.bytes, LEVEL_PRESETS_MEMBER)?;
         let mut dt1_cache = Dt1Cache::new();
+        let mut projects_cache: HashMap<u32, Arc<TileProjects>> = HashMap::new();
         let mut preset_files: HashMap<String, Rc<Ds1File>> = HashMap::new();
 
         let mut out = Vec::with_capacity(rooms.plan.rooms.len());
@@ -1126,13 +1126,13 @@ impl PrimaryBorder {
                 return Err(unsupported("unqualified Blood Moor room size"));
             }
             let (grid_width, grid_height) = (size[0] + 1, size[1] + 1);
-            let projects = TileProjects::load(
-                level_type,
-                &types.archive,
-                room.dt1_mask,
-                &mut dt1_cache,
-                archives,
-            )?;
+            let projects = match projects_cache.entry(room.dt1_mask) {
+                Entry::Occupied(shared) => Arc::clone(shared.get()),
+                Entry::Vacant(slot) => {
+                    let loaded = TileProjects::load(level_type, &types.archive, room.dt1_mask, &mut dt1_cache, archives)?;
+                    Arc::clone(slot.insert(Arc::new(loaded)))
+                }
+            };
             let grids = match &room.kind {
                 &OutdoorRoomKind::Outdoor {
                     substitution_mask, ..
