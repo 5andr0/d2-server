@@ -89,7 +89,7 @@ pub(crate) fn player_update_experience(
     current: u32,
     gain: u32,
 ) -> ExperienceUpdate {
-    let max = table.line_level(class, table.max_level(class) - 1);
+    let max = table.max_experience(class);
     let mut value = current.wrapping_add(gain);
     if value > max {
         value = max;

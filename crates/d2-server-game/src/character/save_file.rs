@@ -33,7 +33,7 @@ pub(super) const WAYPOINT_RECORD_LEN: usize = 0x10;
 const WAYPOINT_SIGNATURE: u16 = 0x102;
 const NPC_MAGIC: u16 = 0x7701;
 const NPC_SECTION_LEN: usize = 0x34;
-const STAT_END: u32 = 0x1ff;
+pub(crate) const STAT_END: u32 = 0x1ff;
 const ITEM_LIST_MAGIC: &[u8; 2] = b"JM";
 /// Clear the server flag and set the saved flag on every disk record.
 const ITEM_FLAG_SERVER_CLEARED: u32 = 0x0008_0000;

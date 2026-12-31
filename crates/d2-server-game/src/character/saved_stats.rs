@@ -43,6 +43,11 @@ impl SavedStats {
         })
     }
 
+    /// Keep restored stats past `last` without the status update that cannot carry their IDs.
+    pub(super) fn untrack_past(&mut self, last: u32) {
+        self.changed.retain(|&(id, _)| id <= last);
+    }
+
     fn set(&mut self, key: StatKey, value: i32, track: bool) {
         if self.base.get(&key).copied().unwrap_or_default() == value {
             return;
@@ -320,6 +325,13 @@ mod tests {
         bytes.extend(encode_stats(records, |id| schema.widths(id)).unwrap());
         bytes.extend_from_slice(b"ifJM\0\0");
         schema.inspect(&bytes).unwrap()
+    }
+
+    #[test]
+    fn saved_counters_past_stash_gold_reach_the_joining_player() {
+        let schema = schema("4\t1\t11\t\t0\n15\t1\t25\t\t0\n200\t1\t12\t\t0");
+        let stats = inspect(&schema, &[raw(4, 0, 3), raw(15, 0, 10), raw(200, 0, 501)]);
+        assert_eq!(super::super::admitted_saved_stats(&stats), [(200, 501)]);
     }
 
     #[test]

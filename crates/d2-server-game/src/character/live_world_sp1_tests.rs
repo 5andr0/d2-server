@@ -143,6 +143,7 @@ fn the_live_world_mirrors_the_path_target_into_the_vitals_sp1() {
         stat_points: 0,
         new_skills: 0,
         gold_bank: 0,
+        saved_stats: Vec::new(),
         spoken: 0,
         intro2: 0,
         items: None,

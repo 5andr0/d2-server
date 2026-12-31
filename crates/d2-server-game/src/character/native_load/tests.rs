@@ -22,7 +22,7 @@ fn tables() -> NativeTables {
     for id in 0..16 {
         text.push_str(&format!("{id}\t1\t32\t0\t0\t32\t0\t0\n"));
     }
-    text.push_str("172\t0\t0\t0\t0\t3\t0\t1\n255\t1\t8\t0\t0\t8\t0\t0\n");
+    text.push_str("172\t0\t0\t0\t0\t3\t0\t1\n255\t1\t8\t0\t0\t8\t0\t0\n370\t1\t12\t0\t0\t12\t0\t0\n");
     let costs = Table::parse("itemstatcost.txt", text.as_bytes());
     let empty = Table::parse("empty", b"");
     let save = TxtSaveTables::from_tables(&costs, &empty, [&empty; 3]);
@@ -336,7 +336,7 @@ fn native_classic_edition_uses_four_acts_even_with_old_expansion_bit() {
 fn native_admission_refuses_bad_stats_and_non_native_uploads() {
     let tables = tables();
     let mut save = warlock();
-    for invalid in [word(12, 0), word(12, 100), word(172, 0), word(255, 1)] {
+    for invalid in [word(12, 0), word(12, 100), word(172, 0)] {
         save.stats.stats.insert(16, invalid);
         assert_eq!(tables.project_stats(&save).unwrap_err(), code::BAD_STATS);
         save.stats.stats.remove(16);
@@ -350,14 +350,9 @@ fn native_admission_refuses_bad_stats_and_non_native_uploads() {
     }
 }
 
-#[test]
-fn native_admission_and_checkpoint_preserve_the_largest_negotiated_save() {
-    use crate::character::{live_world::LiveSave, native_write::write_native};
-    use d2_gs::open_game::D2R_UPLOAD_LIMIT;
-
-    let tables = tables();
+/// [`warlock`] with the fixed fields a checkpoint writes and one record per stat.
+fn checkpoint_warlock() -> D2rSave {
     let mut save = warlock();
-    // Complete the projection fixture's fixed fields and keep one record per stat.
     let h = &mut save.head.header;
     h.stats = 16;
     h.skills = 30;
@@ -374,6 +369,38 @@ fn native_admission_and_checkpoint_preserve_the_largest_negotiated_save() {
     save.head.waypoints.size = 80;
     save.head.intro.size = 52;
     save.stats.stats.remove(0);
+    save
+}
+
+#[test]
+fn native_saved_stats_past_the_attribute_ids_load_and_checkpoint_untracked() {
+    use crate::character::{live_world::LiveSave, native_write::write_native};
+
+    let tables = tables();
+    let mut save = checkpoint_warlock();
+    save.stats.stats.insert(16, word(255, 1));
+    save.stats.stats.insert(17, word(370, 501));
+    let stats = tables.project_stats(&save).unwrap();
+    assert!(stats.changed_entries().all(|stat| stat.id <= LAST_SENT_STAT));
+    assert!(stats.changed_entries().any(|stat| stat.id == 12));
+    assert_eq!(admitted_saved_stats(&stats), [(255, 1), (370, 501)]);
+
+    let bytes = save.encode_native(tables.save_tables()).unwrap();
+    let admitted = NativeAdmission::from_network_save(&bytes, &game(), 3, &tables).unwrap().unwrap();
+    let live = LiveSave { stats: vec![(370, 502)], ..LiveSave::default() };
+    let checkpoint = write_native(admitted.save(), &live, &live, 1, tables.save_tables()).unwrap();
+    let reloaded = NativeAdmission::from_network_save(&checkpoint, &game(), 3, &tables).unwrap().unwrap();
+    let stats = tables.project_stats(reloaded.save()).unwrap();
+    assert_eq!(admitted_saved_stats(&stats), [(255, 1), (370, 502)]);
+}
+
+#[test]
+fn native_admission_and_checkpoint_preserve_the_largest_negotiated_save() {
+    use crate::character::{live_world::LiveSave, native_write::write_native};
+    use d2_gs::open_game::D2R_UPLOAD_LIMIT;
+
+    let tables = tables();
+    let mut save = checkpoint_warlock();
 
     let limit = D2R_UPLOAD_LIMIT as usize;
     let base = save.encode_native(tables.save_tables()).unwrap().len();

@@ -104,6 +104,7 @@ use bootstrap::{
     ATTACK, CharacterBootstrap, OwnerAlignment, OwnerAlignmentMetadata, PLAYER_UNIT_TYPE,
 };
 pub(crate) use companion::PreparedCompanionSpec;
+pub(crate) use egress_client::LAST_SENT_STAT;
 use companion::{PreparedCompanion, PreparedCompanionAdmission};
 use coordinate_movement::CoordinateMovement;
 use encounter::{Encounter, EncounterCommand, EncounterConfig, OwnerStrikeConfig};
@@ -382,6 +383,15 @@ fn admitted_stat(stats: &SavedStats, id: u32) -> i32 {
         .base_entries()
         .find(|entry| entry.id == id && entry.layer == 0)
         .map_or(0, |entry| entry.value)
+}
+
+/// Saved base stats past stash gold, which the classic character fields do not cover.
+fn admitted_saved_stats(stats: &SavedStats) -> Vec<(u32, i32)> {
+    stats
+        .base_entries()
+        .filter(|entry| entry.id > save_file::STAT_GOLD_BANK && entry.layer == 0)
+        .map(|entry| (entry.id, entry.value))
+        .collect()
 }
 
 struct CharacterSlot {
@@ -3613,6 +3623,7 @@ impl CharacterAdmission {
             stat_points: stat(4),
             new_skills: stat(5),
             gold_bank: stat(save_file::STAT_GOLD_BANK),
+            saved_stats: admitted_saved_stats(&stats),
             hotkeys: hotkeys::read_image(bytes).ok().map(|image| (*image, self.slot.bootstrap.skill_count())),
             spoken,
             intro2,

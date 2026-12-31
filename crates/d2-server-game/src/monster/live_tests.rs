@@ -1082,7 +1082,7 @@ fn monster_walk_and_run_have_no_animation_deadline() {
 }
 
 /// The fixture zombie always charges within 20 subtiles.
-pub(super) fn fixture_rules() -> Rules {
+pub(crate) fn fixture_rules() -> Rules {
     let mut class = MonClass {
         id: 5,
         base_id: 5,

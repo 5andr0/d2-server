@@ -34,6 +34,8 @@ pub(crate) mod inv_ops;
 pub(crate) mod item_save_replenish_tests;
 #[cfg(test)]
 mod itemtail_tests;
+#[cfg(test)]
+pub(crate) mod permanent_consumable_tests;
 pub(crate) mod ground;
 mod native_drop;
 #[cfg(test)]

@@ -425,6 +425,8 @@ pub(crate) struct StatSave {
     /// Network value and parameter widths (0x08 and 0x09).
     pub(crate) send_bits: u8,
     pub(crate) send_param_bits: u8,
+    /// Character save value width (`CSvBits`, 0x0A).
+    pub(crate) csv_bits: u8,
     /// `maxstat` (0x32).
     pub(crate) max_stat: u16,
 }
@@ -433,6 +435,20 @@ impl StatSave {
     /// Flag bit 1 selects signed clamping for state updates.
     pub(crate) fn signed(&self) -> bool {
         self.flags & 2 != 0
+    }
+
+    /// The `Saved` flag (bit 12) with a character save width: the stat persists in the character
+    /// save.
+    pub(crate) fn character_saved(&self) -> bool {
+        self.flags & (1 << 12) != 0 && (1..=32).contains(&self.csv_bits)
+    }
+
+    /// Largest value the character save field holds (`CSvSigned`, bit 13, halves it) that a base
+    /// stat keeps as an `i32`.
+    pub(crate) fn character_save_max(&self) -> i64 {
+        let bits = self.csv_bits.clamp(1, 32);
+        let max = if self.flags & (1 << 13) != 0 { (1i64 << (bits - 1)) - 1 } else { (1i64 << bits) - 1 };
+        max.min(i64::from(i32::MAX))
     }
 }
 
@@ -808,6 +824,7 @@ impl ItemTables {
                 flags: u32_at(r, 0x04),
                 send_bits: r[0x08],
                 send_param_bits: r[0x09],
+                csv_bits: r[0x0A],
                 max_stat: u16_at(r, 0x32),
             })
             .collect();
