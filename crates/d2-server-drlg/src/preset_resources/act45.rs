@@ -860,19 +860,11 @@ pub(super) fn build_preset_blocks_stage(
             base_flags |= 0x800000;
         }
 
-        // Mark the northernmost 0x358 bridge rooms with the open-border visibility
-        // flag so they link to the Chaos Sanctuary.
-        let rof_cs_vis = (placement.level == RIVER_OF_FLAME && block.def == 0x358)
-            .then(|| {
-                placement
-                    .vis
-                    .iter()
-                    .zip(placement.warp)
-                    .position(|(&v, w)| v == CHAOS_SANCTUARY && w == -1)
-                    .map(|slot| 0x10u32 << slot)
-            })
-            .flatten()
-            .unwrap_or(0);
+        for (slot, (&level, &warp)) in placement.vis.iter().zip(&placement.warp).enumerate() {
+            if level != 0 && warp == -1 {
+                base_flags |= 0x10 << slot;
+            }
+        }
 
         // Split into eight-tile chunks and crop the final row and column.
         let mut y = block.origin[1];
@@ -885,8 +877,7 @@ pub(super) fn build_preset_blocks_stage(
             let mut chunk_x = 0usize;
             while x < x_end {
                 let w = (x_end - x).min(8);
-                let cell_flags = scan_flags[chunk_y * grid_cols + chunk_x]
-                    | if y == placement.moor.origin[1] { rof_cs_vis } else { 0 };
+                let cell_flags = scan_flags[chunk_y * grid_cols + chunk_x];
                 let room_seed_low = level_seed.draw();
                 let mut room_seed = Seed::from_words(room_seed_low, 666);
                 let initial_seed = room_seed.draw();

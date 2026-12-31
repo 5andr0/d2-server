@@ -362,3 +362,61 @@ fn the_tamoe_highland_and_burial_grounds_generators_follow_the_source_gates() {
         rooms_tile_the_level(&mut data, burial, seed);
     }
 }
+
+/// Tamoe Highland links to the Monastery Gate (0x1a) with an exit at (+27, +13) of its rectangle
+/// in orth order, interleaved with the town exit when present.
+#[test]
+#[ignore = "requires installed MPQs via D2_SERVER_TEST_DATA"]
+fn tamoe_highland_exit_list_includes_the_monastery_gate() {
+    let mut data = installed();
+    let mut gates = 0;
+    for seed in 0..24u32 {
+        let (mut border, _) = PrimaryBorder::generate_level(&mut data, seed, 0, 7).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let mut expected = Vec::new();
+        for orth in &border.placement.orths {
+            let [x, y] = orth.rect.origin;
+            match orth.level {
+                1 => {
+                    let [dx, dy] = [[0x3b, 0x13], [0x1d, 0x23], [4, 0x16], [0x1d, 3]][usize::from(orth.direction)];
+                    expected.push([x + dx, y + dy, i32::from(orth.direction)]);
+                }
+                0x1a => {
+                    gates += 1;
+                    expected.push([x + 27, y + 13, 1]);
+                }
+                _ => {}
+            }
+        }
+        let links = border.link_outdoor_room_exits().unwrap();
+        let exits: Vec<_> = links.exits.iter().map(|e| [e.x, e.y, i32::from(e.kind)]).collect();
+        assert_eq!(&exits[..expected.len()], expected.as_slice(), "seed {seed}");
+    }
+    assert!(gates > 0, "no seed placed the Monastery Gate orth");
+}
+
+/// Count border-opening cells (flag 0x400) per DS1 file slot.
+fn opening_cells_by_slot(border: &PrimaryBorder, slot: u32) -> usize {
+    border.outdoor().iter().filter(|&&cell| cell & 0x400 != 0 && (cell >> 16) & 0xf == slot).count()
+}
+
+/// Burial Grounds writes its straight-border opening into file slot 4 and every other Act I
+/// wilderness level into file slot 3.
+#[test]
+#[ignore = "requires installed MPQs via D2_SERVER_TEST_DATA"]
+fn only_burial_grounds_uses_file_slot_four_for_its_border_opening() {
+    let mut data = installed();
+    let mut seen_slot3 = [0usize; 8];
+    for seed in 0..24u32 {
+        for level in [3, 4, 5, 6, 7, 0x11] {
+            let (border, _) = PrimaryBorder::generate_level(&mut data, seed, 0, level).unwrap_or_else(|e| panic!("level {level} seed {seed}: {e}"));
+            let (slot3, slot4) = (opening_cells_by_slot(&border, 3), opening_cells_by_slot(&border, 4));
+            if level == 0x11 {
+                assert_eq!((slot3, slot4 > 0), (0, true), "burial grounds seed {seed}");
+            } else {
+                assert_eq!(slot4, 0, "level {level} seed {seed}");
+                seen_slot3[level as usize] += slot3;
+            }
+        }
+    }
+    assert!(seen_slot3[3..8].iter().all(|&n| n > 0), "every other level opens in slot 3: {seen_slot3:?}");
+}

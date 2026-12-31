@@ -32,6 +32,9 @@ use crate::{
     seed::Seed,
 };
 
+/// Burial Grounds takes the border entrance variant in file slot 4.
+const BURIAL_GROUNDS_LEVEL: i32 = 0x11;
+
 /// Outdoor preset lookup by road type and level type.
 const OUTDOOR_TABLE: [u32; 53] = [
     0x1000, 0x2000, 0x4000, 0x8000, 0, 0, 4, 0x16c, 0x31f, 0x10, 5, 0x16d, 0x320, 0x11, 6, 0x16e,
@@ -454,7 +457,8 @@ impl PrimaryBorder {
                         self.spawn_preset(mx + dx.abs(), my + dy.abs(), DESERT_EDGE_PAIR[k * 2 + 1], -1, false, presets)?;
                     } else {
                         let cell = self.flat(mx, my)?;
-                        self.outdoor[cell] = (self.outdoor[cell] & !0xf0000) | 0x30400;
+                        let slot = if self.placement.level == BURIAL_GROUNDS_LEVEL { 0x40400 } else { 0x30400 };
+                        self.outdoor[cell] = (self.outdoor[cell] & !0xf0000) | slot;
                     }
                 }
             }
