@@ -1386,7 +1386,7 @@ impl Ctx<'_> {
             return 0;
         }
         let Some(owner) = self.ai_owner(unit) else { return 0 };
-        if self.mode_zero_death(owner) {
+        if self.mode_zero_death(owner) || (self.u(owner).kind == UNIT_PLAYER && self.u(owner).god_mode) {
             return 0;
         }
         let hp = self.u(owner).stat(stat::HITPOINTS);

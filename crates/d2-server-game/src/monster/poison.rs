@@ -32,7 +32,7 @@ impl Ctx<'_> {
     /// regeneration next frame. Only equal or stronger poison replaces the rate and refreshes the
     /// timeout.
     pub(crate) fn apply_poison(&mut self, attacker: Option<UnitId>, rate: i32, frames: i32, victim: UnitId) {
-        if !(frames > 0 && rate > 0) {
+        if !(frames > 0 && rate > 0) || (self.u(victim).kind == UNIT_PLAYER && self.u(victim).god_mode) {
             return;
         }
         let now = self.now();
@@ -90,6 +90,9 @@ impl Ctx<'_> {
             regen = regen.wrapping_sub(self.u(unit).base_stats().get(&STAT_HPREGEN).copied().unwrap_or(0));
         }
         if self.u(unit).state(STATE_PREVENTHEAL) && regen >= 0 {
+            return;
+        }
+        if self.u(unit).kind == UNIT_PLAYER && self.u(unit).god_mode && regen < 0 {
             return;
         }
         let frame = self.now() + 1;

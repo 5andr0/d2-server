@@ -211,6 +211,9 @@ pub trait SessionEvents {
     /// Runs the debug commands waiting for this frame, each with `run` for the player it names.
     /// Only a control host started with `--debug-commands` has any.
     fn debug_commands(&self, _run: &mut DebugRun<'_>) {}
+    fn dev_chat_commands(&self) -> bool {
+        false
+    }
     #[cfg(test)]
     fn stage_frame(&self, _world: &mut LiveWorld) {}
 }
@@ -1805,6 +1808,9 @@ impl MultiPeerApplication for TcpIpApplication<'_> {
         let native = self.profile.is_some_and(|p| !p.is_extended_114d_proof());
         let world = self.live.install(&self.next_unit_id)?;
         world.set_open_host(true);
+        if self.events.dev_chat_commands() {
+            world.set_dev_chat_enabled(true);
+        }
         if native && let Some(game) = &self.game {
             match &game.zones {
                 ZoneChoice::Off => world.configure_terror_zones(false, None),

@@ -72,6 +72,37 @@ impl Ctx<'_> {
         }
     }
 
+    pub(crate) fn cure_harmful_states(&mut self, unit: UnitId) -> bool {
+        const STATE_OPENWOUNDS: u32 = 62;
+        const STATE_BURNING: u32 = 115;
+        let mut cleared = false;
+        for state in [STATE_POISON, STATE_FREEZE, STATE_OPENWOUNDS, STATE_BURNING] {
+            if let Some(index) = self.u(unit).states.by_state(state) {
+                self.remove_stat_list(unit, index);
+                cleared = true;
+            }
+            if self.u(unit).state(state) {
+                self.set_state(unit, state, false);
+                cleared = true;
+            }
+        }
+        let count = self.st.rules.states.flags.len() as u32;
+        for state in 0..count {
+            if !self.u(unit).states.get(state) || !self.st.rules.states.flag(state, FLAG_CURABLE) {
+                continue;
+            }
+            if let Some(index) = self.u(unit).states.by_state(state) {
+                self.remove_stat_list(unit, index);
+                cleared = true;
+            }
+            if self.u(unit).state(state) {
+                self.set_state(unit, state, false);
+                cleared = true;
+            }
+        }
+        cleared
+    }
+
     /// Visit the player's pets.
     fn well_pets(&self, player: UnitId) -> Vec<UnitId> {
         AiHost::pets(self, player).into_iter().filter(|&pet| self.u(pet).kind == UNIT_MONSTER).collect()

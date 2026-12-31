@@ -1496,7 +1496,7 @@ impl Ctx<'_> {
     /// Burning applies negative life regeneration until expiry. Replace an existing rate only
     /// with an equal or stronger one.
     pub(crate) fn apply_burning(&mut self, attacker: UnitId, rate: i32, frames: i32, victim: UnitId) {
-        if frames <= 0 || rate <= 0 {
+        if frames <= 0 || rate <= 0 || (self.u(victim).kind == UNIT_PLAYER && self.u(victim).god_mode) {
             return;
         }
         let now = self.now();

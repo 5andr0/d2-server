@@ -856,6 +856,7 @@ pub(crate) struct Unit {
     pub(crate) send_enchants: bool,
     /// Authoritative in-transport flag for a dead monster corpse (untargetable while airborne).
     pub(crate) airborne: bool,
+    pub(crate) god_mode: bool,
     /// The level of the room a world spawn was made in: its death and resurrection count in
     /// that level's monster region wherever it walked since.
     pub(crate) level: Option<i32>,
@@ -2991,6 +2992,7 @@ impl Area {
                 vitals.experience = unit.stat(stat::EXPERIENCE) as u32;
                 // Stamina recovery follows the active animation, even while stationary.
                 vitals.mode = unit.vitals_mode();
+                vitals.god_mode = unit.god_mode;
             }
         }
         self.sync_vitals_gold(game);
@@ -4686,7 +4688,29 @@ fn blank_unit(id: UnitId, kind: u32, guid: u32, class_id: i32, seed: Seed) -> Un
         terror: None,
         send_enchants: false,
         airborne: false,
+        god_mode: false,
     }
+}
+
+fn zero_player_damage(damage: &mut Damage) {
+    damage.phys = 0;
+    damage.fire = 0;
+    damage.burn = 0;
+    damage.burn_len = 0;
+    damage.ltng = 0;
+    damage.mag = 0;
+    damage.cold = 0;
+    damage.pois = 0;
+    damage.pois_len = 0;
+    damage.cold_len = 0;
+    damage.frz_len = 0;
+    damage.life_leech = 0;
+    damage.mana_leech = 0;
+    damage.stam_leech = 0;
+    damage.stun_len = 0;
+    damage.abs_life = 0;
+    damage.dmg_total = 0;
+    damage.result_flags &= !0x0F;
 }
 
 /// Walkability mask rejecting solid walk blocks (`0x0001`) and walls (`0x0004`).
@@ -6494,7 +6518,9 @@ impl Ctx<'_> {
 
     /// Calculate and apply attack damage.
     fn calculate_and_apply_damage(&mut self, attacker: UnitId, target: UnitId, damage: &mut Damage, scale: u8) {
-        if damage.result_flags & 0x8380 == 0 && damage.result_flags & 1 != 0 {
+        if self.u(target).kind == UNIT_PLAYER && self.u(target).god_mode {
+            zero_player_damage(damage);
+        } else if damage.result_flags & 0x8380 == 0 && damage.result_flags & 1 != 0 {
             if damage.hit_flags & 2 == 0 {
                 damage::calculate_offensive_damage(self, attacker, target, damage, 0, scale);
             }
@@ -6545,14 +6571,16 @@ impl Ctx<'_> {
                 }
                 damage.hit_flags = 0x20;
                 self.apply_damage_to_unit(attacker, victim, &mut damage, false);
-                if damage.overlay > 0 {
-                    self.set_unit_overlay(victim, damage.overlay);
+                if damage.result_flags & 1 != 0 {
+                    if damage.overlay > 0 {
+                        self.set_unit_overlay(victim, damage.overlay);
+                    }
+                    if damage.hit_class & 0xF == 0 {
+                        damage.hit_class |= self.hit_class_of(attacker);
+                    }
+                    self.reduce_equipment_durability(victim, attacker);
+                    landed = true;
                 }
-                if damage.hit_class & 0xF == 0 {
-                    damage.hit_class |= self.hit_class_of(attacker);
-                }
-                self.reduce_equipment_durability(victim, attacker);
-                landed = true;
             }
             {
                 use combat::skill_sor::Other;
@@ -6629,6 +6657,10 @@ impl Ctx<'_> {
         }
         // Skip dead victims, including players.
         if combat::summon::check_for_mode_zero_death(&*self.st, victim) {
+            return;
+        }
+        if self.u(victim).kind == UNIT_PLAYER && self.u(victim).god_mode {
+            zero_player_damage(damage);
             return;
         }
         self.um(victim).last_attacker = Some(attacker);
@@ -7909,6 +7941,10 @@ impl Ctx<'_> {
             return;
         }
         if self.u(victim).kind == UNIT_MONSTER && !self.st.class_rules(victim).class.flag(flag::KILLABLE) {
+            return;
+        }
+        if self.u(victim).kind == UNIT_PLAYER && self.u(victim).god_mode {
+            zero_player_damage(damage);
             return;
         }
         let mut obj_host = ObjectDamageHost { ctx: self };

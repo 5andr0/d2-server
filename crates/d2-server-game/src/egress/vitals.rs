@@ -83,6 +83,7 @@ pub struct PlayerVitals {
     pub mode: PlayerMode,
     /// Whether the death check prevents regeneration.
     pub dead: bool,
+    pub god_mode: bool,
 }
 
 /// Animation modes with distinct stamina recovery rules.
@@ -284,7 +285,7 @@ pub fn hp_percent128(unit: &PlayerVitals) -> u8 {
 /// Stage 0xAB when life on a scale of 128 differs from the last sent value by more than 4.
 /// Remove the health potion when life reaches its maximum.
 pub fn regen_hp(unit: &mut PlayerVitals) -> Option<StagedHealth> {
-    if unit.hpregen == 0 {
+    if unit.hpregen == 0 || (unit.god_mode && unit.hpregen < 0) {
         return None;
     }
     let mut hp = unit.hitpoints.wrapping_add(unit.hpregen);
