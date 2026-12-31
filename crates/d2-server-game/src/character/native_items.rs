@@ -143,7 +143,15 @@ impl NativeItems {
     }
 
     pub(super) fn restore_player(&self, loot: &mut Loot, client: usize, gold: i32, owner: u32) -> io::Result<Vec<ServerMessage>> {
+        self.restore_worn(loot, client, gold, owner, None)
+    }
+
+    /// Restore the items, settling the equipment of a known wearer before the first owner update.
+    pub(super) fn restore_worn(&self, loot: &mut Loot, client: usize, gold: i32, owner: u32, wearer: Option<&crate::item::equip::Wearer>) -> io::Result<Vec<ServerMessage>> {
         self.restore_list(loot, client, gold, owner, &self.player)?;
+        if let Some(wearer) = wearer {
+            crate::item::stats::recheck_saved_equipment(loot, client, wearer);
+        }
         let reported = loot.unported.len();
         let messages = loot.updated_item_messages(client, owner);
         if loot.unported.len() != reported {

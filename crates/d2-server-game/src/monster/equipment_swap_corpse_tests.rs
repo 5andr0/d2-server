@@ -1930,6 +1930,49 @@ fn worn_out_weapon_disables_dependent_gear_and_clears_its_hand_skill() {
     assert_eq!(item_charges::charged_skills(&area.st, 0).len(), 1);
 }
 
+/// Taking off the piece that supplied the strength switches the dependent armour off, and putting it back on
+/// switches it on again. A character who joins with such armour gets nothing from it.
+#[test]
+#[ignore = "requires a local Legacy Diablo II install via D2_SERVER_TEST_DATA"]
+fn removing_a_strength_piece_disables_dependent_armour() {
+    use crate::item::generate::flag;
+    let pieces: [(&[u8; 4], fn(&mut Item)); 2] = [
+        (b"cap ", |i| {
+            equipped(1)(i);
+            i.set(stat::STRENGTH, 25);
+        }),
+        (b"gth ", |i| {
+            equipped(3)(i);
+            i.set(stat::ARMORCLASS, 130);
+        }),
+    ];
+    let (mut area, ids) = loot_area(&pieces);
+    let (cap, plate) = (ids[0], ids[1]);
+    strong(&mut area);
+    area.st.units[0].set(stat::STRENGTH, 50);
+    crate::item::stats::sync_player(&mut area.st, 0, 0);
+    let mut g = game();
+    let armour = |area: &Area| inventory(area).item_stats.get(&(stat::ARMORCLASS << 16)).copied().unwrap_or(0);
+    assert!(armour(&area) >= 130);
+    assert_eq!(area.move_item(&mut g, 0, &[0x1C, 1, 0]), Some(Status::Ok));
+    assert_ne!(item(&area, plate).flags & flag::DISABLED, 0);
+    let owner = area.st.units[0].guid;
+    let notice = |on: u32| [&[0x7D, 0][..], &owner.to_le_bytes(), &plate.to_le_bytes(), &flag::DISABLED.to_le_bytes(), &on.to_le_bytes()].concat();
+    assert!(queued(&g).contains(&notice(flag::DISABLED)));
+    assert_eq!(armour(&area), 0);
+    assert_eq!(area.move_item(&mut g, 0, &move_packet(0x1A, &[cap, 1])), Some(Status::Ok));
+    assert_eq!(item(&area, plate).flags & flag::DISABLED, 0);
+    assert!(queued(&g).contains(&notice(0)));
+    assert!(armour(&area) >= 130);
+
+    let (mut area, ids) = loot_area(&pieces[1..]);
+    strong(&mut area);
+    area.st.units[0].set(stat::STRENGTH, 50);
+    item_bridge::sync_loaded_equipment(&mut area.st, 0, 0);
+    assert_ne!(item(&area, ids[0]).flags & flag::DISABLED, 0);
+    assert_eq!(armour(&area), 0);
+}
+
 fn last_magic_javelin(i: &mut Item) {
     equipped(4)(i);
     i.quality = 4;

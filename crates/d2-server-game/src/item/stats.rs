@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use d2_gs::d2gs_messages::{ServerMessage, s2c};
+
 use super::affix::ModList;
 use super::equip::{Wearer, check_equip_requirements};
 use super::generate::{Item, flag, mode};
@@ -534,6 +536,26 @@ pub(crate) fn native_assassin_claws(st: &State, player: UnitId) -> bool {
     })
 }
 
+/// Whether an enabled worn item no longer meets the player's current totals.
+pub(crate) fn unmet_equipment(st: &State, player: UnitId, client: usize) -> bool {
+    let Some(loot) = &st.loot else { return false };
+    let Some(inv) = loot.inventories.iter().find(|inv| inv.client == client) else { return false };
+    let tables = &loot.data.tables;
+    let wearer = live_wearer(tables, inv, &base_wearer(st, player));
+    inv.items.iter().any(|item| {
+        item.mode == mode::EQUIPMENT && (1..=10).contains(&item.body_loc) && usable(item)
+            && !check_equip_requirements(tables, item, &item.socketed, &wearer, false)
+    })
+}
+
+/// The player's level and unmodified attributes.
+fn base_wearer(st: &State, player: UnitId) -> Wearer {
+    let unit = &st.units[player as usize];
+    let base = |id| unit.base_stats().get(&id).copied().unwrap_or(0);
+    let percent = levitation_layer(st, player).map_or(0, |key| unit.stat(key));
+    Wearer { strength: base(STRENGTH), dexterity: base(DEXTERITY), ..equipment_wearer(unit, st.rules.expansion, percent) }
+}
+
 /// Native placement checks slot fit before the owner's skills and all socket
 /// fillers are known. Check requirements before selecting arms and resource caps.
 pub(crate) fn recheck_loaded_equipment(st: &mut State, player: UnitId, client: usize) -> bool {
@@ -542,7 +564,7 @@ pub(crate) fn recheck_loaded_equipment(st: &mut State, player: UnitId, client: u
             item.mode == mode::EQUIPMENT && super::socket::has_restricted_filler(&loot.data.tables, item)
         }))
     });
-    if !restricted && !native_assassin_claws(st, player) && !warlock_equipment(st, player) {
+    if !restricted && !native_assassin_claws(st, player) && !warlock_equipment(st, player) && !unmet_equipment(st, player, client) {
         return false;
     }
     recalc_equipment(st, player, client, None);
@@ -577,9 +599,15 @@ fn update_equipment_slot(tables: &ItemTables, inv: &mut Inventory, loc: u8, wear
     true
 }
 
+/// The owner's 0x7D for a worn item whose bonuses were switched off or on.
+fn no_equip_notice(owner: u32, item: &Item) -> Vec<u8> {
+    let state = s2c::SetItemState { unit_type: unit_type::PLAYER, unit_id: owner, item_id: item.guid, flag: flag::DISABLED, set: item.flags & flag::DISABLED };
+    ServerMessage::SetItemState(state).encode()
+}
+
 /// During admission the player has no area unit yet. Rebuild the attributes
 /// after each transition so the next slot sees the remaining bonuses.
-pub(super) fn recheck_saved_equipment(loot: &mut super::ground::Loot, client: usize, base: &Wearer) {
+pub(crate) fn recheck_saved_equipment(loot: &mut super::ground::Loot, client: usize, base: &Wearer) {
     let Some(inv) = loot.inventories.iter_mut().find(|inv| inv.client == client) else { return };
     if !inv.items.iter().any(|item| item.mode == mode::EQUIPMENT) {
         return;
@@ -642,6 +670,10 @@ pub(crate) fn recalc_equipment(st: &mut State, player: UnitId, client: usize, br
             let wearer = equipment_wearer(unit, expansion, mastery.map_or(0, |key| unit.stat(key)));
             if !update_equipment_slot(tables, inv, loc, &wearer, enabling) {
                 continue;
+            }
+            if let Some(item) = inv.at_body_loc(loc).map(|at| &inv.items[at]) {
+                let notice = no_equip_notice(unit.guid, item);
+                inv.direct.push(notice);
             }
             sync_inventory(&loot.data, inv, unit, expansion, &st.rules.states, &mut st.combat);
             mastery_changed |= refresh_levitation(st, player);

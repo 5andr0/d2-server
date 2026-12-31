@@ -558,8 +558,10 @@ impl Area {
         if mastery_changed || self.st.loot.as_ref().is_some_and(|loot| {
             let Some(inv) = loot.inventories.iter().find(|i| i.client == client) else { return false };
             let claws = crate::item::stats::native_assassin_claws(&self.st, unit);
-            let attributes_changed = (claws || crate::item::stats::warlock_equipment(&self.st, unit))
-                && [STAT_KEY_STRENGTH, STAT_KEY_DEXTERITY].iter().any(|key| before.get(key) != inv.item_stats.get(key));
+            let off = |i: &crate::item::generate::Item| i.mode == mode::EQUIPMENT && i.flags & crate::item::generate::flag::DISABLED != 0;
+            let attributes_changed = [STAT_KEY_STRENGTH, STAT_KEY_DEXTERITY].iter().any(|key| before.get(key) != inv.item_stats.get(key))
+                && (claws || crate::item::stats::warlock_equipment(&self.st, unit)
+                    || inv.items.iter().any(off) || crate::item::stats::unmet_equipment(&self.st, unit, client));
             // A socketed filler can change requirements or attributes on already worn equipment.
             let recheck_disabled = inv.validate_skills
                 && (inv.removed_set_bonus.is_some() || inv.items.iter().any(|i| {
