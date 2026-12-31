@@ -642,7 +642,8 @@ fn create_starter(
         quantity = Some(amount.max(1));
     } else if armor {
         let half = facts.durability >> 1;
-        rolled_dur = Some((seed.draw_below(half as i32) + half).min(0xff));
+        rolled_dur =
+            (facts.durability != 0).then(|| (seed.draw_below(half as i32) + half).min(0xff));
         max_dur = Some(facts.durability.min(0xff));
         let span = (facts.max_ac - facts.min_ac + 1) as u32;
         defense = Some(seed.roll_offset(facts.min_ac, span));
@@ -653,7 +654,8 @@ fn create_starter(
             quantity = Some(if amount == 0 { 1 } else { amount });
         }
         let half = facts.durability >> 1;
-        rolled_dur = Some((seed.draw_below(half as i32) + half).min(0xff));
+        rolled_dur =
+            (facts.durability != 0).then(|| (seed.draw_below(half as i32) + half).min(0xff));
         max_dur = Some(facts.durability.min(0xff));
     } else if facts.stackable {
         let mut spawn = facts.spawn_stack;
@@ -705,7 +707,7 @@ fn create_starter(
         if tables.is_a(kind, "bowq") {
             quantity = Some(if entry.body_loc != 0 { 250 } else { 100 });
         } else {
-            cur_dur = max_dur;
+            cur_dur = max_dur.filter(|&dur| dur != 0);
         }
     }
 
@@ -925,5 +927,105 @@ mod tests {
         assert_eq!(inventory.place_in_belt("hpot", true), Some(0));
         assert_eq!(inventory.place_in_belt("hpot", true), Some(4));
         assert_eq!(inventory.place_in_belt("scro", false), None);
+    }
+
+    #[test]
+    fn zero_durability_weapon_and_armor_starters_omit_current_durability_and_round_trip() {
+        use d2_items::d2r_item_codec::{d2r_from_item, item_from_d2r};
+        use d2_save::character::SavedItem;
+        use d2_tables::TxtSaveTables;
+
+        use crate::seed::streams::HostClock;
+
+        const STATS: &[u8] = concat!(
+            "ID\tStat\tSave Bits\tSave Add\tSave Param Bits\tCSvBits\tSend Bits\tSend Param Bits\tSigned\n",
+            "31\tarmorclass\t11\t10\t0\t0\t0\t0\t0\n",
+            "72\tdurability\t9\t0\t0\t0\t0\t0\t0\n",
+            "73\tmaxdurability\t8\t0\t0\t0\t0\t0\t0\n",
+        )
+        .as_bytes();
+        const TYPES: &[u8] = b"Code\tEquiv1\tEquiv2\nbow\tweap\t\nweap\t\t\nhelm\tarmo\t\narmo\t\t\n";
+        const WEAPONS: &[u8] = b"code\ttype\tinvwidth\tinvheight\tdurability\nsbw\tbow\t2\t3\t0\nhax\tbow\t1\t3\t24\n";
+        const ARMOR: &[u8] = b"code\ttype\tinvwidth\tinvheight\tdurability\tminac\tmaxac\ncap\thelm\t2\t2\t0\t3\t5\n";
+        const MISC: &[u8] = b"code\ttype\tinvwidth\tinvheight\n";
+
+        let stat_cost = Table::parse("itemstatcost.txt", STATS);
+        let types = Table::parse("itemtypes.txt", TYPES);
+        let weapons = Table::parse("weapons.txt", WEAPONS);
+        let armor = Table::parse("armor.txt", ARMOR);
+        let misc = Table::parse("misc.txt", MISC);
+        let item_tables = ItemSaveTables::from_tables(&stat_cost, &types, &weapons, &armor, &misc).unwrap();
+        let save_tables = TxtSaveTables::from_tables(&stat_cost, &types, [&weapons, &armor, &misc]);
+
+        let tables = StarterTables {
+            classes: Vec::new(),
+            items: HashMap::new(),
+            type_flags: HashMap::from([
+                ("bow".to_owned(), (false, false)),
+                ("helm".to_owned(), (false, false)),
+            ]),
+            type_bodies: HashMap::new(),
+            equivalents: HashMap::from([
+                ("bow".to_owned(), vec!["weap".to_owned()]),
+                ("helm".to_owned(), vec!["armo".to_owned()]),
+            ]),
+            grids: BackpackGrids::default(),
+            default_belt_boxes: 4,
+            skill_count: 0,
+            single_skill_stat: 107,
+        };
+        let make_facts = |primary_type: &str, durability: u32, width: u8, height: u8, min_ac: i32, max_ac: i32| ItemFacts {
+            primary_type: primary_type.to_owned(),
+            version: 0,
+            stackable: false,
+            min_stack: 0,
+            max_stack: 0,
+            spawn_stack: 0,
+            durability,
+            min_ac,
+            max_ac,
+            compact: false,
+            width,
+            height,
+            autobelt: false,
+            var_inv_gfx: 0,
+            auto_prefix: false,
+            two_handed: false,
+            one_or_two_handed: false,
+        };
+
+        let mut rng = GameRng::create(42, &mut HostClock);
+        let mut inventory = StarterInventory::new([10, 4], 4);
+        for (code, facts, expected_max, expected_cur) in [
+            (*b"sbw ", make_facts("bow", 0, 2, 3, 0, 0), Some(0), None),
+            (*b"cap ", make_facts("helm", 0, 2, 2, 3, 5), Some(0), None),
+            (*b"hax ", make_facts("bow", 24, 1, 3, 0, 0), Some(24), Some(24)),
+        ] {
+            let entry = StarterEntry { code, body_loc: 0, count: 1, quality: Q_NORMAL as u8 };
+            let item = create_starter(
+                &tables,
+                &item_tables,
+                &facts,
+                &entry,
+                0,
+                -1,
+                0,
+                true,
+                &mut rng,
+                &mut inventory,
+            )
+            .unwrap();
+            let ext = item.ext.as_ref().expect("non-compact starter has extended fields");
+            assert_eq!(ext.max_dur, expected_max);
+            assert_eq!(ext.cur_dur, expected_cur);
+
+            let encoded = d2r_from_item(&item, &Default::default(), 0, 105, &save_tables).unwrap();
+            let (decoded, d2r) = item_from_d2r(&encoded, &save_tables).unwrap();
+            assert_eq!(decoded, item);
+            assert_eq!(d2r, Default::default());
+
+            let saved = SavedItem { item, pad_bits: 0, d2r: Default::default(), socketed: Vec::new() };
+            super::super::native_items::record(&saved, &save_tables).unwrap();
+        }
     }
 }
