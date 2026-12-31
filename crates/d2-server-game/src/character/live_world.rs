@@ -2347,6 +2347,14 @@ impl LiveWorld {
 
     pub fn set_dev_chat_enabled(&mut self, enabled: bool) {
         self.dev_chat_enabled = enabled;
+        if !enabled {
+            for unit in &mut self.area.st.units {
+                unit.god_mode = false;
+            }
+            for vitals in self.game.clients.iter_mut().filter_map(|client| client.unit.as_mut()) {
+                vitals.god_mode = false;
+            }
+        }
     }
 
     pub const fn dev_chat_enabled(&self) -> bool {

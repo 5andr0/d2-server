@@ -1957,7 +1957,10 @@ fn removing_a_strength_piece_disables_dependent_armour() {
     assert_eq!(area.move_item(&mut g, 0, &[0x1C, 1, 0]), Some(Status::Ok));
     assert_ne!(item(&area, plate).flags & flag::DISABLED, 0);
     let owner = area.st.units[0].guid;
-    let notice = |on: u32| [&[0x7D, 0][..], &owner.to_le_bytes(), &plate.to_le_bytes(), &flag::DISABLED.to_le_bytes(), &on.to_le_bytes()].concat();
+    let notice = |set| {
+        use d2_gs::d2gs_messages::{ServerMessage, s2c};
+        ServerMessage::SetItemState(s2c::SetItemState { unit_type: 0, unit_id: owner, item_id: plate, flag: flag::DISABLED, set }).encode()
+    };
     assert!(queued(&g).contains(&notice(flag::DISABLED)));
     assert_eq!(armour(&area), 0);
     assert_eq!(area.move_item(&mut g, 0, &move_packet(0x1A, &[cap, 1])), Some(Status::Ok));

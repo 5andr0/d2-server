@@ -293,7 +293,16 @@ fn unshift(tables: &ItemTables, id: u32, value: i32) -> Result<i64, String> {
 
 /// A stat value as its field stores it.
 fn fitted(tables: &ItemTables, id: u32, value: i32) -> i64 {
-    i64::from(tables.stat_save.get(id as usize).map_or(value, |save| save.fit(value)))
+    let stored = tables.stat_save.get(id as usize).map_or(value, |save| save.fit(value));
+    if stored != value {
+        use std::{collections::BTreeSet, io::Write, sync::Mutex};
+        // Report each narrow field once, even when the same item is checkpointed repeatedly.
+        static REPORTED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+        if REPORTED.lock().is_ok_and(|mut seen| seen.insert(id)) {
+            let _ = writeln!(std::io::stderr(), "native item stat {id} needs a wider field for {value}, saving {stored}");
+        }
+    }
+    i64::from(stored)
 }
 
 fn stats(tables: &ItemTables, item: &Item, index: Option<usize>) -> Result<Vec<Stat>, String> {
@@ -310,7 +319,7 @@ fn stats(tables: &ItemTables, item: &Item, index: Option<usize>) -> Result<Vec<S
         if row.save_bits == 0 {
             continue;
         }
-        let mut value = i64::from(row.fit(unshift(tables, id, value)? as i32));
+        let mut value = fitted(tables, id, unshift(tables, id, value)? as i32);
         if row.save_bits == 32 {
             value = i64::from((value as i32).wrapping_add(row.save_add) as u32) - i64::from(row.save_add);
         }

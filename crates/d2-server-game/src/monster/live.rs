@@ -6596,7 +6596,7 @@ impl Ctx<'_> {
                 }
                 damage.hit_flags = 0x20;
                 self.apply_damage_to_unit(attacker, victim, &mut damage, false);
-                if damage.result_flags & 1 != 0 {
+                if !self.u(victim).god_mode {
                     if damage.overlay > 0 {
                         self.set_unit_overlay(victim, damage.overlay);
                     }

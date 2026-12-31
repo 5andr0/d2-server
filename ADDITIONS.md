@@ -20,6 +20,10 @@ writer cannot publish another layout at the same path. A game with no winner lea
 
 ### Warm control host
 
+Realm games share read-only tables for the same data root and game edition. Restart the host
+after replacing data files. On Linux with glibc the realm asks the allocator to return unused
+memory when games close. Each game keeps its own mutable state.
+
 `serve-control` reads game data once and hosts successive games. Send one JSON object per line on stdin
 and read events on stdout. The process shares compiled tables across games. Each game has its own seed,
 world, unit IDs and seats.
@@ -533,6 +537,13 @@ If the three-node TCP/IP flush limit leaves a Pong queued, that client stays rea
 frame at the usual 42 ms spacing. Once the Pong is dispatched, the clock waits for another Ping.
 When only some clients are ready, the clock gives the others 250 ms to catch up. After two seconds
 with no clients ready, frames run freely. Leave the variable unset for the normal game clock.
+
+With `serve-control --debug-commands`, the first player admitted to the game can also issue
+chat commands. Enable this only on a trusted host. The privilege stays with the original host
+and can change saved characters. Use `/devhelp` or `/debug` to list commands. Use `/god [on|off]`
+(or `/godmode`), `/heal`, `/gold [amount]`, `/level <n>` to raise a level, `/respec` to refund
+points, or `/killall` to kill hostiles in the current level. Other players cannot run these
+commands. Realm hosts do not enable them.
 
 Enable JSON debug commands with `serve-control --debug-commands`. Without the switch, the host returns `bad-command`. Debug commands use standard input and run on the next game frame after client input.
 

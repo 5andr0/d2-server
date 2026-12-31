@@ -431,6 +431,20 @@ pub(crate) struct StatSave {
     pub(crate) max_stat: u16,
 }
 
+#[test]
+fn item_save_values_fit_the_biased_field_without_wrapping() {
+    let field = StatSave { save_bits: 6, ..StatSave::default() };
+    assert_eq!(field.fit(64), 63);
+    assert_eq!(field.fit(63), 63);
+    let biased = StatSave { save_add: 10, ..field };
+    assert_eq!(biased.fit(-11), -10);
+    assert_eq!(biased.fit(53), 53);
+    assert_eq!(biased.fit(54), 53);
+    let wide = StatSave { save_bits: 32, ..biased };
+    assert_eq!(wide.fit(i32::MIN), i32::MIN);
+    assert_eq!(wide.fit(i32::MAX), i32::MAX);
+}
+
 impl StatSave {
     /// The nearest value the item record field can store. A field without a width or 32 bits wide holds any value.
     pub(crate) fn fit(&self, value: i32) -> i32 {

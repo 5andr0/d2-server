@@ -319,6 +319,12 @@ fn dev_chat_commands_require_enabled_gate_and_host_seat() {
         system_chats(&drain_packets(&mut world, HOST_PEER)),
         vec!["Dev commands: /god, /gold [amount], /heal, /level <n>, /respec, /killall"]
     );
+
+    world.apply(HOST_PEER, &chat_packet("/god on"));
+    assert!(world.player_god_mode(HOST_PEER));
+    world.set_dev_chat_enabled(false);
+    assert!(!world.player_god_mode(HOST_PEER));
+    assert!(!world.game.clients[0].unit.as_ref().unwrap().god_mode);
 }
 
 #[test]
