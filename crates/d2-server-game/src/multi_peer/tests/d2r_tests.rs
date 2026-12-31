@@ -203,6 +203,8 @@ fn pipelined_native_upload_and_join_act_cross_the_queue_and_return_on_stop() {
         let selection = PROFILE.select(&hello).unwrap();
         socket.write_all(&selection[..3]).unwrap();
         let mut burst = selection[3..].to_vec();
+        // The empty mod handshake is part of this profile, even on an unmodded host.
+        burst.extend(d2r::ModHandshake::default().encode().unwrap());
         burst.extend(logon());
         for part in open_game::upload_parts_d2r(&save).unwrap() {
             burst.extend(ClientMessage::SaveUpload(part).encode());
@@ -212,6 +214,8 @@ fn pipelined_native_upload_and_join_act_cross_the_queue_and_return_on_stop() {
         let mut result = [0; PROFILE_LEN];
         socket.read_exact(&mut result).unwrap();
         PROFILE.accepted(&result).unwrap();
+        assert!(d2r::ModManifest::read_from(&mut socket).unwrap().mods.is_empty());
+        assert!(d2r::ModReject::read_from(&mut socket).unwrap().accepted);
         expect_bytes(&mut socket, &open_game::GREETING_RAW);
         expect_bytes(&mut socket, &readiness());
         expect_bytes(
