@@ -524,6 +524,34 @@ Server-authoritative hook IDs (in addition to `d2-mod`'s `asset.read_raw`, `tabl
 | `server.skill.cast` | Start of unit skill cast | `skill_level`; cancel refuses cast |
 | `server.cube.transmute` | After Horadric Cube recipe match, before output spawn | Inspect `recipe_index` / `input_codes`; cancel blocks transmute without consuming inputs |
 
+### Game commands from a mod
+
+To let a Wasm plugin run game commands, add `permissions = ["world.command"]` at the top level
+of the server's copy of `mod.toml`. A client cannot grant this permission. Commands can change
+saved characters, so grant it only to mods you trust.
+
+Only the host of an open native game can issue commands. The server refuses guests, realm games
+and legacy 1.14d connections. The mod uses its existing negotiated `0xEC` channel.
+
+In `d2r_mod_on_net_message`, call `d2r_host.world_command(player_id, request_id, ptr, len)`.
+Pass the sender's player ID, a request ID of your choice and a buffer containing a UTF-8 JSON
+object such as `{"op":"heal"}`. The command acts on the sender. Omit the `name` field.
+
+| Return value | Meaning |
+| --- | --- |
+| `0` | The server copied and queued the request. |
+| `-1` | The buffer is invalid or its length is outside 1–16,380 bytes. |
+| `-3` | This callback already queued a command. |
+| `-5` | The call is outside the permitted callback, the mod or sender lacks permission, the player ID differs from the sender's, or the reply export is missing. |
+
+After the callback returns successfully, the server runs the queued command and calls the mod's
+`d2r_mod_on_world_reply(player_id, request_id, ptr, len)` export with the same IDs and a JSON
+result. Check `ok` for success and `error` for the reason a command failed. If the inbound
+callback fails, the server discards the queued command.
+
+Send `{"op":"commands"}` to discover the operations, their descriptions and the JSON schemas
+for their arguments. Divide `life` and `max_life` by 256 to get hit points.
+
 ## Test and debug
 
 Set `D2_SERVER_TIME_SCALE` (`1..=60`, default `1`) in automated tests to accelerate the virtual

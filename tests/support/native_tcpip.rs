@@ -296,3 +296,105 @@ fn native_d2r_warlock_large_save_skill_and_rejoin() {
 
 #[path = "native_tcpip/warlock_events.rs"]
 mod warlock_events;
+
+/// A real native peer discovers the channel, runs the installed guest and receives
+/// the result on its own connection. No privileged stdin interface is enabled.
+#[test]
+#[ignore = "requires D2_SERVER_TEST_DATA_D2R and D2_SERVER_TEST_DEVTOOLS"]
+fn devtools_commands_over_tcp() {
+    use serde_json::{Value, json};
+    let package = PathBuf::from(env::var_os("D2_SERVER_TEST_DEVTOOLS").unwrap());
+    let mods = tempfile::tempdir().unwrap();
+    let dir = mods.path().join("devtools");
+    std::fs::create_dir(&dir).unwrap();
+    let text = std::fs::read_to_string(package.join("mod.toml"))
+        .unwrap()
+        .replace("enabled = false", "enabled = true");
+    let manifest = d2_mod::ModManifest::parse_toml(&text).unwrap();
+    assert!(manifest.enabled);
+    std::fs::write(dir.join("mod.toml"), text).unwrap();
+    std::fs::copy(package.join("server.wasm"), dir.join("server.wasm")).unwrap();
+    let path = native_paths().into_iter().next().unwrap();
+    let (profile, native) = native_tables(&path);
+    let tables = native.save_tables();
+    let (host, address) = Host::start(&path, &["--mods-dir", mods.path().to_str().unwrap()]);
+    let mut socket = Client::socket(address);
+    let mods = d2r::negotiate_client_with_mods(
+        &mut socket,
+        profile,
+        &[d2r::ClientModEntry {
+            mod_id: manifest.id.clone(),
+            version: manifest.version,
+        }],
+    )
+    .unwrap();
+    let channel = mods
+        .mods
+        .iter()
+        .find(|m| m.mod_id == manifest.id)
+        .unwrap()
+        .channel_id;
+    let mut client = Client::after_negotiation(NAME, socket, true);
+    client.send(ClientMessage::NewGame(native_game(
+        "DevGame", NAME, CLASS, false,
+    )));
+    client.upload(
+        &character(tables, NAME, CLASS)
+            .encode_native(tables)
+            .unwrap(),
+    );
+    client.expect_ready(EXPANSION_CLIENT_UPDATE);
+    client.join_act();
+    let owner = client.expect_player(NAME);
+    let mut id = 0u32;
+    let mut run =
+        |op: Value| {
+            id += 1;
+            let mut bytes = id.to_le_bytes().to_vec();
+            bytes.extend(op.to_string().as_bytes());
+            let outbound = d2r::encode_mod_message(channel, &bytes).unwrap();
+            client.writer.lock().unwrap().write_all(&outbound).unwrap();
+            let event = client.expect_native("DevTools reply", SOCKET_TIMEOUT, |event| {
+                matches!(event, d2r::Event::ModMessage { channel_id, .. } if *channel_id == channel)
+            });
+            let d2r::Event::ModMessage { payload, .. } = event else {
+                unreachable!()
+            };
+            assert_eq!(payload[..4], id.to_le_bytes());
+            let result: Value = serde_json::from_slice(&payload[4..]).unwrap();
+            assert_eq!(result["ok"], true, "{op}: {result}");
+            eprintln!("DevTools TCP {} passed", op["op"]);
+            result
+        };
+    assert_eq!(
+        run(json!({"op":"commands"}))["commands"]
+            .as_array()
+            .unwrap()
+            .len(),
+        14
+    );
+    assert_eq!(run(json!({"op":"player"}))["guid"], owner);
+    assert_eq!(run(json!({"op":"god","on":true}))["on"], true);
+    assert_eq!(run(json!({"op":"gold","amount":7}))["gold"], 130);
+    assert_eq!(run(json!({"op":"heal"}))["healed"], true);
+    assert_eq!(run(json!({"op":"players","count":3}))["effective"], 3);
+    assert_eq!(run(json!({"op":"level","level":3}))["level"], 3);
+    assert_eq!(run(json!({"op":"respec"}))["reset"], true);
+    assert_eq!(run(json!({"op":"warp","level":2}))["level"], 2);
+    assert_eq!(run(json!({"op":"spawn-item","code":"hp1"}))["code"], "hp1");
+    assert_eq!(
+        run(json!({"op":"spawn-corpse","class":5,"count":2}))["count"],
+        2
+    );
+    let monster = run(json!({"op":"spawn-monster","class":5,"dx":4}));
+    assert_eq!(
+        run(json!({"op":"monster","guid":monster["guid"]}))["class"],
+        5
+    );
+    assert!(run(json!({"op":"killall"}))["killed"].as_u64().unwrap() > 0);
+    client.leave();
+    let bytes = client.expect_save("DevTools exit", SOCKET_TIMEOUT);
+    D2rSave::parse_native(&bytes, tables).unwrap();
+    client.expect_closed("exit");
+    host.finished();
+}

@@ -657,3 +657,115 @@ fn dev_heal_and_god_preserve_dead_state_and_clear_knockback() {
     assert_eq!(damage.phys, 0);
     assert_eq!(world.area.st.units[0].stat(STAT_HITPOINTS), 100 << 8);
 }
+
+#[test]
+#[ignore = "requires the DevTools mod directory in D2_SERVER_TEST_DEVTOOLS"]
+fn world_commands_use_the_negotiated_wasm_channel() {
+    use serde_json::{Value, json};
+    let dir = std::path::PathBuf::from(std::env::var_os("D2_SERVER_TEST_DEVTOOLS").unwrap());
+    let install = |permitted: bool| {
+        let mut manager = d2_mod::ModManager::new(Arc::new(d2_mod::HookRegistry::new()));
+        manager.set_server_mode(true);
+        let mut manifest = d2_mod::ModManifest::load_from_file(&dir.join("mod.toml")).unwrap();
+        manifest.enabled = true;
+        if !permitted {
+            manifest.permissions.clear();
+        }
+        manager
+            .register_manifest(manifest, Some(dir.clone()))
+            .unwrap();
+        manager.enable_all().unwrap();
+        crate::mods::ServerMods::from_enabled_manager(manager).unwrap()
+    };
+    let mut world = synthetic_world();
+    for slot in world.slots.iter_mut().flatten() {
+        slot.native_items = true;
+    }
+    let send = |world: &mut LiveWorld, peer, op: Value| -> Value {
+        let channel = crate::mods::channel_for_mod("devtools").unwrap();
+        let id = 0xfe342109u32.to_le_bytes();
+        let mut data = id.to_vec();
+        data.extend(op.to_string().as_bytes());
+        world.handle_mod_message(peer, channel, &data);
+        let packets = world.take_mod_messages(peer);
+        assert_eq!(packets.len(), 1, "{op}");
+        let (actual, payload) = d2_gs::d2r::decode_mod_message(&packets[0]).unwrap();
+        assert_eq!(actual, channel);
+        assert_eq!(payload[..4], id);
+        let reply: Value = serde_json::from_slice(&payload[4..]).unwrap();
+        eprintln!("{} ok={} error={}", op["op"], reply["ok"], reply["error"]);
+        reply
+    };
+    world.set_open_host(true);
+    let disabled = install(false);
+    assert_eq!(
+        send(&mut world, HOST_PEER, json!({"op":"god"}))["ok"],
+        false
+    );
+    assert!(!world.player_god_mode(HOST_PEER));
+    drop(disabled);
+    let _active = install(true);
+    // A legacy seat cannot run a command or receive a mod-channel reply.
+    world.slots[0].as_mut().unwrap().native_items = false;
+    let channel = crate::mods::channel_for_mod("devtools").unwrap();
+    world.handle_mod_message(HOST_PEER, channel, b"\x01\0\0\0{\"op\":\"god\"}");
+    assert!(world.take_mod_messages(HOST_PEER).is_empty());
+    assert!(!world.player_god_mode(HOST_PEER));
+    world.slots[0].as_mut().unwrap().native_items = true;
+    world.set_open_host(false);
+    assert_eq!(
+        send(&mut world, HOST_PEER, json!({"op":"god"}))["ok"],
+        false
+    );
+    world.set_open_host(true);
+    assert_eq!(
+        send(&mut world, GUEST_PEER, json!({"op":"god"}))["ok"],
+        false
+    );
+    assert!(!world.player_god_mode(HOST_PEER) && !world.player_god_mode(GUEST_PEER));
+    let menu = send(&mut world, HOST_PEER, json!({"op":"commands"}));
+    assert_eq!(menu["commands"].as_array().unwrap().len(), 14);
+    for command in menu["commands"].as_array().unwrap() {
+        assert_eq!(command["args"]["type"], "object");
+    }
+    for op in ["player", "warp", "monster", "spawn-monster", "spawn-corpse"] {
+        let entry = menu["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["op"] == op)
+            .unwrap();
+        let description = entry["description"].as_str().unwrap();
+        assert!(
+            description.contains("life and max_life") && description.contains("256"),
+            "{op}"
+        );
+    }
+    // A fractional hit point must survive discovery and the reply without rounding.
+    world.area.st.units[0].set(STAT_HITPOINTS, (38 << 8) + 153);
+    let player = send(&mut world, HOST_PEER, json!({"op":"player"}));
+    assert_eq!(player["life"], (38 << 8) + 153);
+    assert_eq!(player["max_life"], 100 << 8);
+    let mut run = |op| send(&mut world, HOST_PEER, op);
+    assert_eq!(run(json!({"op":"god","name":"GuestHero"}))["ok"], false);
+    assert_eq!(run(json!({"op":"god"}))["on"], true);
+    assert_eq!(run(json!({"op":"gold","amount":7}))["gold"], 7);
+    assert_eq!(run(json!({"op":"heal"}))["healed"], true);
+    assert_eq!(run(json!({"op":"level","level":3}))["level"], 3);
+    assert_eq!(run(json!({"op":"players","count":9}))["ok"], false);
+    assert_eq!(run(json!({"op":"players","count":5}))["effective"], 5);
+    assert_eq!(run(json!({"op":"players","count":"auto"}))["effective"], 2);
+    assert_eq!(run(json!({"op":"player"}))["guid"], HOST_GUID);
+    assert_eq!(run(json!({"op":"killall"}))["ok"], true);
+    assert_eq!(run(json!({"op":"respec"}))["ok"], true);
+    assert_eq!(
+        run(json!({"op":"spawn-monster","class":99999}))["ok"],
+        false
+    );
+    assert_eq!(run(json!({"op":"spawn-corpse","count":65}))["ok"], false);
+    assert_eq!(run(json!({"op":"spawn-item","code":"?"}))["ok"], false);
+    assert_eq!(run(json!({"op":"monster","guid":99999}))["ok"], false);
+    assert_eq!(run(json!({"op":"warp","level":-1}))["ok"], false);
+    assert_eq!(run(json!({"op":"unknown"}))["ok"], false);
+    assert!(world.take_mod_messages(GUEST_PEER).is_empty());
+}

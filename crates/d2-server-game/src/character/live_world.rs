@@ -3186,15 +3186,34 @@ impl LiveWorld {
             return;
         }
         let sender_id = self.game.clients[index].guid;
+        let allow = self.can_command_world(index);
         let mut outbox = std::mem::take(&mut self.mod_outbox);
         let mut injections = std::mem::take(&mut self.packet_injections);
         let result = self.area.with_live_world_bridge(|bridge| {
             crate::mods::with_mod_frame_io(&mut outbox, &mut injections, Some(bridge), || {
-                crate::mods::dispatch_mod_net_message(sender_id, channel_id, payload)
+                if allow {
+                    crate::mods::dispatch_host_message(sender_id, channel_id, payload)
+                } else {
+                    crate::mods::dispatch_mod_net_message(sender_id, channel_id, payload)
+                        .map(|_| None)
+                }
             })
         });
         self.mod_outbox = outbox;
         self.packet_injections = injections;
+        // The area now owns the collision map again. Game operations may emit mod hooks.
+        let result = result.and_then(|pending| {
+            if let Some(command) = pending {
+                let response = self.world_command(index, peer, &command.bytes);
+                crate::mods::with_mod_frame_io(
+                    &mut self.mod_outbox,
+                    &mut self.packet_injections,
+                    None,
+                    || command.reply(&response),
+                )?;
+            }
+            Ok(())
+        });
         if let Err(error) = result {
             eprintln!("live world: mod message error on channel {channel_id}: {error}");
         }
@@ -4868,6 +4887,8 @@ mod live_world_approach;
 mod live_world_social_cmds;
 #[path = "live_world_debug.rs"]
 mod live_world_debug;
+#[path = "world_commands.rs"]
+pub mod world_commands;
 pub use live_world_debug::{DebugCommand, DebugReply, DebugValue};
 
 #[cfg(test)]
