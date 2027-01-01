@@ -4582,16 +4582,7 @@ impl Ctx<'_> {
             return skill_id == skill::ATTACK && self.try_interrupt_mode(player, pmode::ATTACK1);
         }
         if matches!(mode, pmode::CAST | pmode::SEQUENCE | pmode::KNOCKBACK) {
-            let row = self.skill_row(skill_id);
-            // A restart would discard the pending strike; input-driven sequences rely on repeats.
-            if mode == pmode::SEQUENCE
-                && row.seqinput <= 0
-                && self.st.combat.current_skill.get(&player) == Some(&skill_id)
-                && self.timers.pending(TimerFamily::Player, player, EVENT_MODE_CHANGE) != 0
-            {
-                return false;
-            }
-            let next = row.anim as u32;
+            let next = self.skill_row(skill_id).anim as u32;
             // In classic play a second cast goes through cancellation even
             // when the same skill and aim are requested before its marker.
             let repeat_cast = mode == pmode::CAST && next == pmode::CAST;

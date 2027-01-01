@@ -11,7 +11,7 @@ For an experimental TCP/IP game with native tables and edition 3 v105 characters
 [Native D2R hosting](ADDITIONS.md#native-d2r-hosting). This requires a client that implements the project's protocol extensions.
 
 For a private realm, follow the [standalone `d2-gateway` and `serve-realm` setup](ADDITIONS.md#legacy-realm).
-See [Hosting and data options](ADDITIONS.md) for the control channel, prepared games and debug commands.
+See [Hosting and data options](ADDITIONS.md) for the control channel, prepared games and [game commands from a mod](ADDITIONS.md#game-commands-from-a-mod).
 
 | Path | Content |
 | --- | --- |

@@ -165,13 +165,13 @@ const BLADE_FURY: [SeqRow; 19] = [
     r(10, 14, 0), r(10, 15, 0), r(10, 16, 0),
 ];
 
-/// `N` Cast rows with frame 9 held `held` extra times, capped at the cast animation's last frame.
+/// `N` Cast rows with frame 9 held `held` extra times.
 const fn cast_rows<const N: usize>(action: usize, held: usize) -> [SeqRow; N] {
     let mut rows = [r(10, 0, 0); N];
     let mut i = 0;
     while i < N {
         let frame = if i <= 9 { i } else if i <= 9 + held { 9 } else { i - held };
-        rows[i].frame = if frame > 15 { 15 } else { frame as u8 };
+        rows[i].frame = frame as u8;
         i += 1;
     }
     rows[action].event = 1;
@@ -336,7 +336,7 @@ mod tests {
                 assert_eq!(table.rows.len(), timing.frames as usize, "seq {seqnum} class {class}");
                 assert_eq!((table.counter1, table.counter2), (timing.frames as i32, timing.frames as i32));
                 assert_eq!(actions, flags, "seq {seqnum} class {class}");
-                assert!(table.rows.iter().all(|row| row.mode == 10 && row.dir == 0 && row.frame <= 15));
+                assert!(table.rows.iter().all(|row| row.mode == 10 && row.dir == 0));
             }
         }
         indexes.sort_unstable();
@@ -344,12 +344,13 @@ mod tests {
     }
 
     #[test]
-    fn warlock_cast_rows_hold_frame_nine_and_stop_at_the_last_cast_frame() {
+    fn warlock_cast_rows_hold_frame_nine_and_preserve_long_animations() {
         let frames = |seqnum, class| player_table(seqnum, class).unwrap().rows.iter().map(|row| row.frame).collect::<Vec<_>>();
-        assert_eq!(frames(24, 0), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 10, 11, 12, 13, 14, 15, 15]);
+        assert_eq!(frames(24, 0), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 10, 11, 12, 13, 14, 15, 16]);
         assert_eq!(frames(25, 0), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 10, 11, 12, 13, 14]);
         // Weapon class 4 is the staff (index 7).
-        assert_eq!(frames(24, 4)[14..], [14, 15, 15, 15, 15, 15, 15, 15]);
+        assert_eq!(frames(24, 4)[14..], [14, 15, 16, 17, 18, 19, 20, 21]);
+        assert_eq!(frames(25, 6)[15..], [15, 16, 17, 18, 19, 20]);
     }
 
     #[test]

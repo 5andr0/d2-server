@@ -12,7 +12,7 @@ fn host_roots(options: &[&str]) -> [Result<DataRoot, String>; 2] {
             .map(|(config, _, _, _)| config.data_root)
             .map_err(|error| error.to_string()),
         parse_control_config(args())
-            .map(|(root, _, _, _)| root)
+            .map(|(root, _, _)| root)
             .map_err(|error| error.to_string()),
     ]
 }
@@ -112,9 +112,8 @@ fn native_hosts_keep_their_own_options_and_support_all_three_editions() {
         assert!(parse_tcpip_config(tcpip_args(bad)).is_err(), "{bad}");
     }
 
-    let args = ["--debug-commands", "--d2r", "--data-dir", "Game Files"];
-    let (root, debug, _, _) = parse_control_config(args.into_iter().map(OsString::from)).unwrap();
-    assert!(debug);
+    let args = ["--d2r", "--data-dir", "Game Files"];
+    let (root, _, _) = parse_control_config(args.into_iter().map(OsString::from)).unwrap();
     assert_eq!(root, config.data_root);
 }
 
@@ -160,7 +159,7 @@ fn terror_zones_reject_invalid_repeated_or_misplaced_choices() {
 #[test]
 fn compatibility_options_still_apply_without_native_mode() {
     let args = ["--data", "d2r", "--data-dir", "base", "--d2r-unverified-build"];
-    let (root, _, _, _) = parse_control_config(args.into_iter().map(OsString::from)).unwrap();
+    let (root, _, _) = parse_control_config(args.into_iter().map(OsString::from)).unwrap();
     assert_eq!(root, DataRoot::new(DataKind::D2r, "base").with_unverified_build(true));
     let args = ["-ip", "127.0.0.1", "--data-dir", "base", "--game-name", "Game", "--classic"];
     let (config, _, _, _) = parse_tcpip_config(args.into_iter().map(OsString::from)).unwrap();
@@ -247,8 +246,8 @@ fn shared_stash_is_explicit_for_each_native_host() {
         let options = format!("{flag} --d2r --data-dir base");
         let (_, exit, stash, _) = parse_tcpip_config(tcpip_args(&format!("--d2r {flag}"))).unwrap();
         assert_eq!((exit, stash), (false, expected));
-        let (_, debug, stash, _) = parse_control_config(options.split_whitespace().map(OsString::from)).unwrap();
-        assert_eq!((debug, stash), (false, expected));
+        let (_, stash, _) = parse_control_config(options.split_whitespace().map(OsString::from)).unwrap();
+        assert_eq!(stash, expected);
         let (config, stash, _) = parse_realm_options(realm_args(&format!("--write-saves {options}"))).unwrap();
         assert!(config.write_saves);
         assert_eq!(stash, expected);
