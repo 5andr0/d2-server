@@ -186,6 +186,12 @@ pub(crate) enum InteractTarget {
     Other,
 }
 
+/// `(width, height)` footprint in grid cells for `class_id`.
+pub(crate) fn item_footprint(tables: &ItemTables, class_id: i32) -> Option<(i32, i32)> {
+    let row = tables.item(class_id)?;
+    Some((i32::from(row.inv_width()), i32::from(row.inv_height())))
+}
+
 /// `(item index, footprint)` helpers on the player grid.
 pub(crate) fn grid_cells(tables: &ItemTables, inv: &Inventory, width: usize, height: usize) -> Vec<bool> {
     page_cells(tables, inv, PAGE_INVENTORY, width, height)

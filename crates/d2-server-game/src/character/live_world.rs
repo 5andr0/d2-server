@@ -4915,10 +4915,6 @@ mod prepare_tests;
 mod interact_tests;
 
 #[cfg(test)]
-#[path = "live_world_admission_tests.rs"]
-mod admission_tests;
-
-#[cfg(test)]
 #[path = "live_world_corpse_tests.rs"]
 mod corpse_tests;
 

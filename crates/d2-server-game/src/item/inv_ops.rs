@@ -8,7 +8,7 @@ use super::ground::Loot;
 use super::inventory_grid::Footprint;
 use super::pickup::{
     BELT_CELLS, InteractTarget, PAGE_INVENTORY, Status, UNIT_PLAYER, UPDATE_PUT_IN_BELT, UPDATE_PUT_IN_CONTAINER, Update,
-    find_grid_position, page_cells,
+    find_grid_position, item_footprint, page_cells,
 };
 use super::serialize::{self, action};
 use super::stack::{current, item_has_durability, max_stack, stackables_equal, update_item_stats};
