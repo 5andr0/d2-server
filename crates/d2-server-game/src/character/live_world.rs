@@ -307,6 +307,8 @@ pub struct LiveSave {
     /// Save the position and items of the most valuable corpse. `Some(None)` writes an empty list
     /// and `None` preserves the loaded block.
     pub(crate) corpse: Option<Option<(u32, u32, Vec<u8>)>>,
+    /// Authoritative live bound demon state for Edition-3 Warlocks (`None` preserves baseline).
+    pub(crate) bound_demon: Option<Option<crate::monster::live::combat::bound_demon::BoundDemonSave>>,
 }
 
 /// Player path, movement mode and pending interactions.
@@ -2925,6 +2927,20 @@ impl LiveWorld {
                 }
             }
         }
+        if self.area.st.rules.native_d2r
+            && self.game.clients[index].class == 7
+            && let Some(saved_demon) = player.native_items.as_ref().and_then(|native| native.demon.as_ref())
+            && self.area.can_respawn_bound_demon(saved_demon).is_some()
+        {
+            let (demon_guid, seed) = self.create_monster_unit();
+            let queued = self.area.st.combat.direct.len();
+            let _ = self.area.respawn_bound_demon(index, saved_demon, demon_guid, seed, (join_start[0], join_start[1]), global_room as u32);
+            for (to, packet) in self.area.st.combat.direct.split_off(queued) {
+                if let Some(other) = self.game.clients.get_mut(to) {
+                    other.queue_packet(&packet);
+                }
+            }
+        }
         self.area.st.map.active_act = prev_act;
         if let Some(native) = &player.native_items
             && !native.pets_restored(&self.area, index)
@@ -4732,6 +4748,9 @@ impl LiveWorld {
                     .map_err(|_| "cannot select native corpse".to_owned())
                     .and_then(|body| super::native_items::capture(&self.area, index, items, body)),
             );
+            if self.area.st.rules.native_d2r && self.game.clients[index].class == 7 {
+                save.bound_demon = Some(self.area.bound_demon_save_data(index));
+            }
         } else if items_live {
             save.carried = Some((loot.carried_item_list(index), gold));
             // Save the most valuable body or an empty list. Preserve an unloaded corpse block

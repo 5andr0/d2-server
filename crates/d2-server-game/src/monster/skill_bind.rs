@@ -8,7 +8,7 @@ use crate::monster::states::{Expire, StatList};
 use d2_tables::table::Table;
 use summon::{montype, uflag};
 
-pub(super) const BIND: i32 = 382;
+pub(crate) const BIND: i32 = 382;
 const DEATH_MARK: i32 = 375;
 const ENEMY_IN_SIGHT: u32 = 0x8782;
 const CHANNEL_MAKER: usize = 723;
@@ -35,6 +35,34 @@ struct BindRow {
 }
 
 impl BindRules {
+    fn lookup(&self, class: i32, boss: Option<i16>) -> Option<&BindRow> {
+        match boss {
+            Some(id) => self.bosses.get(&id).filter(|row| row.class == class),
+            None => self.monsters.get(&class),
+        }
+    }
+
+    pub(super) fn allows(&self, class: i32, boss: Option<i16>) -> bool {
+        self.lookup(class, boss).is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn allow_for_test(
+        monsters: impl IntoIterator<Item = i32>,
+        bosses: impl IntoIterator<Item = (i16, i32)>,
+    ) -> Self {
+        let row = |class| BindRow { class, calc: Default::default(), chance: Vec::new(), life: Vec::new() };
+        Self {
+            monsters: monsters.into_iter().map(|class| (class, row(class))).collect(),
+            bosses: bosses.into_iter().map(|(id, class)| (id, row(class))).collect(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn counts(&self) -> (usize, usize) {
+        (self.monsters.len(), self.bosses.len())
+    }
+
     pub(super) fn load(pets: &Table, classes: &Table, bosses: &Table) -> Self {
         use crate::data_tables::compile_bind_calc;
         let mut rules = Self::default();
@@ -103,8 +131,8 @@ impl Ctx<'_> {
         let rules = &self.summon_rules()?.bind;
         let class = self.u(target).class_id;
         if self.check_monster_type(target, montype::SUPERUNIQUE) {
-            let boss = self.st.combat.monskill.boss_no.get(&target)?;
-            return Some((rules.bosses.get(boss).filter(|r| r.class == class)?, 3));
+            let boss = *self.st.combat.monskill.boss_no.get(&target)?;
+            return Some((rules.lookup(class, Some(boss))?, 3));
         }
         let elite = if self.check_monster_type(target, montype::CHAMPION) {
             2
@@ -115,7 +143,7 @@ impl Ctx<'_> {
         } else {
             0
         };
-        Some((rules.monsters.get(&class)?, elite))
+        Some((rules.lookup(class, None)?, elite))
     }
 
     /// Check the current target again on every tick. A monster can change
@@ -357,5 +385,81 @@ impl Ctx<'_> {
         self.lifecycle_transition(target, change, true);
         self.reschedule_think(target);
         self.send_pet_ally_info(caster, target);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires table paths via D2_SERVER_TEST_MONPET_TXT, D2_SERVER_TEST_MONSTATS_TXT, and D2_SERVER_TEST_SUPERUNIQUES_TXT"]
+    fn external_monpet_bind_rules_load_and_allowlist() {
+        let monpet_path = std::env::var_os("D2_SERVER_TEST_MONPET_TXT").expect("set D2_SERVER_TEST_MONPET_TXT");
+        let monstats_path = std::env::var_os("D2_SERVER_TEST_MONSTATS_TXT").expect("set D2_SERVER_TEST_MONSTATS_TXT");
+        let su_path = std::env::var_os("D2_SERVER_TEST_SUPERUNIQUES_TXT").expect("set D2_SERVER_TEST_SUPERUNIQUES_TXT");
+        let pets = Table::parse("monpet.txt", &std::fs::read(&monpet_path).unwrap());
+        let classes = Table::parse("monstats.txt", &std::fs::read(&monstats_path).unwrap());
+        let bosses = Table::parse("superuniques.txt", &std::fs::read(&su_path).unwrap());
+
+        let expected_bindable = pets
+            .records()
+            .into_iter()
+            .filter(|&r| !pets.get(r, "bindchancecalc").is_empty() && pets.get(r, "BoundStat1").eq_ignore_ascii_case("maxhp"))
+            .count();
+        assert!(expected_bindable > 0);
+        let rules = BindRules::load(&pets, &classes, &bosses);
+        let (mon_count, boss_count) = rules.counts();
+        assert_eq!(mon_count + boss_count, expected_bindable, "every bindable row in monpet.txt must compile and resolve");
+
+        let class_id = |name: &str| -> i32 {
+            classes
+                .records()
+                .into_iter()
+                .enumerate()
+                .find_map(|(i, r)| classes.get(r, "Id").eq_ignore_ascii_case(name).then_some(i as i32))
+                .unwrap_or_else(|| panic!("missing monstats row {name}"))
+        };
+        let boss_entry = |name: &str| -> (i16, i32) {
+            bosses
+                .records()
+                .into_iter()
+                .find_map(|r| {
+                    bosses.get(r, "Superunique").eq_ignore_ascii_case(name).then(|| {
+                        let hc = bosses.get(r, "hcIdx").trim().parse::<i16>().unwrap();
+                        (hc, class_id(bosses.get(r, "Class")))
+                    })
+                })
+                .unwrap_or_else(|| panic!("missing superunique row {name}"))
+        };
+        let env_list = |key: &str| -> Vec<String> {
+            std::env::var(key)
+                .map(|val| val.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect())
+                .unwrap_or_default()
+        };
+
+        for allowed in ["fallen1"].into_iter().map(str::to_owned).chain(env_list("D2_SERVER_TEST_MONPET_ALLOW")) {
+            assert!(rules.lookup(class_id(&allowed), None).is_some(), "expected {allowed} to be bindable");
+        }
+        for allowed_su in ["Rakanishu", "The Smith"].into_iter().map(str::to_owned).chain(env_list("D2_SERVER_TEST_MONPET_ALLOW_SU")) {
+            let (hc, class) = boss_entry(&allowed_su);
+            assert!(rules.lookup(class, Some(hc)).is_some(), "expected superunique {allowed_su} to be bindable");
+            assert!(rules.lookup(class + 1, Some(hc)).is_none(), "mismatched class for {allowed_su} must be rejected");
+        }
+        for rejected in [
+            "andariel", "mephisto", "diablo", "baalcrab",
+            "ubermephisto", "diabloclone",
+            "akara", "skeleton1", "zombie1", "quillrat1",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(env_list("D2_SERVER_TEST_MONPET_REJECT"))
+        {
+            assert!(rules.lookup(class_id(&rejected), None).is_none(), "expected {rejected} to be rejected");
+        }
+        for rejected_su in ["The Countess", "Griswold", "Radament"].into_iter().map(str::to_owned).chain(env_list("D2_SERVER_TEST_MONPET_REJECT_SU")) {
+            let (hc, class) = boss_entry(&rejected_su);
+            assert!(rules.lookup(class, Some(hc)).is_none(), "expected superunique {rejected_su} to be rejected");
+        }
     }
 }

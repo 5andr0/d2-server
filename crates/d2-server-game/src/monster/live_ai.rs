@@ -557,6 +557,14 @@ impl super::Area {
         self.st.ai.monstats.as_ref().is_some_and(|table| table.ai(class).is_some())
     }
 
+    pub(crate) fn has_monstats_table(&self) -> bool {
+        self.st.ai.monstats.is_some()
+    }
+
+    pub(crate) fn super_unique_class_id(&self, index: usize) -> Option<i32> {
+        self.st.ai.super_uniques.get(index).copied()
+    }
+
     /// Levels.txt MonSpcWalk of a level.
     pub(crate) fn set_mon_spc_walk(&mut self, level: i32, value: u8) {
         self.st.ai.spc_walk.insert(level, value);

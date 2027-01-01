@@ -110,7 +110,9 @@ pub(crate) mod skill_demons;
 #[path = "skill_pet.rs"]
 pub(crate) mod skill_pet;
 #[path = "skill_bind.rs"]
-mod skill_bind;
+pub(crate) mod skill_bind;
+#[path = "bound_demon.rs"]
+pub(crate) mod bound_demon;
 
 #[path = "skill_ass.rs"]
 pub(crate) mod skill_ass;

@@ -29,7 +29,10 @@ use crate::{
     },
     monster::live::{
         Area,
-        combat::merc_load::{MercSaveData, SKILL_IRON_GOLEM},
+        combat::{
+            bound_demon::BoundDemonSave,
+            merc_load::{MercSaveData, SKILL_IRON_GOLEM},
+        },
     },
 };
 
@@ -50,6 +53,7 @@ pub(crate) struct NativeItems {
     mercenary: bool,
     equipment: Vec<SavedItem>,
     golem: Option<SavedItem>,
+    pub(super) demon: Option<BoundDemonSave>,
 }
 
 pub(super) fn read_record(record: &Record, filler: bool, tables: &dyn SaveTables) -> io::Result<SavedItem> {
@@ -98,6 +102,10 @@ pub(crate) fn load(save: &D2rSave, tables: &dyn SaveTables) -> io::Result<Native
         mercenary: save.has_mercenary(),
         equipment: equipment.map(list).transpose()?.unwrap_or_default(),
         golem: tail.and_then(|t| t.golem.item.as_ref()).map(|r| read_record(r, false, tables)).transpose()?,
+        demon: tail
+            .and_then(|t| t.demon.as_ref())
+            .and_then(|section| section.demon.as_ref())
+            .and_then(|demon| BoundDemonSave::from_d2s(demon, tables)),
     })
 }
 
