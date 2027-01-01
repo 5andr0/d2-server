@@ -343,17 +343,20 @@ fn bound_demon_save_and_respawn_round_trip(combat: &CombatRules, superuniques: &
     assert_eq!(saved.mon_flags & montype::UNIQUE, montype::UNIQUE);
     assert_eq!(saved.stat(stat::HITPOINTS as u16), Some(partial_hp));
     assert_eq!(saved.stat(stat::MAXHP as u16), Some(max_hp));
-    assert_eq!(saved.stat(aura::MODIFIERLIST_LEVEL as u16), Some(16));
+    assert_eq!(saved.stat(aura::MODIFIERLIST_LEVEL as u16), None);
 
     let mut rejoined = fixture(combat);
+    rejoined.st.combat.set_player_skill(OWNER, BIND, 16);
     rejoined.set_super_uniques(superuniques);
     let restored = rejoined.respawn_bound_demon(0, &saved, 9001, (7, 8), (103, 100), 0).expect("standard demon respawned");
     assert_eq!(rejoined.st.units[restored as usize].class_id, 20);
     assert_eq!(rejoined.st.units[restored as usize].stat(stat::MAXHP), max_hp);
-    assert_eq!(rejoined.st.units[restored as usize].stat(stat::HITPOINTS), partial_hp);
+    assert_eq!(rejoined.st.units[restored as usize].stat(stat::HITPOINTS), max_hp);
     assert_eq!(rejoined.st.combat.monskill.name_seed.get(&restored).copied(), Some(0x4242));
     assert_eq!(rejoined.st.combat.warlock.minion_level(9001), Some(16));
-    assert_eq!(rejoined.bound_demon_save_data(0), Some(saved));
+    let mut healed = saved;
+    healed.stats.iter_mut().find(|r| r.0 == stat::HITPOINTS as u16).unwrap().2 = max_hp as u32;
+    assert_eq!(rejoined.bound_demon_save_data(0), Some(healed));
 
     // Consuming clears the saved bound demon cleanly.
     rejoined.with_ctx(|ctx| assert!(cast(ctx, 381, Some(restored))));
@@ -377,6 +380,7 @@ fn bound_demon_save_and_respawn_round_trip(combat: &CombatRules, superuniques: &
     let su_saved = su_area.bound_demon_save_data(0).expect("superunique bound demon captured");
     assert_eq!((su_saved.demon_type, su_saved.class_id), (DEMON_TYPE_SUPER_UNIQUE, 3));
     let mut su_rejoined = fixture(combat);
+    su_rejoined.st.combat.set_player_skill(OWNER, BIND, 20);
     su_rejoined.set_super_uniques(superuniques);
     let su_restored = su_rejoined.respawn_bound_demon(0, &su_saved, 9002, (9, 10), (103, 100), 0).expect("superunique respawned");
     assert_eq!(su_rejoined.st.combat.monskill.boss_no.get(&su_restored).copied(), Some(3));

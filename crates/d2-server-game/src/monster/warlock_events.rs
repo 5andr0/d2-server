@@ -45,6 +45,7 @@ impl Ctx<'_> {
 }
 
 impl WarlockEvents {
+    #[cfg(test)]
     pub(crate) fn minion_level(&self, guid: u32) -> Option<i32> {
         self.summons.get(&guid).map(|&(_, _, level)| level)
     }

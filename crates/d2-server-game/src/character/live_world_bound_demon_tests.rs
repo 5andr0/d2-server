@@ -190,7 +190,8 @@ fn bound_demon_persists_across_rejoin_and_clears_on_death_or_consume() {
             .area
             .respawn_bound_demon(0, &seed_demon, 5001, (3, 4), owner_pos, owner_room)
             .expect("initial bound demon spawned");
-        assert_eq!(world1.area.st.units[spawned as usize].stat(stat::HITPOINTS), 180 << 8);
+        assert_eq!(world1.area.st.units[spawned as usize].stat(stat::HITPOINTS), 300 << 8);
+        world1.area.st.units[spawned as usize].set(stat::HITPOINTS, 180 << 8);
         world1.depart(WARLOCK_PEER, LiveDeparture::Left);
         let saved_with_demon = write_native(adm1.save(), &orig1, &world1.save_state(WARLOCK_PEER), 0, tables).unwrap();
         let parsed = D2rSave::parse_native(&saved_with_demon, tables).unwrap();
@@ -201,7 +202,7 @@ fn bound_demon_persists_across_rejoin_and_clears_on_death_or_consume() {
         assert_eq!(&decoded.mon_umod[..5], &[5, 6, 27, 30, 0]);
         assert_eq!(decoded.stat(stat::HITPOINTS as u16), Some(180 << 8));
         assert_eq!(decoded.stat(stat::MAXHP as u16), Some(300 << 8));
-        assert_eq!(decoded.stat(351), Some(14));
+        assert_eq!(decoded.stat(351), None);
 
         // Game 2: rejoin with Warlock and an Observer peer, verify respawn + replication.
         {
@@ -220,12 +221,12 @@ fn bound_demon_persists_across_rejoin_and_clears_on_death_or_consume() {
             assert_eq!(demon.room, owner.room);
             assert!((demon.pos.0 - owner.pos.0).abs() <= 8 && (demon.pos.1 - owner.pos.1).abs() <= 8);
             assert_eq!(demon.stat(stat::MAXHP), 300 << 8);
-            assert_eq!(demon.stat(stat::HITPOINTS), 180 << 8);
+            assert_eq!(demon.stat(stat::HITPOINTS), 300 << 8);
             assert_eq!(demon.stat(stat::LEVEL), 19);
             assert_eq!(world2.area.st.combat.summon.mon_type.get(&demon.id).copied(), Some(montype::UNIQUE));
             assert_eq!(world2.area.st.combat.monskill.name_seed.get(&demon.id).copied(), Some(0xBEEF));
             assert_eq!(world2.area.st.combat.summon.umods.get(&demon.id).map(Vec::as_slice), Some(&[5u8, 6, 27, 30][..]));
-            assert_eq!(world2.area.bound_demon_save_data(1).and_then(|d| d.stat(351)), Some(14));
+            assert_eq!(world2.area.st.combat.warlock.minion_level(demon_guid), Some(14));
 
             // Verify both Warlock and Observer received 0x7A pet-add + 0xAC AssignNpc with umods.
             let demon_counts = CountsTables(world2.area.st.class_rules(demon.id).class.components.counts);
@@ -366,9 +367,12 @@ fn bound_demon_persists_across_rejoin_and_clears_on_death_or_consume() {
             });
             let bad_bytes = bad_save.encode_native(tables).unwrap();
             let mut bad_world = h.world_for(&bad_bytes, "Warlock", 3);
-            let _ = h.admit_into(&mut bad_world, WARLOCK_PEER, 1, &bad_bytes, "Warlock", 3);
+            let (bad_adm, bad_original) = h.admit_into(&mut bad_world, WARLOCK_PEER, 1, &bad_bytes, "Warlock", 3);
             step_until_in_game(&mut bad_world, 0);
             assert!(bad_world.area.bound_demon_save_data(0).is_none());
+            let bytes = write_native(bad_adm.save(), &bad_original, &bad_world.save_state(WARLOCK_PEER), 0, tables).unwrap();
+            assert_eq!(D2rSave::parse_native(&bytes, tables).unwrap().items.tail.unwrap().demon,
+                       bad_save.items.tail.unwrap().demon);
         }
 
         // Temporary max-life buffs (e.g. Battle Orders) do not leak into base HP across consecutive rejoins.

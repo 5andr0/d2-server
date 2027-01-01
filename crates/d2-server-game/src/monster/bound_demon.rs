@@ -266,22 +266,12 @@ impl Area {
         let hp = scale_hp(unit.stat(stat::HITPOINTS), effective_max_hp, max_hp);
         let level = unit.stat(stat::LEVEL).max(1);
         let exp = unit.stat(stat::EXPERIENCE);
-        let bind_level = self
-            .st
-            .combat
-            .warlock
-            .minion_level(unit.guid)
-            .filter(|&lvl| lvl > 0)
-            .unwrap_or_else(|| skill_level(&self.st, &self.st.units[owner as usize], BIND));
-        let mut stats = vec![
+        let stats = vec![
             (stat::HITPOINTS as u16, 0, hp as u32),
             (stat::MAXHP as u16, 0, max_hp as u32),
             (stat::LEVEL as u16, 0, level as u32),
             (stat::EXPERIENCE as u16, 0, exp as u32),
         ];
-        if bind_level > 0 {
-            stats.push((aura::MODIFIERLIST_LEVEL as u16, 0, bind_level as u32));
-        }
         Some(BoundDemonSave {
             demon_type,
             class_id,
@@ -365,6 +355,18 @@ impl Ctx<'_> {
         at: (i32, i32),
         room: u32,
     ) -> Option<UnitId> {
+        // The owner supplies Bind Demon on every admission. A saved modifier
+        // level cannot grant the skill or override the character's current rank.
+        let bind_level = own_skill_level(self.st, self.u(owner), BIND).or_else(|| {
+            item_charges::charged_skills(self.st, owner)
+                .into_iter()
+                .filter(|node| node.skill == BIND)
+                .map(|node| node.effective_level(self.st))
+                .max()
+        })?;
+        if bind_level <= 0 {
+            return None;
+        }
         if !self.ensure_class(class_id) {
             eprintln!("live world: skipping saved bound demon with unloadable monster class {class_id}");
             return None;
@@ -428,14 +430,6 @@ impl Ctx<'_> {
         self.st.combat.summon.set_flag(unit, uflag::ISREVIVE | uflag::NOXP | uflag::NOTC, true);
         quest_hooks::set_alignment(self.st, unit, 1, true);
 
-        let bind_level = saved
-            .stat(aura::MODIFIERLIST_LEVEL as u16)
-            .filter(|&lvl| lvl > 0)
-            .or_else(|| {
-                let live = skill_level(self.st, self.u(owner), BIND);
-                (live > 0).then_some(live)
-            })
-            .unwrap_or(1);
         let limit = self.skill_calc_value(owner, row.petmax, BIND, bind_level).max(1);
         self.resummon_pet(owner, Some(unit), pet_type, limit);
         self.create_player_node(owner, unit);
@@ -484,14 +478,8 @@ impl Ctx<'_> {
             _ => {}
         }
         let effective_max_hp = self.u(unit).stat(stat::MAXHP).max(1);
-        let base_max_hp = saved_base_max
-            .or_else(|| self.u(unit).base_stats().get(&stat::MAXHP).copied().filter(|&v| v > 0))
-            .unwrap_or(effective_max_hp);
-        let hp = saved
-            .stat(stat::HITPOINTS as u16)
-            .filter(|&v| v > 0)
-            .map_or(effective_max_hp, |v| scale_hp(v, base_max_hp, effective_max_hp));
-        self.um(unit).set(stat::HITPOINTS, hp);
+        // Rejoining heals the pet after applying its base stats and active bonuses.
+        self.um(unit).set(stat::HITPOINTS, effective_max_hp);
 
         self.st.combat.summon.bound_origin.insert(unit, saved.origin);
         self.register_warlock_minion(unit, BIND, bind_level);
@@ -573,7 +561,7 @@ mod tests {
         assert_eq!(saved.stat(stat::HITPOINTS as u16), Some(150 << 8));
         assert_eq!(saved.stat(stat::MAXHP as u16), Some(400 << 8));
         assert_eq!(saved.stat(stat::LEVEL as u16), Some(37));
-        assert_eq!(saved.stat(aura::MODIFIERLIST_LEVEL as u16), Some(12));
+        assert_eq!(saved.stat(aura::MODIFIERLIST_LEVEL as u16), None);
 
         let tables = DemonTestTables;
         let encoded = saved.to_d2s(&tables).unwrap();
@@ -582,7 +570,14 @@ mod tests {
         let decoded = BoundDemonSave::from_d2s(&encoded, &tables).unwrap();
         assert_eq!(decoded, saved);
 
+        let mut saved = saved;
+        saved.stats.push((aura::MODIFIERLIST_LEVEL as u16, 0, 20));
         let mut fresh = bind_area();
+        fresh.st.combat.skill_levels.remove(&0);
+        let before = fresh.st.units.len();
+        assert!(fresh.respawn_bound_demon(0, &saved, 777, (11, 22), (102, 100), 0).is_none());
+        assert_eq!(fresh.st.units.len(), before);
+        fresh.st.combat.set_player_skill(0, BIND, 12);
         let before_direct = fresh.st.combat.direct.len();
         let restored = fresh
             .respawn_bound_demon(0, &saved, 777, (11, 22), (102, 100), 0)
@@ -591,7 +586,7 @@ mod tests {
         assert_eq!(u.guid, 777);
         assert_eq!(u.class_id, class_id);
         assert_eq!(u.stat(stat::MAXHP), 400 << 8);
-        assert_eq!(u.stat(stat::HITPOINTS), 150 << 8);
+        assert_eq!(u.stat(stat::HITPOINTS), 400 << 8);
         assert_eq!(u.stat(stat::LEVEL), 37);
         assert_eq!(u.stat(stat::EXPERIENCE), 9876);
         assert_eq!(fresh.st.combat.summon.mon_type.get(&restored).copied(), Some(montype::UNIQUE | montype::CHAMPION));
@@ -735,10 +730,10 @@ mod tests {
             let u = &rejoined.st.units[restored as usize];
             assert_eq!(u.base_stats().get(&stat::MAXHP).copied(), Some(base_max), "cycle {cycle}");
             assert_eq!(u.stat(stat::MAXHP), aura_eff_max, "cycle {cycle}");
-            assert_eq!(u.stat(stat::HITPOINTS), aura_eff_max / 2, "cycle {cycle}");
+            assert_eq!(u.stat(stat::HITPOINTS), aura_eff_max, "cycle {cycle}");
             current_save = rejoined.bound_demon_save_data(0).expect("re-saved");
             assert_eq!(current_save.stat(stat::MAXHP as u16), Some(base_max), "cycle {cycle}");
-            assert_eq!(current_save.stat(stat::HITPOINTS as u16), Some(base_max / 2), "cycle {cycle}");
+            assert_eq!(current_save.stat(stat::HITPOINTS as u16), Some(base_max), "cycle {cycle}");
         }
     }
 

@@ -187,6 +187,11 @@ fn patch_demon(save: &mut D2rSave, original: &LiveSave, live: &LiveSave, tables:
             });
         }
         None => {
+            // An unrecognized imported pet was never part of the live roster.
+            // Only a transition from a restored pet to an empty roster clears it.
+            if original.bound_demon == Some(None) {
+                return Ok(());
+            }
             if tail.demon.as_ref().is_none_or(|section| section.present != 0 || section.demon.is_some()) {
                 tail.demon = Some(DemonSection { section_version: 1, present: 0, padding: 0, demon: None });
             }

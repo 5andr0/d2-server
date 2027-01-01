@@ -10,11 +10,6 @@
 //! * commands: `host`, `stop-host`, `status` and `shutdown`. A command's optional `id` string
 //!   comes back in the events it causes; the events of a hosted game carry the id of its
 //!   `host` command. Unknown fields are ignored. Commands sent before `ready` wait for it.
-//! * with `--debug-commands`, also the `debug` command and its `debug` event: an operation
-//!   (`spawn-monster`, `spawn-item`, `warp`, `player`, `monster`, see `debug_commands`) for a
-//!   player of the hosted game, run in the game's next frame after the clients' input. It fails
-//!   with `idle` when no game is hosted and with `debug` when the player has not joined or the
-//!   game cannot run it. Without the switch `debug` is an unknown cmd.
 //!
 //! The end of the input, `shutdown`, an interrupt and an event output that can no longer be
 //! written all end the host the same way: a running game ends (every player gets 0xB0, the
@@ -34,14 +29,12 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    character::live_world::DebugCommand,
     data_source::DataRoot,
-    debug_commands,
     host::StopHandle,
     multi_peer::MAX_REALM_SEATS,
     realm::LiveGameSettings,
     tcpip::{
-        DebugRun, GameReport, HostedGame, LeaveCause, Loading, PlayerReport, Preloaded, PreparedWorld,
+        GameReport, HostedGame, LeaveCause, Loading, PlayerReport, Preloaded, PreparedWorld,
         SaveReason, Session, SessionEnd, SessionEvents, prebuilt_settings, serve_session_with_world,
     },
 };
@@ -77,8 +70,6 @@ pub struct Control {
     pub data_root: DataRoot,
     /// The short revision the `ready` event reports.
     pub server: String,
-    /// Whether the `debug` command is accepted (`--debug-commands`).
-    pub debug_commands: bool,
 }
 
 type Id = Option<String>;
@@ -135,12 +126,6 @@ enum Event {
         id: Id,
         code: &'static str,
         message: String,
-    },
-    Debug {
-        id: Id,
-        ok: bool,
-        #[serde(flatten)]
-        fields: Map<String, Value>,
     },
     Bye,
 }
@@ -272,15 +257,6 @@ struct Hosting {
     stop: StopHandle,
     addr: Option<SocketAddr>,
     players: Vec<StatusPlayer>,
-    /// The debug commands for the game's next frame.
-    debug: mpsc::Sender<DebugJob>,
-}
-
-/// A `debug` command on its way to the game.
-struct DebugJob {
-    id: Id,
-    name: String,
-    command: DebugCommand,
 }
 
 #[derive(Clone, Default)]
@@ -297,8 +273,6 @@ struct Job {
     listener: TcpListener,
     session: Session,
     stop: StopHandle,
-    debug: mpsc::Receiver<DebugJob>,
-    debug_commands: bool,
 }
 
 /// Run the control host until its end. Returns the process status.
@@ -505,12 +479,10 @@ fn handle(
                 }
             };
             let stop = StopHandle::default();
-            let (debug, debug_inbox) = mpsc::channel();
             *hosting = Some(Hosting {
                 stop: stop.clone(),
                 addr: None,
                 players: Vec::new(),
-                debug,
             });
             drop(hosting);
             let job = Job {
@@ -518,8 +490,6 @@ fn handle(
                 listener,
                 session,
                 stop,
-                debug: debug_inbox,
-                debug_commands: control.debug_commands,
             };
             if jobs.send(job).is_err() {
                 shared.lock().take();
@@ -546,39 +516,6 @@ fn handle(
                     players: Vec::new(),
                 },
             });
-        }
-        Some("debug") if control.debug_commands => {
-            let (name, command) = match debug_commands::parse(&command) {
-                Ok(parsed) => parsed,
-                Err(message) => {
-                    events.emit(failure(id, "bad-command", message));
-                    return false;
-                }
-            };
-            let hosting = shared.lock();
-            let Some(hosting) = hosting.as_ref() else {
-                events.emit(failure(id, "idle", "no game is hosted"));
-                return false;
-            };
-            // The game runs frames only while a client is connected: a command for a player
-            // who has not joined is answered here.
-            if !hosting
-                .players
-                .iter()
-                .any(|player| player.name.eq_ignore_ascii_case(&name))
-            {
-                let message = format!("no player {name} in the game");
-                events.emit(failure(id, "debug", message));
-                return false;
-            }
-            let job = DebugJob {
-                id: id.clone(),
-                name,
-                command,
-            };
-            if hosting.debug.send(job).is_err() {
-                events.emit(failure(id, "idle", "no game is hosted"));
-            }
         }
         Some("shutdown") => return true,
         Some(other) => events.emit(failure(id, "bad-command", format!("unknown cmd {other:?}"))),
@@ -841,16 +778,12 @@ fn host_game(
         listener,
         session,
         stop,
-        debug,
-        debug_commands,
     } = job;
     let reporter = Reporter {
         id: id.clone(),
         native,
         events,
         shared,
-        debug: Mutex::new(debug),
-        debug_commands,
     };
     let ready = |listener: &TcpListener| {
         let addr = listener.local_addr()?;
@@ -898,10 +831,6 @@ fn host_game(
     // The game is gone before its end is told, so a `host` read after `host-ended` is accepted.
     let mut hosting = shared.lock();
     hosting.take();
-    // No command reaches the game once it is gone; those it did not run still get their answer.
-    for job in reporter.take_debug() {
-        events.emit(failure(job.id, "debug", "the game ended before the command ran"));
-    }
     events.emit(Event::HostEnded { id, reason });
 }
 
@@ -911,15 +840,6 @@ struct Reporter<'a> {
     native: bool,
     events: &'a Events,
     shared: &'a Shared,
-    debug: Mutex<mpsc::Receiver<DebugJob>>,
-    debug_commands: bool,
-}
-
-impl Reporter<'_> {
-    fn take_debug(&self) -> Vec<DebugJob> {
-        let inbox = self.debug.lock().unwrap_or_else(PoisonError::into_inner);
-        inbox.try_iter().collect()
-    }
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -992,23 +912,6 @@ impl SessionEvents for Reporter<'_> {
                 SaveReason::End => "end",
             },
         });
-    }
-
-    fn debug_commands(&self, run: &mut DebugRun<'_>) {
-        for job in self.take_debug() {
-            self.events.emit(match run(&job.name, &job.command) {
-                Ok(reply) => Event::Debug {
-                    id: job.id,
-                    ok: true,
-                    fields: debug_commands::fields(reply),
-                },
-                Err(message) => failure(job.id, "debug", message),
-            });
-        }
-    }
-
-    fn dev_chat_commands(&self) -> bool {
-        self.debug_commands
     }
 }
 
@@ -1167,8 +1070,6 @@ mod tests {
             native: true,
             events: &events,
             shared: &shared,
-            debug: Mutex::new(mpsc::channel().1),
-            debug_commands: false,
         };
         for (class_id, expected) in [(6, "assassin"), (7, "warlock"), (8, "unknown")] {
             reporter.player_joined(&PlayerReport { seat: 0, name: b"Hero".to_vec(), class_id });
@@ -1193,19 +1094,5 @@ mod tests {
             r#"{"event":"player","kind":"left","id":null,"seat":1,"name":"a","cause":"left"}"#
         );
         assert_eq!(serde_json::to_string(&Event::Bye).unwrap(), r#"{"event":"bye"}"#);
-        let fields = serde_json::json!({"guid": 5, "code": "hp1"});
-        let Value::Object(fields) = fields else {
-            unreachable!()
-        };
-        let line = serde_json::to_string(&Event::Debug {
-            id: Some("d1".into()),
-            ok: true,
-            fields,
-        })
-        .unwrap();
-        assert_eq!(
-            line,
-            r#"{"event":"debug","id":"d1","ok":true,"code":"hp1","guid":5}"#
-        );
     }
 }
