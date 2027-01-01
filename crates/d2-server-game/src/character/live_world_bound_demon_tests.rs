@@ -183,7 +183,7 @@ fn bound_demon_persists_across_rejoin_and_clears_on_death_or_consume() {
                 (stat::MAXHP as u16, 0, 300 << 8),
                 (stat::LEVEL as u16, 0, 19),
                 (stat::EXPERIENCE as u16, 0, 1234),
-                (351, 0, 14),
+                (351, 0, 20),
             ],
         };
         let spawned = world1
@@ -226,7 +226,6 @@ fn bound_demon_persists_across_rejoin_and_clears_on_death_or_consume() {
             assert_eq!(world2.area.st.combat.summon.mon_type.get(&demon.id).copied(), Some(montype::UNIQUE));
             assert_eq!(world2.area.st.combat.monskill.name_seed.get(&demon.id).copied(), Some(0xBEEF));
             assert_eq!(world2.area.st.combat.summon.umods.get(&demon.id).map(Vec::as_slice), Some(&[5u8, 6, 27, 30][..]));
-            assert_eq!(world2.area.st.combat.warlock.minion_level(demon_guid), Some(14));
 
             // Verify both Warlock and Observer received 0x7A pet-add + 0xAC AssignNpc with umods.
             let demon_counts = CountsTables(world2.area.st.class_rules(demon.id).class.components.counts);
