@@ -1397,9 +1397,18 @@ impl Ctx<'_> {
         }
     }
 
+    /// State 97 is Skeleton Mastery only when a passive without handlers or stats grants it.
+    pub(super) fn grants_skeleton_mastery(&self) -> bool {
+        self.combat_rules().map(|r| &r.skills).filter(|s| !s.is_empty()).is_none_or(|skills| {
+            skills.iter().any(|row| {
+                row.passivestate == STATE_SKEL_MASTERY as i32 && row.srvstfunc == 0 && row.srvdofunc == 0 && row.passivestat[0] < 0
+            })
+        })
+    }
+
     /// The `skel_mastery` state list's `modifierlist_level` (1 without the state).
     fn skeleton_mastery_level(&self, unit: UnitId) -> i32 {
-        if !self.u(unit).state(STATE_SKEL_MASTERY) {
+        if !self.u(unit).state(STATE_SKEL_MASTERY) || !self.grants_skeleton_mastery() {
             return 1;
         }
         self.u(unit).states.by_state(STATE_SKEL_MASTERY).map_or(1, |i| self.u(unit).states.lists[i].base(skill_sor::STAT_MODIFIER_LEVEL))
@@ -1495,12 +1504,17 @@ impl Ctx<'_> {
         let stat_count = self.summon_rules().map_or(0, |r| r.stat_events.len() as i32);
         let extra = self.summon_rules().filter(|_| self.st.rules.native_d2r)
             .and_then(|r| r.native_passives.get(skill_id as usize)).copied();
+        // D2R rules take only selected bonuses from the slots past the main record.
+        let direct = if self.st.rules.native_d2r { MAIN_PASSIVE_SLOTS } else { PASSIVE_SLOTS };
+        let demon = matches!(skill_id, skill_demons::GOATMAN | skill_demons::TAINTED | skill_demons::DEFILER | skill_bind::BIND);
         let bonuses = extra.into_iter().flatten().filter(|&(id, _)| {
-            // Native summons specify individual sunder, mastery and pierce formulas.
-            matches!(id, 187 | 189..=193 | 329..=336)
-                && !(skill_id == skill_bind::BIND && row.passivestat.contains(&id))
+            // Demons take physical resistance, added damage and crushing blow.
+            demon && matches!(id, 36 | 111 | 136)
+                // Native summons specify individual sunder, mastery and pierce formulas.
+                || matches!(id, 187 | 189..=193 | 329..=336)
+                    && !(skill_id == skill_bind::BIND && row.passivestat[..direct].contains(&id))
         });
-        for (id, calc) in row.passivestat.into_iter().zip(row.passivecalc).chain(bonuses) {
+        for (id, calc) in row.passivestat.into_iter().zip(row.passivecalc).take(direct).chain(bonuses) {
             if id < 0 || id >= stat_count {
                 continue;
             }

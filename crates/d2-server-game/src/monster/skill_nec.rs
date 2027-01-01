@@ -22,7 +22,6 @@ const STATE_CORPSE_NODRAW: u32 = 104;
 const STATE_ALIGNMENT: u32 = 105;
 const UNITSTAT_ALIGNMENT: u32 = 172;
 const STATE_CORPSE_NOSELECT: u32 = 118;
-const STATE_ATTACHED: u32 = 143;
 const STAT_UNSENTPARAM1: u32 = 84;
 const STAT_VELOCITYPERCENT: u32 = 67;
 const STAT_ITEM_SLOW: u32 = 150;
@@ -185,7 +184,7 @@ impl Ctx<'_> {
         if u.kind != UNIT_MONSTER {
             return false;
         }
-        if self.st.class_rules(unit).class.base_id == 0x1EC && u.state(STATE_ATTACHED) {
+        if self.st.class_rules(unit).class.base_id == 0x1EC && crate::monster::states::vanilla::attached(self.skill_rows()).is_some_and(|state| u.state(state)) {
             return false;
         }
         if special > 0x13 || u.state(STATE_UNINTERRUPTABLE) || !self.class_can_switch_ai(unit) {
@@ -324,6 +323,7 @@ impl Ctx<'_> {
                 self.um(unit).states.lists[index].set_stat(a.stats[k] as u32, v, 0);
             }
         }
+        item_events::sync_state_item_events(self.st, unit, a.stats);
         if a.anim {
             self.update_anim_speed(unit);
         }
@@ -551,6 +551,7 @@ impl Ctx<'_> {
                 self.um(unit).states.lists[index].set_stat(a.stats[k] as u32, v, 0);
             }
         }
+        item_events::sync_state_item_events(self.st, unit, a.stats);
         if a.anim {
             self.update_anim_speed(unit);
         }
@@ -653,7 +654,6 @@ impl Ctx<'_> {
         self.apply_summon_buffs(caster, summon, skill_id, level, 0);
         if self.st.rules.native_d2r && matches!(skill_id, 373 | 376 | 377) {
             self.register_warlock_minion(summon, skill_id, level);
-            self.demon_passives(caster, summon, skill_id, level);
         }
         self.apply_summon_resist_passive(caster, summon);
         self.send_pet_ally_info(caster, summon);
@@ -1061,9 +1061,16 @@ impl Ctx<'_> {
     }
 
     /// Golems and Bone Wall report placement failure before release costs are applied.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn nec_do_func(&mut self, player: UnitId, skill_id: i32, level: i32) -> bool {
+        let func = self.skill_row(skill_id).srvdofunc;
+        self.nec_do_with_func(player, skill_id, level, func)
+    }
+
+    /// Dispatch a specific Necromancer effect function (used by `dispatch_srvdofunc` and charge releases).
+    pub(super) fn nec_do_with_func(&mut self, player: UnitId, skill_id: i32, level: i32, func: i32) -> bool {
         let row = self.skill_row(skill_id);
-        match row.srvdofunc {
+        match func {
             30 => {
                 self.cast_curse_aoe(player, skill_id, level, &row);
             }
@@ -1301,6 +1308,7 @@ impl Ctx<'_> {
             }
             // Treat the remaining armor as the new stat value.
             self.um(unit).states.lists[index].set_stat(stat_id, left, 0);
+            item_events::sync_state_item_events(self.st, unit, [row.aurastat[0]]);
         }
         if left != 0 {
             let value = apply_percent(left, 100, delta);

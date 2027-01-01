@@ -7,6 +7,7 @@ use crate::seed::Seed;
 
 /// Argument counts for min, max, rand, skill, miss, stat and sklvl.
 pub(crate) const CALC_METHOD_ARGS: [u8; 7] = [2, 2, 2, 2, 2, 2, 3];
+const STAT_PART_BASE: i32 = 1;
 
 /// The `tohit` parameter reads attack rate.
 const STAT_TOHIT: i32 = 19;
@@ -146,6 +147,10 @@ pub(crate) fn evaluate(code: &[u8], host: &mut impl CalcHost) -> i32 {
 /// The unit side of the skill callbacks.
 pub(crate) trait SkillUnit {
     fn stat(&self, id: u32) -> i32;
+    /// The unit's own value without item or state bonuses (`stat('x'.base)`).
+    fn base_stat(&self, id: u32) -> i32 {
+        self.stat(id)
+    }
     /// Base rank, including zero for an equipment grant. Absent skills return None.
     fn base_level(&self, skill: i32) -> Option<i32>;
     /// Skill level with item bonuses, zero if absent.
@@ -224,6 +229,8 @@ impl<U: SkillUnit + ?Sized> CalcHost for Frame<'_, '_, U> {
                     0
                 } else if a == STAT_TOHIT {
                     self.calc.unit.attack_rate()
+                } else if b == STAT_PART_BASE {
+                    self.calc.unit.base_stat(a as u32)
                 } else {
                     self.calc.unit.stat(a as u32)
                 }
@@ -319,7 +326,7 @@ impl<'a, U: SkillUnit + ?Sized> SkillCalc<'a, U> {
                     1 => (0x157, 0x15A),
                     _ => (0x158, 0x15B),
                 };
-                for i in 0..5 {
+                for i in 0..row.passivestat.len() {
                     if row.passivestat[i] == min_stat || row.passivestat[i] == max_stat {
                         return self.calc(row.passivecalc[i], skill, level);
                     }
@@ -546,4 +553,47 @@ impl<'a, U: SkillUnit + ?Sized> SkillCalc<'a, U> {
 /// Scale mana cost by levels above one before applying the mana shift.
 pub(crate) fn mana_cost(row: &SkillRow, level: i32) -> i32 {
     (i32::from(row.lvlmana) * (level - 1) + i32::from(row.mana)) << (row.manashift & 31)
+}
+
+#[cfg(test)]
+mod stat_part_tests {
+    use super::*;
+
+    struct PartUnit(crate::seed::Seed);
+
+    impl SkillUnit for PartUnit {
+        fn stat(&self, id: u32) -> i32 {
+            if id == 0 { 130 } else { 0 }
+        }
+        fn base_stat(&self, id: u32) -> i32 {
+            if id == 0 { 100 } else { 0 }
+        }
+        fn base_level(&self, _skill: i32) -> Option<i32> {
+            Some(1)
+        }
+        fn total_level(&self, _skill: i32) -> i32 {
+            1
+        }
+        fn seed(&mut self) -> &mut Seed {
+            &mut self.0
+        }
+        fn attack_rate(&self) -> i32 {
+            5
+        }
+        fn is_player(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn stat_part_selectors_read_base_only_for_selector_one() {
+        let rows = [SkillRow { native: true, ..Default::default() }];
+        for (label, mode, value) in [("accr", 0u8, 130), ("base", 1, 100), ("mod", 2, 130)] {
+            let code = [7, 0, 7, mode, 1, 5, 0];
+            let mut unit = PartUnit(Seed::from_words(1, 2));
+            assert_eq!(SkillCalc::new(&rows, &code, &mut unit).calc(0, 0, 1), value, "{label}");
+            let attack = [7, STAT_TOHIT as u8, 7, mode, 1, 5, 0];
+            assert_eq!(SkillCalc::new(&rows, &attack, &mut unit).calc(0, 0, 1), 5, "{label}");
+        }
+    }
 }

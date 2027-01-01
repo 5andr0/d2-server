@@ -56,6 +56,7 @@ pub(super) fn think<H: AiHost>(name: &str) -> Option<Think<H>> {
 
 const STATE_INFERNO: u32 = 12;
 const STATE_FENRIS_RAGE: u32 = 138;
+const SRV_DO_FENRIS_RAGE: i32 = 137;
 const SKILL_INFERNO: i32 = 41;
 const UNITSTAT_LEVEL: i32 = 12;
 /// The rogue scout (casts its first MonStats skill when ownerless or out of rows).
@@ -898,7 +899,7 @@ fn fenris<H: AiHost>(h: &mut H, m: &mut AiMonster, _p: &AiParam) {
     if pet_priority(h, m, near, owner, melee, true, 6) != 0 {
         return;
     }
-    let rage = h.unit_state(m.id, STATE_FENRIS_RAGE);
+    let rage = h.state_granted_by(SRV_DO_FENRIS_RAGE, STATE_FENRIS_RAGE) && h.unit_state(m.id, STATE_FENRIS_RAGE);
     let skip_corpse = m.stats.skills[0] < 0
         || rage
         || (modulo(m, 100) >= m.stats.aip(2, d) && near.is_some() && m.ai.arg0 == 0);

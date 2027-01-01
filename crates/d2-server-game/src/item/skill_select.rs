@@ -551,14 +551,17 @@ fn apply_selection_in_game(st: &mut State, client: usize, game: Option<&crate::e
     if clear_regen {
         unit.states.set(rules, STATE_NOMANAREGEN, false);
     }
+    let mut detached = Vec::new();
     for state in auras {
         let state = state as i32 as u32;
         if let Some(index) = unit.states.by_state(state) {
             // Expiration clears the state when its list is removed.
-            unit.states.lists.remove(index);
+            detached.push(unit.states.lists.remove(index));
         }
         unit.states.set(rules, state, false);
     }
+    let ids = detached.iter().flat_map(|list| list.stat_ids());
+    crate::monster::live::combat::item_events::sync_state_item_events(st, id, ids);
     hands
 }
 
@@ -612,6 +615,36 @@ mod tests {
             (key(stat::ITEM_SINGLESKILL, 39), 1),
         ]);
         assert_eq!(loaded_grant_updates(&rules, 1, &[(39, 1)], &graph, root, &[]), [(8, 36, 3), (9, 6, 4)]);
+    }
+
+    #[test]
+    fn all_ten_default_skill_slots_are_granted_on_join() {
+        use crate::item::ground::{Loot, LootData};
+        use crate::item::tables::ItemTables;
+
+        const CLASS: i32 = 2;
+        let mut rules = vec![SkillRule { charclass: CLASS as i8, ..SkillRule::default() }; 60];
+        for skill in [42, 45, 49] {
+            rules[skill].charclass = -1;
+        }
+        let granted = |slots: [i16; 10]| {
+            let mut charstats = vec![0xFF; (CLASS as usize + 2) * CHARSTATS_STRIDE];
+            for (k, skill) in slots.iter().enumerate() {
+                let at = CLASS as usize * CHARSTATS_STRIDE + 0xAE + 2 * k;
+                charstats[at..at + 2].copy_from_slice(&skill.to_le_bytes());
+            }
+            let mut data = LootData::new(ItemTables::synthetic(vec![], vec![], vec![]));
+            data.charstats = charstats;
+            data.skill_rules = rules.clone();
+            let mut area = crate::monster::live_tests::kill_award_area();
+            area.st.loot = Some(Loot::new(std::sync::Arc::new(data), 1));
+            area.st.units[0].class_id = CLASS;
+            player_skills(&area.st, &area.st.units[0], &Inventory::default())
+        };
+        let level_one = |skills: &[i32]| std::iter::once(SKILL_ATTACK).chain(skills.iter().copied()).map(|s| (s, 1)).collect::<Vec<_>>();
+
+        assert_eq!(granted([40, 41, 42, 43, 44, 45, 46, 47, 48, 49]), level_one(&[40, 41, 42, 43, 44, 45, 46, 47, 48, 49]));
+        assert_eq!(granted([40, -1, 42, 60, 40, -1, 45, -2, -1, 49]), level_one(&[40, 42, 45, 49]));
     }
 
     #[test]

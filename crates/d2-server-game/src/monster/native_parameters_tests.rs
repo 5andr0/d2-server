@@ -101,7 +101,7 @@ fn native_parameters_dispatch_extended_pairs_calcs_and_live_stats() {
 fn native_parameters_masteries_and_passive_formulas_read_the_casting_unit() {
     let row = SkillRow {
         native: true, etype: 1, hit_shift: 8, min_dam: 4, max_dam: 10, dmg_sym_per_calc: -1,
-        passivestat: [166, 206, 203, -1, -1], passivecalc: [0, 3, 6, -1, -1],
+        passivestat: std::array::from_fn(|k| [166, 206, 203].get(k).copied().unwrap_or(-1)), passivecalc: std::array::from_fn(|k| [0, 3, 6].get(k).copied().unwrap_or(-1)),
         descmissile: [None, None, Some(0)], ..Default::default()
     };
     let mut rules = CombatRules {

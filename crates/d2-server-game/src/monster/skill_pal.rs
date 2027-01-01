@@ -192,7 +192,32 @@ impl Ctx<'_> {
     /// These attacks validate the selected unit when the mode starts. Charge
     /// and Zeal then keep their own target identities across movement or hits.
     pub(in crate::monster::live) fn classic_paladin_melee(&self, skill: i32) -> bool {
-        !self.st.rules.native_d2r && matches!(skill, 96 | 97 | 106 | 107 | 111 | 116)
+        if self.st.rules.native_d2r {
+            return false;
+        }
+        // Sacrifice, Smite, Zeal, Charge, Vengeance and Conversion by their start and do handlers.
+        let row = self.skill_row(skill);
+        row.range != 2 && matches!((row.srvstfunc, row.srvdofunc), (29, 64) | (0, 150) | (37, 13) | (31, 67) | (35, 2) | (32, 79))
+    }
+
+    /// The unit's active state list from a Holy Shield skill (start 36); state 101 without a skill table.
+    fn holy_shield_list(&self, unit: UnitId) -> Option<usize> {
+        let u = self.u(unit);
+        let Some(skills) = self.combat_rules().map(|r| &r.skills).filter(|s| !s.is_empty()) else {
+            return u.states.by_state(STATE_HOLYSHIELD).filter(|_| u.state(STATE_HOLYSHIELD));
+        };
+        u.states.lists.iter().position(|list| {
+            let source = if list.skill != 0 { list.skill as i32 } else { list.base(STAT_MODIFIER_SKILL) };
+            u.state(list.state) && usize::try_from(source).ok().and_then(|id| skills.get(id))
+                .is_some_and(|row| row.srvstfunc == 36 && row.aurastate == list.state as i32)
+        })
+    }
+
+    pub(super) fn has_holy_shield(&self, unit: UnitId) -> bool {
+        if self.combat_rules().is_none_or(|r| r.skills.is_empty()) {
+            return self.u(unit).state(STATE_HOLYSHIELD);
+        }
+        self.holy_shield_list(unit).is_some()
     }
 
     fn pal_release_target(&mut self, unit: UnitId) -> Option<UnitId> {
@@ -226,12 +251,8 @@ impl Ctx<'_> {
     /// Holy Shield adds its first calculation to armor percent when a shield is equipped and the
     /// state records a valid skill and level.
     pub(crate) fn holy_shield_defense_percent(&mut self, unit: UnitId) -> i32 {
-        let u = self.u(unit);
-        if !u.state(STATE_HOLYSHIELD) {
-            return 0;
-        }
-        let Some(index) = u.states.by_state(STATE_HOLYSHIELD) else { return 0 };
-        let list = &u.states.lists[index];
+        let Some(index) = self.holy_shield_list(unit) else { return 0 };
+        let list = &self.u(unit).states.lists[index];
         let (skill, level) = (list.base(STAT_MODIFIER_SKILL), list.base(STAT_MODIFIER_LEVEL));
         if skill <= 0 || level <= 0 {
             return 0;
@@ -520,9 +541,16 @@ impl Ctx<'_> {
     // ---- do functions ----
 
     /// Dispatch Paladin skill effects 64 through 67, 73, 79 through 82 and 150.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn pal_do(&mut self, player: UnitId, skill_id: i32, level: i32) -> bool {
+        let func = self.skill_row(skill_id).srvdofunc;
+        self.pal_do_func(player, skill_id, level, func)
+    }
+
+    /// Dispatch a specific Paladin effect function (used by `dispatch_srvdofunc` and charge releases).
+    pub(super) fn pal_do_func(&mut self, player: UnitId, skill_id: i32, level: i32, func: i32) -> bool {
         let row = self.skill_row(skill_id);
-        let ok = match row.srvdofunc {
+        let ok = match func {
             64 => self.sacrifice(player, skill_id, level, &row),
             65 => self.prayer(player, skill_id, level, &row),
             66 => self.offensive_aura(player, skill_id, level, &row, false),
@@ -536,7 +564,7 @@ impl Ctx<'_> {
             _ => false,
         };
         let frame = self.now();
-        self.pal_log(PalEvent::Skill { frame, unit: player, skill: skill_id, func: row.srvdofunc, ok });
+        self.pal_log(PalEvent::Skill { frame, unit: player, skill: skill_id, func, ok });
         ok
     }
 
@@ -571,9 +599,7 @@ impl Ctx<'_> {
         } else {
             let Some(shield) = self.pal_shield(player) else { return false };
             let (mut min, mut max) = (shield.profile.min_dam << 8, shield.profile.max_dam << 8);
-            if self.u(player).state(STATE_HOLYSHIELD)
-                && let Some(index) = self.u(player).states.by_state(STATE_HOLYSHIELD)
-            {
+            if let Some(index) = self.holy_shield_list(player) {
                 let list = &self.u(player).states.lists[index];
                 let (skill, lvl) = (list.skill as i32, list.skill_level);
                 // A shield rules out the two-handed weapon damage branch.
@@ -637,7 +663,7 @@ impl Ctx<'_> {
                 && row.passivestate <= 0
             {
                 let count = self.st.rules.states.stats.len() as i32;
-                for i in 0..5 {
+                for i in 0..row.passivestat.len() {
                     let stat = row.passivestat[i];
                     let value = self.pal_calc(unit, row.passivecalc[i], skill_id, level);
                     if value != 0 && stat > 0 && stat < count {
@@ -645,6 +671,7 @@ impl Ctx<'_> {
                         list.set_stat(stat as u32, value, 0);
                     }
                 }
+                item_events::sync_state_item_events(self.st, unit, row.passivestat);
             }
         }
         if !self.pal_valid_state(row.auratargetstate) {
@@ -1281,4 +1308,52 @@ pub(crate) fn conversion_scaled_life(hp: i32, max: i32, caster_level: i32, targe
     let floor = cur.max(1);
     let final_hp = if floor < scaled_max { cur.max(1) } else { scaled_max };
     (final_hp, scaled_max)
+}
+
+#[cfg(test)]
+mod class_gate_tests {
+    use crate::monster::live::combat::{CombatRules, SkillRow};
+    use crate::monster::live_tests::kill_award_area;
+
+    const STOCK: [(i32, i32, i32); 6] = [(96, 29, 64), (97, 0, 150), (106, 37, 13), (107, 31, 67), (111, 35, 2), (116, 32, 79)];
+
+    #[test]
+    fn holy_shield_comes_from_the_skill_table() {
+        use super::{STAT_MODIFIER_SKILL, STATE_HOLYSHIELD};
+        use crate::monster::states::{StatList, StateRules};
+        for (srvstfunc, shielded) in [(36, true), (30, false)] {
+            let mut area = kill_award_area();
+            let mut list = StatList::new(0, 0, 0, 10);
+            list.state = STATE_HOLYSHIELD;
+            list.set_stat(STAT_MODIFIER_SKILL, 1, 0);
+            let rules = StateRules { flags: vec![0; 256], ..Default::default() };
+            area.st.units[0].states.attach(list);
+            area.st.units[0].states.set(&rules, STATE_HOLYSHIELD, true);
+            let row = SkillRow { srvstfunc, aurastate: STATE_HOLYSHIELD as i32, ..Default::default() };
+            area.st.combat.rules = Some(CombatRules { skills: vec![SkillRow::default(), row].into(), ..Default::default() });
+            assert_eq!(area.with_ctx(|ctx| ctx.has_holy_shield(0)), shielded, "start function {srvstfunc}");
+        }
+    }
+
+    #[test]
+    fn stock_paladin_melee_ids_follow_native_d2r_flag() {
+        for (native_d2r, classic) in [(true, false), (false, true)] {
+            let mut area = kill_award_area();
+            area.st.rules.native_d2r = native_d2r;
+            let mut skills = vec![SkillRow::default(); 395];
+            for (id, srvstfunc, srvdofunc) in STOCK {
+                skills[id as usize] = SkillRow { range: 1, srvstfunc, srvdofunc, ..Default::default() };
+            }
+            // A reassigned ranged row keeping a stock handler pair must not enter the melee path.
+            skills[112] = SkillRow { range: 2, srvstfunc: 35, srvdofunc: 2, ..Default::default() };
+            area.st.combat.rules = Some(CombatRules { skills: skills.into(), ..Default::default() });
+            area.with_ctx(|ctx| {
+                for (skill, ..) in STOCK {
+                    assert_eq!(ctx.classic_paladin_melee(skill), classic, "skill {skill}");
+                }
+                // Rows without a stock strike handler pair never take the classic strike path.
+                assert!([0, 101, 112, 357, 394].iter().all(|&skill| !ctx.classic_paladin_melee(skill)));
+            });
+        }
+    }
 }

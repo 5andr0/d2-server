@@ -136,6 +136,56 @@ pub(crate) fn build_stat_costs(rows: &[Vec<u8>]) -> Vec<StatCost> {
     out
 }
 
+/// One `op` contribution of `source` to a unit stat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DerivedLink {
+    pub(crate) source: u32,
+    pub(crate) op: u8,
+    pub(crate) param: u8,
+    pub(crate) op_base: u16,
+    pub(crate) base_shift: u8,
+}
+
+/// The `op` formulas that state lists on a unit evaluate, keyed by target stat.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct StateOps {
+    targets: BTreeMap<u32, Vec<DerivedLink>>,
+}
+
+impl StateOps {
+    pub(crate) fn new(costs: &[StatCost]) -> Self {
+        let mut targets: BTreeMap<u32, Vec<DerivedLink>> = BTreeMap::new();
+        for (source, cost) in costs.iter().enumerate() {
+            // Time ops need an act clock, op 13 applies to item owners only.
+            if !matches!(cost.op, 1..=5 | 8 | 9 | 11) {
+                continue;
+            }
+            let base_shift = costs.get(usize::from(cost.op_base)).map_or(0, |c| c.val_shift);
+            let link = DerivedLink { source: source as u32, op: cost.op, param: cost.op_param, op_base: cost.op_base, base_shift };
+            for &target in cost.op_stat.iter().take_while(|&&t| usize::from(t) < costs.len()) {
+                targets.entry(u32::from(target)).or_default().push(link);
+            }
+        }
+        Self { targets }
+    }
+
+    pub(crate) fn links(&self, target: u32) -> &[DerivedLink] {
+        self.targets.get(&target).map_or(&[], Vec::as_slice)
+    }
+
+    /// Stats that receive a percentage of their direct total.
+    pub(crate) fn percent_targets(&self) -> impl Iterator<Item = u32> + '_ {
+        self.targets.iter().filter(|(_, links)| links.iter().any(|l| matches!(l.op, 1 | 11))).map(|(&target, _)| target)
+    }
+}
+
+/// Whether another stat's formula reads `stat` as its `op_base`, so an item graph needs its value.
+pub(crate) fn is_formula_base(costs: &[StatCost], stat: usize) -> bool {
+    costs.get(stat).is_some_and(|cost| {
+        cost.dependents.iter().take_while(|&&d| usize::from(d) < costs.len()).any(|&d| matches!(costs[usize::from(d)].op, 2..=5))
+    })
+}
+
 /// Unit identified as a list owner or attachment target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UnitRef {
@@ -181,6 +231,15 @@ pub(crate) struct Env {
     pub(crate) charstats: Vec<(u8, u8, u8)>,
     /// Act clock as `(period, base_time)`. Without an act, operations 6 and 7 add nothing.
     pub(crate) time: Option<(i32, i32)>,
+    /// State-list (flat + derived) contributions added to `op_base` lookups for ops 2–5 only,
+    /// without altering the unit's base stats for percentage ops or equipment bonuses.
+    pub(crate) state_base: BTreeMap<u32, i32>,
+}
+
+impl Env {
+    fn state_base_value(&self, op_base: u16) -> i32 {
+        self.state_base.get(&u32::from(op_base)).copied().unwrap_or(0)
+    }
 }
 
 /// The stat lists of one set of units.
@@ -390,6 +449,7 @@ impl Graph {
                             continue;
                         }
                         self.value_by_key(costs, list, u32::from(rel.op_base) << 16, false)
+                            .wrapping_add(self.env.state_base_value(rel.op_base))
                     } else {
                         let Some(att) = l.attached else { continue };
                         if !matches!(att.kind, unit_type::PLAYER | unit_type::MONSTER) || rel.op_base == 0xFFFF {
@@ -399,6 +459,7 @@ impl Graph {
                             continue;
                         }
                         self.current_stat(costs, att, u32::from(rel.op_base))
+                            .wrapping_add(self.env.state_base_value(rel.op_base))
                     };
                     let base_value = scaled(base_value, rel.op_base);
                     if base_value > 0 {
@@ -529,7 +590,9 @@ impl Graph {
                 2 | 3 => {
                     if matches!(l.owner_type, unit_type::PLAYER | unit_type::MONSTER)
                         && rel.op_base != 0xFFFF
-                        && self.value_by_key(costs, list, u32::from(rel.op_base) << 16, false) > 0
+                        && self.value_by_key(costs, list, u32::from(rel.op_base) << 16, false)
+                            .wrapping_add(self.env.state_base_value(rel.op_base))
+                            > 0
                     {
                         all_zero = false;
                     }
@@ -538,7 +601,9 @@ impl Graph {
                     if let Some(att) = l.attached
                         && matches!(att.kind, unit_type::PLAYER | unit_type::MONSTER)
                         && rel.op_base != 0xFFFF
-                        && self.current_stat(costs, att, u32::from(rel.op_base)) > 0
+                        && self.current_stat(costs, att, u32::from(rel.op_base))
+                            .wrapping_add(self.env.state_base_value(rel.op_base))
+                            > 0
                     {
                         all_zero = false;
                     }

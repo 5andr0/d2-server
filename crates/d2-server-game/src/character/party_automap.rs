@@ -299,7 +299,7 @@ fn equipped_life_percent(
         return None;
     }
     let player = UnitRef { kind: unit_type::PLAYER, guid, class_id: wearer.class_id };
-    let env = Env { charstats: charstats_env(&data.charstats), time: None };
+    let env = Env { charstats: charstats_env(&data.charstats), time: None, ..Env::default() };
     env.charstats.get(usize::try_from(wearer.class_id).ok()?)?;
     tables.stat_costs.get(stat::LEVEL as usize)?;
     let (graph, root) = player_graph(
@@ -652,7 +652,7 @@ mod tests {
         let mut row = combat::SkillRow {
             flags: 0x10,
             passivestate: 1,
-            passivestat: [stat::TOHIT as i32, -1, -1, -1, -1],
+            passivestat: std::array::from_fn(|k| [stat::TOHIT as i32].get(k).copied().unwrap_or(-1)),
             ..Default::default()
         };
         assert!(life_neutral_skill(&data, &row));

@@ -1,6 +1,7 @@
 //! Reduce incoming damage in 1/256 hit points using 32-bit arithmetic.
 
 use super::ai::UnitId;
+use super::live::combat::SkillRow;
 use super::damage::Damage;
 use super::hit::apply_percent;
 use super::states::{StateRules, UnitStates, flag};
@@ -26,6 +27,7 @@ pub(crate) mod stat {
 }
 
 pub(crate) const STATE_SANCTUARY: u32 = 47;
+const STAT_UNDEADDAMAGE_PERCENT: i32 = 122;
 pub(crate) const STATE_SHRINE_RESIST_FIRE: u32 = 131;
 pub(crate) const STATE_SHRINE_RESIST_POISON: u32 = 133;
 /// Event dispatched before reducing damage.
@@ -145,6 +147,16 @@ const ROWS: [Row; 12] = [
     row(Field::Stam, -1, -1, -1, -1, -1, 0, true, true),
 ];
 
+/// The `aurastate` of the offensive aura (do 66) with undead damage; state 47 without a skill table.
+pub(crate) fn sanctuary_state_from_skills(skills: &[SkillRow]) -> Option<u32> {
+    if skills.is_empty() {
+        return Some(STATE_SANCTUARY);
+    }
+    skills.iter()
+        .find(|row| row.srvdofunc == 66 && row.aurastate > 0 && row.passivestat.contains(&STAT_UNDEADDAMAGE_PERCENT))
+        .map(|row| row.aurastate as u32)
+}
+
 pub(crate) trait DefenseHost {
     /// Object counterattacks have no offensive stat lists.
     fn native_states(&self, _unit: UnitId) -> Option<(&StateRules, &UnitStates)> {
@@ -155,6 +167,10 @@ pub(crate) trait DefenseHost {
     /// Unchecked stat value at layer zero.
     fn stat_unchecked(&self, unit: UnitId, stat: u32) -> i32;
     fn unit_state(&self, unit: UnitId, state: u32) -> bool;
+    /// The state of the Sanctuary aura, if the skill table has one.
+    fn sanctuary_state(&self) -> Option<u32> {
+        Some(STATE_SANCTUARY)
+    }
     /// Whether the monster is a non-hireling.
     fn is_plain_monster(&self, unit: UnitId) -> bool;
     /// Whether the unit is a monster, including hirelings.
@@ -313,7 +329,7 @@ pub(crate) fn calculate_resistance(
         capped = if total.max(-100) < limit { total.max(-100) } else { limit };
     }
     if resist == Some(stat::DAMAGERESIST)
-        && host.unit_state(attacker, STATE_SANCTUARY)
+        && host.sanctuary_state().is_some_and(|state| host.unit_state(attacker, state))
         && host.is_undead(defender)
     {
         return 0;

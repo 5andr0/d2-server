@@ -126,6 +126,15 @@ impl ScriptedHost {
 }
 
 impl AiHost for ScriptedHost {
+    fn state_granted_by(&self, _srvdofunc: i32, _state: u32) -> bool {
+        true
+    }
+    fn state_unclaimed(&self, _state: u32) -> bool {
+        true
+    }
+    fn attached_state(&self) -> Option<u32> {
+        Some(crate::monster::states::vanilla::ATTACHED)
+    }
     fn frame(&self) -> u32 {
         self.v.frame
     }

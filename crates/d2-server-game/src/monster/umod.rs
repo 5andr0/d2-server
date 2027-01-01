@@ -1050,6 +1050,7 @@ impl Ctx<'_> {
                 list.set_stat(id as u32, base.wrapping_add(value), 0);
             }
         }
+        super::item_events::sync_state_item_events(self.st, target, row.aurastat);
     }
 
     /// Suppress bursts within ten frames of the last one and clear the burst bit. Otherwise store

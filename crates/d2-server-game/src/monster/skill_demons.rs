@@ -11,8 +11,8 @@ mod blood_oath;
 
 pub(super) const GOATMAN: i32 = 373;
 const DEATH_MARK: i32 = 375;
-const TAINTED: i32 = 376;
-const DEFILER: i32 = 377;
+pub(super) const TAINTED: i32 = 376;
+pub(super) const DEFILER: i32 = 377;
 const BLOOD_OATH: i32 = 378;
 const ENGORGE: i32 = 379;
 const BLOOD_BOIL: i32 = 380;
@@ -177,21 +177,6 @@ impl Ctx<'_> {
         applied
     }
 
-    /// The common summon path has applied slots 1 through 5. Pierce is inherited separately.
-    pub(super) fn demon_passives(&mut self, caster: UnitId, pet: UnitId, skill: i32, level: i32) {
-        let Some(slots) = self.summon_rules().and_then(|r| r.native_passives.get(skill as usize)).copied() else { return };
-        for (id, calc) in slots {
-            // Physical resistance, added damage and crushing blow.
-            if !matches!(id, 36 | 111 | 136) {
-                continue;
-            }
-            let bonus = self.skill_calc_value(caster, calc, skill, level);
-            let base = self.u(pet).base_stats().get(&(id as u32)).copied().unwrap_or(0);
-            self.um(pet).set(id as u32, base.wrapping_add(bonus));
-            self.stat_item_events(pet, id);
-        }
-    }
-
     fn demon_buff(&mut self, caster: UnitId, target: UnitId, skill: i32, level: i32, row: &SkillRow) -> Option<usize> {
         let state = if skill == DEATH_MARK { row.auratargetstate } else { row.aurastate };
         let duration_frames = self.skill_calc_value(caster, row.auralencalc, skill, level);
@@ -210,6 +195,7 @@ impl Ctx<'_> {
             let value = self.skill_calc_value(caster, calc, skill, level);
             self.um(target).states.lists[index].set_stat(id as u32, value, 0);
         }
+        item_events::sync_state_item_events(self.st, target, row.aurastat);
         self.toggle_gfx(target, state as u32);
         self.update_anim_speed(target);
         Some(index)
@@ -310,7 +296,7 @@ impl Ctx<'_> {
         applied
     }
 
-    fn consume_demon(&mut self, caster: UnitId, pet: UnitId, level: i32, row: &SkillRow) -> bool {
+    pub(super) fn consume_demon(&mut self, caster: UnitId, pet: UnitId, level: i32, row: &SkillRow) -> bool {
         let species = if self.check_monster_type(pet, summon::montype::SUPERUNIQUE) {
             self.st.combat.monskill.boss_no.get(&pet).copied().map(Species::Superunique)
         } else {
@@ -341,7 +327,6 @@ impl Ctx<'_> {
     }
 
     pub(in crate::monster::live) fn consume_expired(&mut self, caster: UnitId) {
-        item_events::sync_player_item_events(self.st, caster);
         let max = self.u(caster).stat(stat::MAXHP);
         if self.u(caster).stat(stat::HITPOINTS) > max {
             self.um(caster).set(stat::HITPOINTS, max);

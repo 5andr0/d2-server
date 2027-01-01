@@ -61,6 +61,7 @@ pub(super) fn think<H: AiHost>(name: &str) -> Option<Think<H>> {
 
 const STATE_INFERNO: i32 = 12;
 const STATE_FINGERMAGECURSE: i32 = 84;
+const SRV_DO_FINGER_MAGE: i32 = 101;
 const STATE_UBERMINION: i32 = 184;
 /// Kick mode checked on a swallowed unit or owner.
 const MODE_KICK: u32 = 12;
@@ -443,7 +444,8 @@ fn finger_mage<H: AiHost>(h: &mut H, m: &mut AiMonster, p: &AiParam) {
             cast_slot(h, m, 0, target);
             return;
         }
-        let cursed = h.call(B::UnitGetUnitState, &[super::ai_move::arg(target), STATE_FINGERMAGECURSE]) != 0;
+        let cursed = h.state_granted_by(SRV_DO_FINGER_MAGE, STATE_FINGERMAGECURSE as u32)
+            && h.call(B::UnitGetUnitState, &[super::ai_move::arg(target), STATE_FINGERMAGECURSE]) != 0;
         if cursed {
             command_walk_to_unit(h, m, target, 0);
             return;
@@ -848,7 +850,9 @@ fn evil_hole<H: AiHost>(h: &mut H, m: &mut AiMonster, p: &AiParam) {
                     let flags = h.unit_flags(u) | UNITFLAG_NOXP | UNITFLAG_NOTC;
                     h.set_unit_flags(u, flags);
                     if m.class_id == 0x2C7 {
-                        h.call(B::SetState, &[u as i32, STATE_UBERMINION, 1]);
+                        if h.state_unclaimed(STATE_UBERMINION as u32) {
+                            h.call(B::SetState, &[u as i32, STATE_UBERMINION, 1]);
+                        }
                         h.call(B::SetOverlay, &[u as i32, 0xCA, 0]);
                     }
                 }

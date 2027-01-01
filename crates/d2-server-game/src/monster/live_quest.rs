@@ -1165,6 +1165,9 @@ impl Area {
             }
             changed |= cure(&mut self.st.units[pet as usize].states, false);
         }
+        if player_states {
+            super::combat::item_events::sync_player_item_events(&mut self.st, player);
+        }
         let client_state = &mut game.clients[client];
         for packet in &packets {
             client_state.queue_packet(packet);

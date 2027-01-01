@@ -29,8 +29,6 @@ const ELEMENT_POISON: i32 = 5;
 const ELEMENT_STUN: i32 = 9;
 const ELEMENT_BURNING: i32 = 11;
 const ELEMENT_FREEZE: i32 = 12;
-/// Blaze state ID.
-const STATE_BLAZE: u32 = 13;
 
 /// The do functions this module runs before the basic flight.
 pub(crate) const PORTED_DO: [i32; 6] = [3, 5, 6, 10, 15, 16];
@@ -415,7 +413,7 @@ impl Ctx<'_> {
     /// Hit 8 prevents a Blaze owner from hitting themselves while the state is active.
     fn block_self_hit_by_state(&mut self, flight: &Flight, target: Option<UnitId>) -> u32 {
         match target {
-            Some(t) if t == flight.owner && self.u(t).state(STATE_BLAZE) => 0,
+            Some(t) if t == flight.owner && self.has_blaze(t) => 0,
             _ => 2,
         }
     }

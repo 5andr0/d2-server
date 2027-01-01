@@ -292,8 +292,13 @@ impl Ctx<'_> {
         self.combat_rules()?.druid.active_form(self.u(unit)).cloned()
     }
 
-    /// Use the form's supported monster animation for the player mode or `fallback`.
+    /// Use the disguise class's or form's supported animation for the player mode, or `fallback`.
     pub(super) fn skill_mode_record(&mut self, unit: UnitId, player_mode: usize, fallback: AnimRecord) -> AnimRecord {
+        if let Some(class) = self.transform_player_class(unit) {
+            let wclass = self.st.combat.arms.get(&unit).map_or(0, |a| a.weapon_anim_class as usize);
+            let key = (class, player_mode, wclass);
+            return self.combat_rules().and_then(|r| r.monskill.player_forms.get(&key).cloned()).unwrap_or(fallback);
+        }
         let Some(form) = self.active_form(unit) else { return fallback };
         let Some((mode, record)) = form.modes.get(player_mode).cloned() else { return fallback };
         let frame = self.now();
@@ -450,10 +455,17 @@ impl Ctx<'_> {
     // ---- do functions ----
 
     /// Dispatch Druid effects 114 through 124, 145 and 146.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn druid_do(&mut self, player: UnitId, skill_id: i32, level: i32) -> bool {
+        let func = self.skill_row(skill_id).srvdofunc;
+        self.druid_do_func(player, skill_id, level, func)
+    }
+
+    /// Dispatch a specific Druid effect function (used directly by `dispatch_srvdofunc` and charge releases).
+    pub(super) fn druid_do_func(&mut self, player: UnitId, skill_id: i32, level: i32, func: i32) -> bool {
         let row = self.skill_row(skill_id);
-        let ok = match row.srvdofunc {
-            114 | 115 | 119 => self.druid_summon(player, skill_id, level, &row),
+        let ok = match func {
+            114 | 115 | 119 => self.druid_summon(player, skill_id, level, &row, func),
             116 => self.werewolf(player, skill_id, level, &row),
             117 => self.firestorm(player, skill_id, level, &row),
             118 => self.twister(player, skill_id, level, &row),
@@ -467,13 +479,13 @@ impl Ctx<'_> {
             _ => false,
         };
         let frame = self.now();
-        self.druid_log(DruidEvent::Skill { frame, unit: player, skill: skill_id, level, func: row.srvdofunc, ok });
+        self.druid_log(DruidEvent::Skill { frame, unit: player, skill: skill_id, level, func, ok });
         ok
     }
 
     /// Validate the monster class and pet type before spawning. Creepers use mode 8 and effect
     /// 119 requires a target point. Apply the pet limit and [`Self::summon_setup`].
-    fn druid_summon(&mut self, player: UnitId, skill_id: i32, level: i32, row: &SkillRow) -> bool {
+    fn druid_summon(&mut self, player: UnitId, skill_id: i32, level: i32, row: &SkillRow, func: i32) -> bool {
         let (class, spawn_mode) = self.summon_class(skill_id);
         let pet_types = self.summon_rules().map_or(0, |r| r.pet_types.len() as i32);
         let pettype = i32::from(row.pettype as i8);
@@ -492,7 +504,7 @@ impl Ctx<'_> {
             let [x, y] = path.dynamic.as_ref().map_or(path.walk_target, |p| p.target);
             (i32::from(x), i32::from(y))
         };
-        let at = if row.srvdofunc == 119 {
+        let at = if func == 119 {
             if aim.0 == 0 || aim.1 == 0 {
                 return false;
             }
@@ -503,7 +515,7 @@ impl Ctx<'_> {
         let max = self.skill_calc_value(player, row.petmax, skill_id, level);
         let summon_level = self.skill_calc_value(player, row.calc[1], skill_id, level).max(1);
         let frame = self.now();
-        let mode = if row.srvdofunc == 115 { 8 } else { spawn_mode };
+        let mode = if func == 115 { 8 } else { spawn_mode };
         let request = SummonRequest {
             frame,
             owner: player,
@@ -512,14 +524,14 @@ impl Ctx<'_> {
             class,
             pettype,
             max,
-            mode: (row.srvdofunc == 115).then_some(8),
+            mode: (func == 115).then_some(8),
             summon_level,
             at,
         };
         self.st.combat.druid.summons.push(request);
         let cast = PetCast { owner: player, class, mode, flags: 1, at: aim, pet_type: pettype, skill_calc: max, function_id: 0 };
         let Some(pet) = self.create_summon(cast) else { return false };
-        self.summon_setup(row.srvdofunc, player, pet, skill_id, level, summon_level);
+        self.summon_setup(func, player, pet, skill_id, level, summon_level);
         true
     }
 
@@ -726,6 +738,7 @@ impl Ctx<'_> {
                 self.um(target).states.lists[index].set_stat(id as u32, value, 0);
             }
         }
+        item_events::sync_state_item_events(self.st, target, row.aurastat);
         self.reconcile_state_vitals(target);
         self.update_anim_speed(target);
         let frame = self.now();
@@ -1028,6 +1041,7 @@ impl Ctx<'_> {
         let (left, pct) = cyclone_absorb(damage, absorb, max, old);
         if absorb != 0 {
             self.um(unit).states.lists[index].set_stat(row.aurastat[0] as u32, left, 0);
+            item_events::sync_state_item_events(self.st, unit, [row.aurastat[0]]);
         }
         let frame = self.now();
         self.druid_log(DruidEvent::Absorb { frame, unit, left, pct: pct.map(|p| p.0) });
@@ -1045,5 +1059,33 @@ impl Ctx<'_> {
             }
         }
         1
+    }
+}
+
+#[cfg(test)]
+mod disguise_tests {
+    use super::*;
+    use crate::monster::live_tests::kill_award_area;
+
+    #[test]
+    fn gfxtype_2_state_animates_the_player_as_its_gfxclass() {
+        let record = |frames| AnimRecord { frames, ..AnimRecord::default_record() };
+        let mut rules = CombatRules::default();
+        rules.monskill.transforms = vec![(97, 2, 1)];
+        rules.monskill.player_forms.insert((1, 7, 0), record(0x1100));
+        let mut area = kill_award_area();
+        area.st.rules.states.flags.resize(186, 0);
+        area.st.combat.rules = Some(rules);
+        area.with_ctx(|ctx| {
+            assert_eq!(ctx.skill_mode_record(0, 7, record(0x900)).frames, 0x900);
+            ctx.set_state(0, 97, true);
+            ctx.set_state(2, 97, true);
+            assert_eq!(ctx.transform_player_class(0), Some(1));
+            assert_eq!(ctx.skill_mode_record(0, 7, record(0x900)).frames, 0x1100);
+            assert_eq!(ctx.skill_mode_record(0, 10, record(0x900)).frames, 0x900, "no record for the mode");
+            assert!(ctx.active_form(0).is_none());
+            assert_eq!(ctx.mon_player_form(0), None, "monster query stays monster-only");
+            assert_eq!(ctx.mon_player_form(2), Some(1));
+        });
     }
 }

@@ -426,6 +426,7 @@ impl Ctx<'_> {
                 let value = list_stat(list, id).wrapping_add(add);
                 list.set_stat(id, value, 0);
             }
+            item_events::sync_state_item_events(self.st, unit, [row.aurastat[0], row.aurastat[1]]);
             self.set_state(unit, state, true);
             // Later charges change the visible stats while the state stays active.
             self.toggle_gfx(unit, state);
@@ -590,7 +591,7 @@ impl Ctx<'_> {
                     if func > 0 && func < SKILLSRVDOFUNCS_SIZE {
                         self.set_charge_count(unit, state, stat_id, j);
                         funcs.push(func);
-                        self.ass_srv_do(unit, func, skill, level);
+                        self.release_srv_do(unit, func, skill, level);
                     }
                 }
                 self.set_charge_count(unit, state, stat_id, charges);
@@ -598,7 +599,7 @@ impl Ctx<'_> {
             let func = row.srvprgfunc[(charges - 1) as usize];
             if func > 0 && func < SKILLSRVDOFUNCS_SIZE {
                 funcs.push(func);
-                self.ass_srv_do(unit, func, skill, level);
+                self.release_srv_do(unit, func, skill, level);
             }
             let frame = self.now();
             self.ass_log(AssEvent::Release { frame, unit, skill, charges, funcs, roll });
@@ -621,6 +622,7 @@ impl Ctx<'_> {
                     let step = self.skill_calc_value(unit, row.aurastatcalc[1], skill, level);
                     let list = &mut self.um(unit).states.lists[index];
                     list.set_stat(id, list_stat(list, id).wrapping_sub(step.wrapping_mul(spent)), 0);
+                    item_events::sync_state_item_events(self.st, unit, [row.aurastat[1]]);
                 }
                 self.toggle_gfx(unit, state);
             } else {
@@ -638,6 +640,15 @@ impl Ctx<'_> {
         if let Some(index) = self.u(unit).states.by_state(state) {
             self.um(unit).states.lists[index].set_stat(stat_id, value, 0);
         }
+    }
+
+    /// `srvprgfunc` indexes the same table as `srvdofunc`.
+    fn release_srv_do(&mut self, unit: UnitId, func: i32, skill: i32, level: i32) {
+        match func {
+            // `ass_do` reads the row's `srvdofunc`, which here is the charge-up itself.
+            33..=54 | 142 | 143 => self.ass_do_func(unit, skill, level, func),
+            _ => self.dispatch_srvdofunc(unit, skill, level, func),
+        };
     }
 
     /// Finishers and target-origin item casts supply the effect independently of the skill row.
@@ -812,15 +823,20 @@ impl Ctx<'_> {
 
     /// Dispatch Assassin skill effects 33 through 54, 142 and 143.
     pub(super) fn ass_do(&mut self, player: UnitId, skill_id: i32, level: i32) -> bool {
+        let func = self.skill_row(skill_id).srvdofunc;
+        self.ass_do_func(player, skill_id, level, func)
+    }
+
+    pub(super) fn ass_do_func(&mut self, player: UnitId, skill_id: i32, level: i32, func: i32) -> bool {
         let row = self.skill_row(skill_id);
         // Native claws alternate by attack entry, independent of animation frame.
         // Weapon selection and the second-strike gate read the same index.
-        if self.st.rules.native_d2r && row.native && matches!(row.srvdofunc, 34 | 35 | 46) {
+        if self.st.rules.native_d2r && row.native && matches!(func, 34 | 35 | 46) {
             let strike = self.ass_param(player, skill_id);
             self.st.combat.seq_data.insert(player, strike);
             self.ass_set_param(player, skill_id, strike.wrapping_add(1));
         }
-        let ok = match row.srvdofunc {
+        let ok = match func {
             33 => self.psychic_hammer(player, skill_id, level, &row),
             34 => self.charge_up_melee(player, skill_id, level, &row),
             35 => self.charge_up_dual(player, skill_id, level, &row),
@@ -842,7 +858,7 @@ impl Ctx<'_> {
             _ => false,
         };
         let frame = self.now();
-        self.ass_log(AssEvent::Skill { frame, unit: player, skill: skill_id, func: row.srvdofunc, ok });
+        self.ass_log(AssEvent::Skill { frame, unit: player, skill: skill_id, func, ok });
         ok
     }
 
@@ -1243,7 +1259,8 @@ impl Ctx<'_> {
         let mut cells = Vec::new();
         for point in points {
             let args = missile_args(missile, skill_id, level, None, point);
-            if self.creating_missile(player, &args).is_some() {
+            if let Some(guid) = self.creating_missile(player, &args) {
+                self.create_missile_from_unit_frames(guid, point);
                 cells.push(point);
             }
         }
@@ -1404,7 +1421,7 @@ impl Ctx<'_> {
                 list.set_stat(id as u32, list.base(id as u32).wrapping_add(value), 0);
             }
         }
-        for &id in &row.passivestat {
+        for &id in row.passivestat.iter().take(MAIN_PASSIVE_SLOTS) {
             if id >= 0 && id < stat_count {
                 let value = self.skill_calc_value(pet, row.passivecalc[1], skill_id, level);
                 list.set_stat(id as u32, list.base(id as u32).wrapping_add(value), 0);
@@ -1541,6 +1558,7 @@ impl Ctx<'_> {
         let list = &mut self.um(player).states.lists[index];
         list.set_stat(STAT_MODIFIER_SKILL, skill_id, 0);
         list.set_stat(STAT_MODIFIER_LEVEL, level, 0);
+        item_events::sync_state_item_events(self.st, player, row.passivestat);
         self.toggle_gfx(player, row.aurastate as u32);
         self.update_anim_speed(player);
         if !self.ass_valid_state(row.auratargetstate) {
@@ -1568,6 +1586,7 @@ impl Ctx<'_> {
                     ctx.um(unit).states.lists[index].set_stat(id as u32, value, 0);
                 }
             }
+            item_events::sync_state_item_events(ctx.st, unit, row.aurastat);
             ctx.update_anim_speed(unit);
             if ctx.u(unit).kind == UNIT_MONSTER && ctx.can_switch_ai(unit, 10) {
                 ctx.attach_ai(unit, 10);
@@ -1936,5 +1955,325 @@ impl Ctx<'_> {
             stored.seed = flight.seed;
         }
         if hit { 1 } else { 3 }
+    }
+}
+
+#[cfg(test)]
+mod fire_blast_tests {
+    use super::*;
+    use crate::monster::live::{Area, TimerFamily};
+    use crate::monster::live_tests::kill_award_area;
+
+    const SKILL: i32 = 251;
+    const CASTER: UnitId = 0;
+    const MONSTER: UnitId = 2;
+    const AIR_MISSILE: usize = 1;
+    const LAND_MISSILE: usize = 2;
+    const AIR_VEL: i32 = 24;
+    const AIR_RANGE: i32 = 50;
+
+    fn expected_lob_frames(origin: (i32, i32), aim: (i32, i32), velocity: i32) -> i32 {
+        let distance = skill_sor::distance_to_xy(origin, aim).max(1) as u32;
+        let step = (velocity as u32) << 4;
+        let frames = if step != 0 { (distance << 16) / step } else { 0 };
+        (frames as i32).clamp(-0x8000, 0x7FFF)
+    }
+
+    fn area(native_d2r: bool, count: u8, spread: u8) -> Area {
+        let mut area = kill_award_area();
+        area.st.rules.native_d2r = native_d2r;
+        area.st.units[CASTER as usize].pos = (100, 100);
+        area.st.units[MONSTER as usize].pos = (100, 100);
+        let mut skills = vec![SkillRow::default(); SKILL as usize + 1];
+        let skill = &mut skills[SKILL as usize];
+        skill.srvdofunc = 43;
+        skill.srvmissile = [-1, AIR_MISSILE as i32, -1, -1];
+        skill.prgcalc = [1, 0, 0];
+        skill.aurarangecalc = 4;
+        let mut missiles = vec![MissileRow::default(); LAND_MISSILE + 1];
+        missiles[AIR_MISSILE] = MissileRow {
+            vel: AIR_VEL,
+            max_vel: AIR_VEL,
+            range: AIR_RANGE,
+            srv_hit_func: 36,
+            hit_sub_missile: [LAND_MISSILE as i32, -1, -1, -1],
+            size: 1,
+            ..Default::default()
+        };
+        missiles[LAND_MISSILE] = MissileRow {
+            vel: 0,
+            range: 20,
+            size: 1,
+            hit_sub_missile: [-1; 4],
+            ..Default::default()
+        };
+        let skill_code = vec![0, 7, count, 0, 7, spread, 0];
+        area.st.combat.rules = Some(CombatRules {
+            skills: skills.into(),
+            missiles: missiles.into(),
+            skill_code: skill_code.into(),
+            ..Default::default()
+        });
+        area
+    }
+
+    #[test]
+    fn single_point_lob_lands_and_spawns_hit_sub_missile_at_target() {
+        for native_d2r in [false, true] {
+            let mut area = area(native_d2r, 1, 0);
+            let target = (114, 100);
+            area.st.combat.sorc.cursor.insert(CASTER, target);
+
+            let ok = area.with_ctx(|ctx| ctx.ass_do(CASTER, SKILL, 1));
+            assert!(ok, "native_d2r={native_d2r}");
+            assert_eq!(area.st.combat.flights.len(), 1, "native_d2r={native_d2r}");
+
+            let (&air_guid, air) = area.st.combat.flights.iter().next().unwrap();
+            let want_frames = expected_lob_frames((100, 100), target, air.velocity);
+            assert_eq!(want_frames, 12, "native_d2r={native_d2r}");
+            assert_eq!((air.missile, air.total, air.remaining), (AIR_MISSILE, AIR_RANGE, want_frames), "native_d2r={native_d2r}");
+            assert!(area.st.combat.ass.log.iter().any(|e| matches!(
+                e,
+                AssEvent::Missiles { unit: CASTER, func: 43, missile, cells, .. }
+                    if *missile == AIR_MISSILE as i32 && cells == &[target]
+            )), "native_d2r={native_d2r}");
+
+            for step in 1..want_frames {
+                area.st.frame += 1;
+                area.dispatch_timer_families(area.st.frame as i32, &[TimerFamily::Missile]);
+                assert!(area.st.combat.flights.contains_key(&air_guid), "native_d2r={native_d2r} still flying on step {step}");
+                assert!(!area.st.combat.flights.values().any(|f| f.missile == LAND_MISSILE), "native_d2r={native_d2r} no early sub-missile on step {step}");
+            }
+
+            area.st.frame += 1;
+            area.dispatch_timer_families(area.st.frame as i32, &[TimerFamily::Missile]);
+            assert!(!area.st.combat.flights.contains_key(&air_guid), "native_d2r={native_d2r} expired on landing frame");
+            assert!(area.st.combat.events.contains(&MissileEvent::Retire {
+                frame: area.st.frame,
+                guid: air_guid,
+                cell: target,
+                why: Retire::Expired,
+            }), "native_d2r={native_d2r}: {:?}", area.st.combat.events);
+
+            let landed: Vec<_> = area.st.combat.flights.values().filter(|f| f.missile == LAND_MISSILE).collect();
+            assert_eq!(landed.len(), 1, "native_d2r={native_d2r}");
+            assert_eq!(cell(landed[0].fixed), target, "native_d2r={native_d2r}");
+        }
+    }
+
+    #[test]
+    fn multi_point_scatter_lobs_each_missile_to_its_scattered_point() {
+        let origin = (100, 100);
+        let cursor = (112, 104);
+        let (_, expected_points) = scatter_points(origin, cursor, 4, 4);
+        assert!(expected_points.len() >= 2);
+
+        let mut area = area(false, 4, 4);
+        area.st.combat.sorc.cursor.insert(CASTER, cursor);
+
+        let ok = area.with_ctx(|ctx| ctx.ass_do(CASTER, SKILL, 1));
+        assert!(ok);
+        assert_eq!(area.st.combat.flights.len(), expected_points.len());
+
+        let mut launched: Vec<_> = area.st.combat.flights.iter().map(|(&g, f)| (g, f.clone())).collect();
+        launched.sort_by_key(|&(g, _)| g);
+        let mut max_frames = 0;
+        for ((_, flight), &point) in launched.iter().zip(&expected_points) {
+            let want = expected_lob_frames(origin, point, flight.velocity);
+            assert!(want < AIR_RANGE, "expected lob frames {want} below table range {AIR_RANGE}");
+            assert_eq!((flight.missile, flight.total, flight.remaining, flight.sp1), (AIR_MISSILE, AIR_RANGE, want, point));
+            max_frames = max_frames.max(want);
+        }
+
+        for _ in 0..max_frames {
+            area.st.frame += 1;
+            area.dispatch_timer_families(area.st.frame as i32, &[TimerFamily::Missile]);
+        }
+
+        for &(guid, ref flight) in &launched {
+            assert!(!area.st.combat.flights.contains_key(&guid));
+            let retire_cell = area.st.combat.events.iter().find_map(|e| match *e {
+                MissileEvent::Retire { guid: g, cell: c, why: Retire::Expired, .. } if g == guid => Some(c),
+                _ => None,
+            }).expect("air missile expired");
+            let err = (retire_cell.0 - flight.sp1.0).abs().max((retire_cell.1 - flight.sp1.1).abs());
+            assert!(err <= 1, "air missile retired at {retire_cell:?}, expected near {:?}", flight.sp1);
+        }
+        let mut retire_cells: Vec<(i32, i32)> = launched.iter().map(|&(guid, _)| {
+            area.st.combat.events.iter().find_map(|e| match *e {
+                MissileEvent::Retire { guid: g, cell: c, why: Retire::Expired, .. } if g == guid => Some(c),
+                _ => None,
+            }).unwrap()
+        }).collect();
+        let mut sub_cells: Vec<(i32, i32)> = area.st.combat.flights.values()
+            .filter(|f| f.missile == LAND_MISSILE)
+            .map(|f| cell(f.fixed))
+            .collect();
+        retire_cells.sort();
+        sub_cells.sort();
+        assert_eq!(sub_cells, retire_cells);
+    }
+
+    #[test]
+    fn rejects_zero_target_coordinates_for_single_and_scatter() {
+        for (count, spread) in [(1, 0), (4, 4)] {
+            for bad in [(0, 0), (0, 105), (105, 0)] {
+                let mut area = area(false, count, spread);
+                area.st.combat.sorc.cursor.insert(CASTER, bad);
+                assert!(!area.with_ctx(|ctx| ctx.ass_do(CASTER, SKILL, 1)), "count={count} spread={spread} bad={bad:?}");
+                assert!(area.st.combat.flights.is_empty());
+                assert!(!area.st.combat.ass.log.iter().any(|e| matches!(e, AssEvent::Missiles { .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn monster_caster_uses_lob_frames_and_rejects_zero_target() {
+        let mut area = area(false, 1, 0);
+        area.st.units[MONSTER as usize].path.dynamic.as_mut().unwrap().target = [0, 0];
+        assert!(!area.with_ctx(|ctx| ctx.ass_do(MONSTER, SKILL, 1)));
+        assert!(area.st.combat.flights.is_empty());
+
+        let target = (114, 100);
+        area.st.units[MONSTER as usize].path.dynamic.as_mut().unwrap().target = [target.0 as u16, target.1 as u16];
+        assert!(area.with_ctx(|ctx| ctx.ass_do(MONSTER, SKILL, 1)));
+        let (&air_guid, air) = area.st.combat.flights.iter().next().unwrap();
+        let want_frames = expected_lob_frames((100, 100), target, air.velocity);
+        assert_eq!((air.owner, air.total, air.remaining), (MONSTER, AIR_RANGE, want_frames));
+
+        for _ in 0..want_frames {
+            area.st.frame += 1;
+            area.dispatch_timer_families(area.st.frame as i32, &[TimerFamily::Missile]);
+        }
+        assert!(!area.st.combat.flights.contains_key(&air_guid));
+        let landed: Vec<_> = area.st.combat.flights.values().filter(|f| f.missile == LAND_MISSILE).collect();
+        assert_eq!(landed.len(), 1);
+        assert_eq!(cell(landed[0].fixed), target);
+    }
+}
+
+#[cfg(test)]
+mod charge_release_tests {
+    use super::*;
+    use crate::monster::live::{Area, Event};
+    use crate::monster::live_tests::kill_award_area;
+
+    const SKILL: i32 = 1;
+    const CASTER: UnitId = 0;
+    const MONSTER: UnitId = 2;
+    const STATE: u32 = 10;
+    const STAT: u32 = 1;
+    const NOVA: i32 = 22;
+    const MIND_BLAST: i32 = 51;
+    const CHARGE_UP: i32 = 34;
+
+    fn area(stacks: bool) -> Area {
+        let mut area = kill_award_area();
+        area.st.rules.native_d2r = false;
+        area.st.rules.states.flags = vec![0; STATE as usize + 1];
+        area.st.rules.states.flags[STATE as usize] = 1 << STATES_FLAG_PROGRESSIVE;
+        area.st.rules.states.stats = vec![Default::default(); STAT as usize + 1];
+        area.st.units[CASTER as usize].pos = (100, 100);
+        area.st.units[MONSTER as usize].pos = (101, 100);
+        area.st.units[CASTER as usize].target = Some(MONSTER);
+        let mut skills = vec![SkillRow::default(); SKILL as usize + 1];
+        let skill = &mut skills[SKILL as usize];
+        skill.flags = 4 | if stacks { 0x80 } else { 0 };
+        skill.srvdofunc = CHARGE_UP;
+        skill.srvprgfunc = [NOVA, MIND_BLAST, NOVA];
+        skill.srvmissile = [-1, 1, 2, 3];
+        skill.aurastate = STATE as i32;
+        skill.aurastat[0] = STAT as i32;
+        skill.prgcalc = [1; 3];
+        let missile = MissileRow { vel: 24, max_vel: 24, range: 50, size: 1, hit_sub_missile: [-1; 4], ..Default::default() };
+        area.st.combat.rules = Some(CombatRules {
+            skills: skills.into(),
+            missiles: vec![missile; 4].into(),
+            skill_code: vec![0, 7, 5, 0].into(),
+            ..Default::default()
+        });
+        area
+    }
+
+    fn release(stacks: bool, charges: i32) -> Area {
+        let mut area = area(stacks);
+        area.with_ctx(|ctx| {
+            let (kind, guid) = (ctx.u(CASTER).kind, ctx.u(CASTER).guid);
+            let mut list = StatList::new(2, 1000, kind, guid);
+            list.state = STATE;
+            list.set_stat(STAT_MODIFIER_SKILL, SKILL, 0);
+            list.set_stat(STAT_MODIFIER_LEVEL, 1, 0);
+            list.set_stat(STAT, charges, 0);
+            ctx.um(CASTER).states.attach(list);
+            ctx.set_state(CASTER, STATE, true);
+            let hit = Damage { result_flags: 1, ..Damage::default() };
+            ctx.release_charge_up_attack(CASTER, skill::ATTACK, Some(&hit));
+        });
+        area
+    }
+
+    fn released(area: &Area) -> Vec<i32> {
+        area.st.combat.ass.log.iter().filter_map(|e| match e {
+            AssEvent::Release { funcs, .. } => Some(funcs.clone()),
+            _ => None,
+        }).flatten().collect()
+    }
+
+    /// Nova launches 64 missiles from the tier's slot and Mind Blast logs its own function.
+    fn assert_ran(area: &Area, tiers: &[usize], charges: i32) {
+        let funcs: Vec<i32> = tiers.iter().map(|&t| [NOVA, MIND_BLAST, NOVA][t - 1]).collect();
+        assert_eq!(released(area), funcs, "{charges} charges");
+        for missile in 1..=3 {
+            let want = if missile != 2 && tiers.contains(&missile) { 64 } else { 0 };
+            assert_eq!(area.st.combat.flights.values().filter(|f| f.missile == missile).count(), want, "{charges} charges, missile {missile}");
+        }
+        let ran: Vec<i32> = area.st.combat.ass.log.iter().filter_map(|e| match e {
+            AssEvent::Skill { func, .. } => Some(*func),
+            _ => None,
+        }).collect();
+        assert_eq!(ran, if tiers.contains(&2) { vec![MIND_BLAST] } else { Vec::new() }, "{charges} charges");
+        assert!(!area.st.events.iter().any(|e| matches!(e, Event::Unported { .. })), "{charges} charges: {:?}", area.st.events);
+    }
+
+    #[test]
+    fn each_charge_tier_dispatches_its_own_function() {
+        for charges in 1..=3 {
+            assert_ran(&release(false, charges), &[charges as usize], charges);
+        }
+    }
+
+    #[test]
+    fn stacking_release_dispatches_every_tier_up_to_the_count() {
+        for charges in 1..=3 {
+            let tiers: Vec<usize> = (1..=charges as usize).collect();
+            assert_ran(&release(true, charges), &tiers, charges);
+        }
+    }
+
+    #[test]
+    fn charge_release_dispatches_cross_class_druid_summon_func_119() {
+        const DRUID_SUMMON: i32 = 119;
+        let mut area = area(false);
+        let rules = std::sync::Arc::make_mut(&mut area.st.combat.rules.as_mut().unwrap().skills);
+        rules[SKILL as usize].srvprgfunc = [NOVA, DRUID_SUMMON, MIND_BLAST];
+        area.with_ctx(|ctx| {
+            let (kind, guid) = (ctx.u(CASTER).kind, ctx.u(CASTER).guid);
+            let mut list = StatList::new(2, 1000, kind, guid);
+            list.state = STATE;
+            list.set_stat(STAT_MODIFIER_SKILL, SKILL, 0);
+            list.set_stat(STAT_MODIFIER_LEVEL, 1, 0);
+            list.set_stat(STAT, 2, 0);
+            ctx.um(CASTER).states.attach(list);
+            ctx.set_state(CASTER, STATE, true);
+            let hit = Damage { result_flags: 1, ..Damage::default() };
+            ctx.release_charge_up_attack(CASTER, skill::ATTACK, Some(&hit));
+        });
+        assert_eq!(released(&area), vec![DRUID_SUMMON]);
+        assert!(
+            area.st.combat.druid.log.iter().any(|e| matches!(e, super::skill_druid::DruidEvent::Skill { func: DRUID_SUMMON, .. })),
+            "expected DruidEvent::Skill with func 119, got {:?}",
+            area.st.combat.druid.log
+        );
+        assert!(!area.st.events.iter().any(|e| matches!(e, Event::Unported { .. })));
     }
 }

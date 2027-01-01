@@ -18,11 +18,6 @@ pub(super) fn is_hex(skill: i32) -> bool {
     matches!(skill, BANE | SIPHON | PURGE)
 }
 
-pub(in crate::monster::live) fn siphon_state(st: &State) -> Option<u32> {
-    st.combat.rules.as_ref().and_then(|r| r.skills.get(SIPHON as usize))
-        .filter(|row| row.aurastate > 0).map(|row| row.aurastate as u32)
-}
-
 impl Ctx<'_> {
     pub(super) fn hex_event(&mut self, unit: UnitId, other: Other, damage: Option<&mut Damage>, event: UnitEvent) -> i32 {
         if event.queue != 1 || !self.u(unit).state(event.owner as u32) {
@@ -109,6 +104,7 @@ impl Ctx<'_> {
                 self.um(target).states.lists[index].set_stat(stat as u32, value, 0);
             }
         }
+        item_events::sync_state_item_events(self.st, target, row.aurastat);
         if skill == PURGE && row.param[0] == 39 {
             let charges = self.skill_calc_value(unit, row.calc[2], skill, level);
             self.um(target).states.lists[index].set_stat(skill_druid::STAT_UNSENTPARAM1, charges, 0);

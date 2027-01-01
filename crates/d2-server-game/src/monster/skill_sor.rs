@@ -595,12 +595,13 @@ impl Ctx<'_> {
                 list.set_stat(stat::OTHER_ANIMRATE, value, 0);
             }
         }
+        item_events::sync_state_item_events(self.st, unit, row.aurastat);
         self.update_anim_speed(unit);
     }
 
     /// Apply passive stats and record the skill and level.
     pub(super) fn set_passive_stats(&mut self, unit: UnitId, index: usize, skill_id: i32, level: i32, row: &SkillRow) {
-        for k in 0..5 {
+        for k in 0..row.passivestat.len() {
             let id = row.passivestat[k];
             if id < 0 {
                 continue;
@@ -611,6 +612,7 @@ impl Ctx<'_> {
         let list = &mut self.um(unit).states.lists[index];
         list.set_stat(STAT_MODIFIER_SKILL, skill_id, 0);
         list.set_stat(STAT_MODIFIER_LEVEL, level, 0);
+        item_events::sync_state_item_events(self.st, unit, row.passivestat);
     }
 
     /// Replace queue-one events for this aura with up to three new handlers.
@@ -649,17 +651,21 @@ impl Ctx<'_> {
         if row.aurastat[0] < -1 || row.aurastate < 0 {
             return false;
         }
-        let hex = self.st.rules.native_d2r && skill_hex::is_hex(skill_id);
-        if hex {
+        if self.st.rules.native_d2r && skill_hex::is_hex(skill_id) {
             self.update_state_group(player, row.aurastate, false);
         }
         let Some(index) = self.skill_state(player, player, skill_id, level, row) else { return false };
         self.set_passive_stats(player, index, skill_id, level, row);
         self.set_aura_events(player, skill_id, level, row);
-        if hex && skill_id == skill_hex::SIPHON {
-            item_events::sync_player_item_events(self.st, player);
-        }
         true
+    }
+
+    /// State 13 is Blaze only when a trail skill (do 23 with a second missile) grants it.
+    pub(super) fn has_blaze(&self, unit: UnitId) -> bool {
+        self.u(unit).state(STATE_BLAZE)
+            && self.combat_rules().map(|r| &r.skills).filter(|s| !s.is_empty()).is_none_or(|skills| {
+                skills.iter().any(|row| row.srvdofunc == 23 && row.srvmissile[1] >= 0 && row.aurastate == STATE_BLAZE as i32)
+            })
     }
 
     /// Blaze checks movement before the step. The session has already moved the player, so use
@@ -676,7 +682,7 @@ impl Ctx<'_> {
         }
         self.st.combat.sorc.walk_flag.insert(unit, (frame, moved));
         let flag = previous.is_some_and(|(f, m)| m && f.wrapping_add(1) == frame);
-        if flag && (walking || moved) && self.u(unit).state(missile_fns_state_blaze()) {
+        if flag && (walking || moved) && self.has_blaze(unit) {
             self.blaze_path(unit, before);
         }
     }
@@ -684,7 +690,7 @@ impl Ctx<'_> {
     /// Outside town, spawn the Blaze missile at the walker using the stored skill and a minimum
     /// level of one.
     pub(crate) fn blaze_path(&mut self, unit: UnitId, at: (i32, i32)) {
-        let Some(index) = self.u(unit).states.by_state(missile_fns_state_blaze()) else { return };
+        let Some(index) = self.u(unit).states.by_state(STATE_BLAZE) else { return };
         // Read the list's base value on layer zero.
         let list = &self.u(unit).states.lists[index];
         let base = |stat: u32| list.stats.iter().find(|(k, _)| *k == stat << 16).map_or(0, |(_, v)| *v);
@@ -724,6 +730,7 @@ impl Ctx<'_> {
             let value = self.skill_calc_value(player, row.aurastatcalc[k], skill_id, level);
             self.um(target).states.lists[index].set_stat(id as u32, value, 0);
         }
+        item_events::sync_state_item_events(self.st, target, row.aurastat);
         true
     }
 
@@ -1645,9 +1652,7 @@ impl Ctx<'_> {
 }
 
 /// Blaze state.
-fn missile_fns_state_blaze() -> u32 {
-    13
-}
+const STATE_BLAZE: u32 = 13;
 
 impl crate::monster::live::Area {
     /// Start the client's left skill at the supplied point.
@@ -1704,5 +1709,68 @@ impl crate::monster::live::Area {
             ctx.st.combat.sorc.cast_sp1.insert(player);
             ctx.start_skill_hand(player, None, left, skill_id, &arms);
         });
+    }
+}
+
+#[cfg(test)]
+mod class_gate_tests {
+    use super::*;
+    use crate::monster::live_tests::kill_award_area;
+
+    #[test]
+    fn passive_slots_six_to_fourteen_load_and_apply() {
+        use crate::monster::live::combat::tables as ctables;
+        let records = |count: usize, stride: usize| {
+            let mut bytes = vec![0; 4 + count * stride];
+            bytes[..4].copy_from_slice(&(count as i32).to_le_bytes());
+            bytes
+        };
+        let classes = records(1, ctables::CHARSTATS_STRIDE);
+        let mut skills = records(1, ctables::SKILLS_STRIDE);
+        let mut ext = records(1, 0x90);
+        let missiles = records(1, ctables::MISSILES_STRIDE);
+        // Slot `k` grants stat `100 + k`; the calc offsets past the code table evaluate to zero until replaced.
+        for k in 0..5 {
+            skills[4 + 0x98 + 2 * k..][..2].copy_from_slice(&(100 + k as i16).to_le_bytes());
+        }
+        for k in 5..14 {
+            ext[4 + 0x48 + 2 * (k - 5)..][..2].copy_from_slice(&(100 + k as i16).to_le_bytes());
+            ext[4 + 0x5C + 4 * (k - 5)..][..4].copy_from_slice(&(k as i32).to_le_bytes());
+        }
+        let items = crate::item::tables::ItemTables::synthetic(vec![], vec![], vec![]);
+        let mut rules = CombatRules {
+            classes: ctables::class_levels(&classes, crate::player_classes::PlayerClasses::RotW).unwrap(),
+            skills: ctables::skill_rows(&skills, &items).unwrap().into(),
+            missiles: ctables::missile_rows(&missiles).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(rules.skills[0].passivestat[5..], [-1; 9]);
+        ctables::load_native_parameters(&mut rules, &classes, &skills, &ext, &missiles).unwrap();
+        let mut row = rules.skills[0];
+        assert_eq!(row.passivestat, std::array::from_fn(|k| 100 + k as i32));
+        assert_eq!(row.passivecalc[5..], std::array::from_fn::<i32, 9, _>(|k| k as i32 + 5));
+
+        let code = vec![7u8, 7, 0];
+        row.passivecalc = [0; 14];
+        let mut area = kill_award_area();
+        area.st.combat.rules = Some(CombatRules { skills: vec![row].into(), skill_code: code.into(), ..Default::default() });
+        area.st.units[0].states.attach(StatList::new(0, 0, 0, 10));
+        area.with_ctx(|ctx| ctx.set_passive_stats(0, 0, 0, 1, &row));
+        let list = &area.st.units[0].states.lists[0];
+        for k in 0..14 {
+            assert_eq!(list.base(100 + k), 7, "passive slot {}", k + 1);
+        }
+    }
+
+    #[test]
+    fn blaze_needs_the_trail_skill() {
+        let rules = crate::monster::states::StateRules { flags: vec![0; 256], ..Default::default() };
+        let mut area = kill_award_area();
+        area.st.units[0].states.set(&rules, STATE_BLAZE, true);
+        let trail = SkillRow { srvdofunc: 23, aurastate: STATE_BLAZE as i32, srvmissile: [0, 1, -1, -1], ..Default::default() };
+        for (row, blaze) in [(trail, true), (SkillRow { srvdofunc: 68, ..trail }, false)] {
+            area.st.combat.rules = Some(CombatRules { skills: vec![row].into(), ..Default::default() });
+            assert_eq!(area.with_ctx(|ctx| ctx.has_blaze(0)), blaze);
+        }
     }
 }

@@ -1158,7 +1158,7 @@ fn fixture_states() -> StateRules {
     for id in [67, 68, 69] {
         stats[id] = StatSend { bits: 8, signed: true, ..Default::default() };
     }
-    StateRules { flags: vec![0; 120], stats }
+    StateRules { flags: vec![0; 120], stats, ..Default::default() }
 }
 
 fn player_spec() -> PlayerSpec {

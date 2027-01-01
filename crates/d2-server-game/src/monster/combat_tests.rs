@@ -714,7 +714,7 @@ fn monster_rules(ac: i16, hp: [i16; 3]) -> Rules {
             anims
         },
         player_attack: vec![shared().anim.record_or_default("AMA1HTH"); 7],
-        states: StateRules { flags: vec![0; 120], stats },
+        states: StateRules { flags: vec![0; 120], stats, ..Default::default() },
         native_d2r: false,
         cold_divisor: 2,
     }
@@ -2288,7 +2288,7 @@ fn player_sync_keeps_passives_off_from_death_until_resurrection() {
     game.clients[0].class = 1;
     let mut area = Area::new(crate::monster::live_tests::fixture_rules(), &game, &[archer_spec()], &[]);
     let mut skills = vec![SkillRow::default(); 64];
-    skills[63] = SkillRow { charclass: 1, passivestate: 72, passivestat: [-1; 5], ..Default::default() };
+    skills[63] = SkillRow { charclass: 1, passivestate: 72, passivestat: [-1; 14], ..Default::default() };
     area.st.combat.rules = Some(CombatRules { skills: skills.into(), ..Default::default() });
     area.st.combat.skill_levels.insert(0, [(63, 1)].into());
     let mastery = |area: &Area| {
@@ -2808,6 +2808,8 @@ mod bow_hands;
 mod ass_tests;
 #[path = "kick_boots_tests.rs"]
 mod kick_boots;
+#[path = "item_event_state_tests.rs"]
+mod item_event_state;
 #[path = "nec_tests.rs"]
 mod nec;
 #[path = "demon_tests.rs"]
