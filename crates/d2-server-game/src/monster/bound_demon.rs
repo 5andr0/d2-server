@@ -577,7 +577,9 @@ mod tests {
         let before = fresh.st.units.len();
         assert!(fresh.respawn_bound_demon(0, &saved, 777, (11, 22), (102, 100), 0).is_none());
         assert_eq!(fresh.st.units.len(), before);
-        fresh.st.combat.set_player_skill(0, BIND, 12);
+        // The fixture caps ranks at four. A current rank of three must win
+        // over both the saved modifier and the previous owner's rank.
+        fresh.st.combat.set_player_skill(0, BIND, 3);
         let before_direct = fresh.st.combat.direct.len();
         let restored = fresh
             .respawn_bound_demon(0, &saved, 777, (11, 22), (102, 100), 0)
@@ -592,7 +594,7 @@ mod tests {
         assert_eq!(fresh.st.combat.summon.mon_type.get(&restored).copied(), Some(montype::UNIQUE | montype::CHAMPION));
         assert_eq!(fresh.st.combat.monskill.name_seed.get(&restored).copied(), Some(0xBEEF));
         assert_eq!(fresh.st.combat.summon.umods.get(&restored).map(Vec::as_slice), Some(&[5u8, 6, 27][..]));
-        assert_eq!(fresh.st.combat.warlock.minion_level(777), Some(12));
+        assert_eq!(fresh.st.combat.warlock.minion_level(777), Some(3));
         assert_eq!(fresh.st.combat.summon.owners_pet_type(0, 777), 21);
         assert!(fresh.st.combat.direct[before_direct..].iter().any(|&(to, ref pkt)| {
             to == 0

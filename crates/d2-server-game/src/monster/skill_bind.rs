@@ -441,7 +441,7 @@ mod tests {
         for allowed in ["fallen1"].into_iter().map(str::to_owned).chain(env_list("D2_SERVER_TEST_MONPET_ALLOW")) {
             assert!(rules.lookup(class_id(&allowed), None).is_some(), "expected {allowed} to be bindable");
         }
-        for allowed_su in ["The Countess", "The Smith"].into_iter().map(str::to_owned).chain(env_list("D2_SERVER_TEST_MONPET_ALLOW_SU")) {
+        for allowed_su in ["Rakanishu", "The Smith"].into_iter().map(str::to_owned).chain(env_list("D2_SERVER_TEST_MONPET_ALLOW_SU")) {
             let (hc, class) = boss_entry(&allowed_su);
             assert!(rules.lookup(class, Some(hc)).is_some(), "expected superunique {allowed_su} to be bindable");
             assert!(rules.lookup(class + 1, Some(hc)).is_none(), "mismatched class for {allowed_su} must be rejected");
@@ -457,7 +457,7 @@ mod tests {
         {
             assert!(rules.lookup(class_id(&rejected), None).is_none(), "expected {rejected} to be rejected");
         }
-        for rejected_su in ["Griswold", "Radament"].into_iter().map(str::to_owned).chain(env_list("D2_SERVER_TEST_MONPET_REJECT_SU")) {
+        for rejected_su in ["The Countess", "Griswold", "Radament"].into_iter().map(str::to_owned).chain(env_list("D2_SERVER_TEST_MONPET_REJECT_SU")) {
             let (hc, class) = boss_entry(&rejected_su);
             assert!(rules.lookup(class, Some(hc)).is_none(), "expected superunique {rejected_su} to be rejected");
         }
