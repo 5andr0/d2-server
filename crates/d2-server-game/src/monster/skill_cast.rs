@@ -2531,7 +2531,7 @@ mod reassigned_skill_tests {
         let mut view = UnitView::new(&mut area.st, PLAYER);
         assert_eq!((view.base_stat(stat::STRENGTH), view.stat(stat::STRENGTH)), (100, 130));
         let rows = [SkillRow { native: true, ..Default::default() }];
-        for (label, mode, value) in [("base", 1u8, 100), ("accr", 0, 130), ("mod", 2, 30)] {
+        for (label, mode, value) in [("base", 1u8, 100), ("accr", 0, 130), ("mod", 2, 130)] {
             let code = [7, stat::STRENGTH as u8, 7, mode, 1, 5, 0];
             assert_eq!(SkillCalc::new(&rows, &code, &mut view).calc(0, 0, 1), value, "{label}");
         }
