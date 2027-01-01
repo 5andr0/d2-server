@@ -826,16 +826,33 @@ fn live_stash_gold_checks_native_range_and_requires_town_to_close() {
             }
         }
 
-        // Beyond the native range: deposit and withdraw are refused without altering gold.
+        // Use the same town tile for both rulesets, just beyond the native distance limit.
         let (c_before, b_before) = (carried(&mut world), bank(&world));
+        let offset = 27 + width / 2;
+        let (room, pos) = [(offset, 0), (-offset, 0), (0, offset), (0, -offset)]
+            .into_iter()
+            .find_map(|(dx, dy)| {
+                let pos = (stash_pos[0] + dx, stash_pos[1] + dy);
+                let map = &world.area.st.map;
+                let room = map.room_at_near(Some(stash_global_room as usize), pos.0, pos.1)?;
+                map.room_in_town(Some(room)).then_some((room, pos))
+            })
+            .expect("town tile outside the stash radius");
         {
             let unit = world.area.st.units.iter_mut().find(|u| u.client == Some(0)).unwrap();
-            unit.room = Some(stash_global_room);
-            unit.pos = (stash_pos[0] + 27 + width / 2, stash_pos[1]);
+            unit.room = Some(room as u32);
+            unit.pos = pos;
         }
+        for button in [0x14, 0x13] {
+            world.click_button(0, &make_button(button, 50));
+            assert_eq!((carried(&mut world), bank(&world)), (c_before, b_before));
+        }
+        world.area.st.rules.native_d2r = false;
         world.click_button(0, &make_button(0x14, 50));
+        assert_eq!((carried(&mut world), bank(&world)), (c_before - 50, b_before + 50));
         world.click_button(0, &make_button(0x13, 50));
         assert_eq!((carried(&mut world), bank(&world)), (c_before, b_before));
+        world.area.st.rules.native_d2r = true;
 
         // Non-adjacent town room: deposit and withdraw are refused without altering gold.
         if let Some(far_local) = far_town_room {
@@ -846,6 +863,7 @@ fn live_stash_gold_checks_native_range_and_requires_town_to_close() {
                 unit.room = Some(far_global as u32);
                 unit.pos = far_pos;
                 world.click_button(0, &make_button(0x14, 50));
+                assert_eq!((carried(&mut world), bank(&world)), (c_before, b_before));
                 world.click_button(0, &make_button(0x13, 50));
                 assert_eq!((carried(&mut world), bank(&world)), (c_before, b_before));
             }
