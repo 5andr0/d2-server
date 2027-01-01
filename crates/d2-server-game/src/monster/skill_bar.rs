@@ -744,7 +744,7 @@ impl Ctx<'_> {
 
     /// Losing the last equipment grant stops the active player-owned skill before removal.
     pub(crate) fn stop_granted_skill(&mut self, unit: UnitId, skill: i32) {
-        if self.skill_row(skill).srvstopfunc != 1 {
+        if !self.st.rules.native_d2r || self.skill_row(skill).srvstopfunc != 1 {
             return;
         }
         let spin = self.bskill(unit, skill);
@@ -756,7 +756,7 @@ impl Ctx<'_> {
     /// A monster can select its next skill before leaving the old mode. Find
     /// the running spin by its movement flag even if the selection changed.
     pub(super) fn stop_monster_whirlwind(&mut self, unit: UnitId) {
-        if !self.st.combat.barb.moving.contains(&unit) {
+        if !self.st.rules.native_d2r || !self.st.combat.barb.moving.contains(&unit) {
             return;
         }
         let spin = self.st.combat.barb.skills.range((unit, i32::MIN)..=(unit, i32::MAX))
@@ -2255,7 +2255,7 @@ mod stop_func_tests {
     use super::*;
 
     #[test]
-    fn stop_func_1_cleans_up_a_spin_under_classic_rules() {
+    fn stop_func_1_only_cleans_up_a_spin_under_native_rules() {
         let spin = SkillRow { srvstopfunc: 1, aurastate: 50, ..Default::default() };
         for native_d2r in [false, true] {
             let mut area = crate::monster::live_tests::kill_award_area();
@@ -2274,8 +2274,8 @@ mod stop_func_tests {
                     } else {
                         ctx.stop_granted_skill(unit, 7);
                     }
-                    assert_eq!(ctx.bskill(unit, 7).flags, 0, "native_d2r={native_d2r} unit {unit}");
-                    assert!(!ctx.u(unit).state(50), "native_d2r={native_d2r} unit {unit}");
+                    assert_eq!(ctx.bskill(unit, 7).flags, if native_d2r { 0 } else { sflag::MOVE }, "native_d2r={native_d2r} unit {unit}");
+                    assert_eq!(ctx.u(unit).state(50), !native_d2r, "native_d2r={native_d2r} unit {unit}");
                 }
             });
         }

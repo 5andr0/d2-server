@@ -281,7 +281,10 @@ impl Client {
         if let Some(profile) = profile {
             d2r::negotiate_client(&mut socket, profile).expect("native profile before the greeting");
         }
-        let native = profile.is_some();
+        Self::after_negotiation(label, socket, profile.is_some())
+    }
+
+    fn after_negotiation(label: &'static str, socket: TcpStream, native: bool) -> Self {
         let writer = Arc::new(Mutex::new(socket.try_clone().unwrap()));
         let mut inbound = Inbound::new(socket);
         let mut greeting = [0; 2];
@@ -2085,18 +2088,11 @@ fn a_saved_hireling_joins_with_its_owner_and_returns_in_the_leave_save() {
     server.finished();
 }
 
-/// Games that `serve-control --debug-commands` puts into a chosen state through its `debug`
-/// command on standard input (a monster class next to a player, an item at its feet, a warp),
-/// with the players' clients over TCP/IP.
-mod debug_commands {
-    use std::{
-        io::{BufRead, BufReader},
-        process::{Child, ChildStdin, Command, Stdio},
-    };
-
-    use serde_json::{Map, Value, json};
-
+/// Stage gameplay on the frame thread while clients speak the legacy TCP protocol.
+mod session_commands {
     use super::*;
+    use d2_server::character::live_world::{DebugCommand, DebugReply, world_commands};
+    use serde_json::{Value, json};
 
     const WINDOW1: i64 = 392;
     const ROGUE_HIRELING: i64 = 271;
@@ -2113,129 +2109,100 @@ mod debug_commands {
     /// The progression an expansion character needs for Nightmare.
     const EXPANSION_NIGHTMARE_TITLE: u8 = 5;
 
-    /// `serve-control --debug-commands` as a child process.
+    struct Job {
+        name: String,
+        command: DebugCommand,
+        answer: mpsc::Sender<Result<DebugReply, String>>,
+    }
+
+    struct Commands(Receiver<Job>);
+
+    impl tcpip::SessionEvents for Commands {
+        fn debug_commands(&self, run: &mut tcpip::DebugRun<'_>) {
+            for job in self.0.try_iter() {
+                let _ = job.answer.send(run(&job.name, &job.command));
+            }
+        }
+    }
+
     struct ControlHost {
-        child: Child,
-        stdin: ChildStdin,
-        events: Receiver<Value>,
-        pending: VecDeque<Value>,
-        next_id: u32,
+        server: Server,
+        jobs: mpsc::Sender<Job>,
+    }
+
+    fn hosted(name: &str, difficulty: u8) -> HostedGame {
+        HostedGame {
+            name: name.as_bytes().to_vec(),
+            difficulty,
+            expansion: true,
+            hardcore: false,
+            edition: 3,
+            terror_zones: false,
+            terror_creator: None,
+        }
     }
 
     impl ControlHost {
-        fn start() -> Self {
-            let mut child = Command::new(env!("CARGO_BIN_EXE_d2-server"))
-                .arg("serve-control")
-                .arg("--data-dir")
-                .arg(data_dir())
-                .arg("--debug-commands")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(if env::var_os("D2_SERVER_TEST_LOG").is_some() {
-                    Stdio::inherit()
+        fn start(hosted: Option<HostedGame>) -> Self {
+            let data = tcpip::Preloaded::load(&DataRoot::legacy(data_dir())).unwrap();
+            let loading = tcpip::Loading::loaded(Arc::new(data));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let stop = StopHandle::until_owner_panics();
+            let host_stop = stop.clone();
+            let (jobs, inbox) = mpsc::channel();
+            let done = thread::spawn(move || {
+                let expected = if hosted.is_some() {
+                    tcpip::SessionEnd::LastPlayerLeft
                 } else {
-                    Stdio::null()
+                    tcpip::SessionEnd::CreatorLeft
+                };
+                let session = tcpip::Session {
+                    seats: 4,
+                    game_seed: Some(ROUTE_GAME_SEED),
+                    hosted,
+                };
+                let end = tcpip::serve_session(
+                    &loading,
+                    listener,
+                    session,
+                    &host_stop,
+                    &|_| Ok(()),
+                    None,
+                    &Commands(inbox),
+                    None,
+                )?;
+                assert_eq!(end, expected);
+                Ok(())
+            });
+            Self {
+                server: Server {
+                    address,
+                    stop,
+                    done,
+                },
+                jobs,
+            }
+        }
+
+        fn run(&self, name: &str, operation: Value) -> Result<Value, String> {
+            let command = world_commands::parse(operation.as_object().unwrap()).unwrap();
+            let (answer, result) = mpsc::channel();
+            self.jobs
+                .send(Job {
+                    name: name.to_owned(),
+                    command,
+                    answer,
                 })
-                .spawn()
-                .expect("start serve-control");
-            let stdin = child.stdin.take().unwrap();
-            let stdout = child.stdout.take().unwrap();
-            let (sender, events) = mpsc::channel();
-            thread::spawn(move || {
-                for line in BufReader::new(stdout).lines() {
-                    let Ok(line) = line else { return };
-                    let event = serde_json::from_str::<Value>(&line)
-                        .unwrap_or_else(|error| panic!("event line {line:?} is not JSON: {error}"));
-                    if sender.send(event).is_err() {
-                        return;
-                    }
-                }
-            });
-            let mut host = Self { child, stdin, events, pending: VecDeque::new(), next_id: 0 };
-            host.expect("ready", |event| event["event"] == "ready");
-            host
+                .unwrap();
+            let reply = result
+                .recv_timeout(SOCKET_TIMEOUT)
+                .expect("frame command reply")?;
+            Ok(Value::Object(world_commands::fields(reply)))
         }
 
-        fn send(&mut self, command: &Value) {
-            writeln!(self.stdin, "{command}").unwrap();
-            self.stdin.flush().unwrap();
-        }
-
-        /// The first event, waiting or already received, that `wanted` accepts.
-        fn expect(&mut self, what: &str, wanted: impl Fn(&Value) -> bool) -> Value {
-            let deadline = Instant::now() + LOAD_TIMEOUT;
-            loop {
-                if let Some(index) = self.pending.iter().position(&wanted) {
-                    return self.pending.remove(index).unwrap();
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                match self.events.recv_timeout(remaining) {
-                    Ok(event) => self.pending.push_back(event),
-                    Err(error) => panic!("no {what} ({error}); pending {:?}", self.pending),
-                }
-            }
-        }
-
-        /// Hosts a game (`game` null: the first client creates it) and returns where it listens.
-        fn host(&mut self, game: Value) -> SocketAddr {
-            self.send(&json!({"cmd": "host", "id": "h", "listen": "127.0.0.1:0",
-                              "game_seed": ROUTE_GAME_SEED, "game": game}));
-            let listening = self.expect("listening", |event| event["event"] == "listening");
-            listening["addr"].as_str().unwrap().parse().unwrap()
-        }
-
-        /// One `debug` command and its `debug` or `error` event.
-        fn debug(&mut self, operation: Value) -> Value {
-            self.next_id += 1;
-            let id = format!("d{}", self.next_id);
-            let mut command = Map::new();
-            command.insert("cmd".into(), json!("debug"));
-            command.insert("id".into(), json!(id));
-            command.extend(operation.as_object().unwrap().clone());
-            self.send(&Value::Object(command));
-            let answer = self.expect(&format!("the answer to {operation}"), |event| {
-                event["id"] == id.as_str() && (event["event"] == "debug" || event["event"] == "error")
-            });
-            eprintln!("debug: {operation} -> {answer}");
-            answer
-        }
-
-        /// A `debug` command that succeeds.
-        fn ok(&mut self, operation: Value) -> Value {
-            let answer = self.debug(operation.clone());
-            assert_eq!((&answer["event"], &answer["ok"]), (&json!("debug"), &json!(true)), "{operation}: {answer}");
-            answer
-        }
-
-        /// A `debug` command that fails with `code`.
-        fn fails(&mut self, operation: Value, code: &str) -> String {
-            let answer = self.debug(operation.clone());
-            assert_eq!((&answer["event"], &answer["code"]), (&json!("error"), &json!(code)), "{operation}: {answer}");
-            answer["message"].as_str().unwrap().to_owned()
-        }
-
-        /// Shutdown, bye and a clean exit.
-        fn finish(mut self) {
-            self.send(&json!({"cmd": "shutdown"}));
-            self.expect("bye", |event| event["event"] == "bye");
-            let deadline = Instant::now() + SOCKET_TIMEOUT;
-            loop {
-                if let Some(status) = self.child.try_wait().unwrap() {
-                    assert_eq!(status.code(), Some(0));
-                    return;
-                }
-                assert!(Instant::now() < deadline, "serve-control still runs after bye");
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
-    }
-
-    impl Drop for ControlHost {
-        fn drop(&mut self) {
-            if self.child.try_wait().ok().flatten().is_none() {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-            }
+        fn ok(&self, operation: Value) -> Value {
+            self.run("Alpha", operation).unwrap()
         }
     }
 
@@ -2263,7 +2230,7 @@ mod debug_commands {
     /// dies to the player's attacks and takes 1/32 of the player's life with it: the life the
     /// game keeps and the life the client is sent both drop by `life >> 5` at its death, and by
     /// nothing before it. An item spawned at the player's feet reaches the client as a ground
-    /// item. The command's failures answer with their codes.
+    /// item. An unknown player or monster class returns an error.
     #[test]
     #[ignore = "requires an installed Legacy Diablo II directory in D2_SERVER_TEST_DATA"]
     fn a_dying_window_takes_a_32nd_of_the_life_of_the_player_next_to_it() {
@@ -2277,9 +2244,8 @@ mod debug_commands {
             stats
         };
         let save = character_save_with("Alpha", 4, &stats, &player_list(&axe, &tables));
-        let mut host = ControlHost::start();
-        host.fails(json!({"op": "player", "name": "Alpha"}), "idle");
-        let address = host.host(Value::Null);
+        let host = ControlHost::start(None);
+        let address = host.server.address;
         let mut alpha = Client::connect("alpha", address);
         alpha.create("WindowGame", "Alpha", 4);
         alpha.expect_ready(EXPANSION_CLIENT_UPDATE);
@@ -2287,30 +2253,30 @@ mod debug_commands {
         alpha.join_act();
         alpha.expect_player("Alpha");
         alpha.settle(Duration::from_secs(1));
-        host.fails(json!({"op": "fly", "name": "Alpha"}), "bad-command");
-        host.fails(json!({"op": "warp", "name": "Alpha"}), "bad-command");
-        let nobody = host.fails(json!({"op": "player", "name": "Nobody"}), "debug");
+        let nobody = host.run("Nobody", json!({"op": "player"})).unwrap_err();
         assert_eq!(nobody, "no player Nobody in the game");
-        let unknown = host.fails(json!({"op": "spawn-monster", "name": "alpha", "class": 99_999}), "debug");
+        let unknown = host
+            .run("alpha", json!({"op": "spawn-monster", "class": 99_999}))
+            .unwrap_err();
         assert_eq!(unknown, "no monster class 99999");
 
-        let warped = host.ok(json!({"op": "warp", "name": "Alpha", "level": FORGOTTEN_TOWER}));
+        let warped = host.ok(json!({"op": "warp", "level": FORGOTTEN_TOWER}));
         assert_eq!(number(&warped, "level"), FORGOTTEN_TOWER, "the warp reaches the tower");
         alpha.settle(Duration::from_secs(2));
         alpha.pending.clear();
 
         // An item at the player's feet: the quest item drop path.
-        let item = host.ok(json!({"op": "spawn-item", "name": "Alpha", "code": "hp1"}));
+        let item = host.ok(json!({"op": "spawn-item", "code": "hp1"}));
         assert_eq!(item["code"], "hp1");
         let item_id = number(&item, "guid") as u32;
         alpha.expect("the 0x9C of the spawned potion", SOCKET_TIMEOUT, |message| {
             item_message(message).is_some_and(|(id, _, code, _)| id == item_id && code == Some(*b"hp1 "))
         });
 
-        let player = host.ok(json!({"op": "player", "name": "Alpha"}));
+        let player = host.ok(json!({"op": "player"}));
         let (px, py) = (number(&player, "x"), number(&player, "y"));
         let life_before = number(&player, "life");
-        let window = host.ok(json!({"op": "spawn-monster", "name": "Alpha", "class": WINDOW1, "dx": 2, "dy": 0}));
+        let window = host.ok(json!({"op": "spawn-monster", "class": WINDOW1, "dx": 2, "dy": 0}));
         let window_id = number(&window, "guid") as u32;
         assert_eq!(number(&window, "class"), WINDOW1);
         let near = (number(&window, "x") - px).abs().max((number(&window, "y") - py).abs());
@@ -2323,11 +2289,11 @@ mod debug_commands {
         let deadline = Instant::now() + KILL_BUDGET;
         loop {
             assert!(Instant::now() < deadline, "the window survives {KILL_BUDGET:?} of attacks");
-            let state = host.ok(json!({"op": "monster", "name": "Alpha", "guid": window_id}));
+            let state = host.ok(json!({"op": "monster", "guid": window_id}));
             if [MONSTER_MODE_DEATH, MONSTER_MODE_DEAD].contains(&number(&state, "mode")) {
                 break;
             }
-            let now = host.ok(json!({"op": "player", "name": "Alpha"}));
+            let now = host.ok(json!({"op": "player"}));
             assert_eq!(number(&now, "life"), life_before, "the living window does not hurt the player");
             alpha.send(ClientMessage::Cast(CastCommand {
                 hand: CastHand::Left,
@@ -2338,7 +2304,7 @@ mod debug_commands {
             alpha.settle(Duration::from_millis(300));
         }
         let expected = life_before - (life_before >> 5);
-        let after = host.ok(json!({"op": "player", "name": "Alpha"}));
+        let after = host.ok(json!({"op": "player"}));
         assert_eq!(number(&after, "life"), expected, "the death takes life >> 5 of {life_before}");
         let shown = (expected >> 8) as u16;
         alpha.expect("the 0x18 or 0x95 of the reduced life", SOCKET_TIMEOUT, |message| match message {
@@ -2350,9 +2316,7 @@ mod debug_commands {
         alpha.leave();
         alpha.expect_save("the leave save", SOCKET_TIMEOUT);
         alpha.expect_closed("the closed connection");
-        host.expect("host-ended", |event| event["event"] == "host-ended");
-        host.fails(json!({"op": "player", "name": "Alpha"}), "idle");
-        host.finish();
+        host.server.finished();
     }
 
     /// The expansion Nightmare `save`: progression 5 and the Nightmare act byte active.
@@ -2381,8 +2345,8 @@ mod debug_commands {
         assert_ne!(rogue_level, rogue_nightmare, "the class's columns differ");
         assert_ne!(rogue_level, moor_nightmare, "the area level differs");
 
-        let mut host = ControlHost::start();
-        let address = host.host(json!({"name": "NightGame", "difficulty": "nightmare"}));
+        let host = ControlHost::start(Some(hosted("NightGame", 1)));
+        let address = host.server.address;
         let mut alpha = Client::connect("alpha", address);
         alpha.join("Alpha", 0);
         let flags = alpha.expect("0x01", SOCKET_TIMEOUT, |message| matches!(message, ServerMessage::GameFlags(_)));
@@ -2395,10 +2359,10 @@ mod debug_commands {
         alpha.expect_player("Alpha");
         alpha.settle(Duration::from_secs(1));
 
-        let warped = host.ok(json!({"op": "warp", "name": "Alpha", "level": BLOOD_MOOR}));
+        let warped = host.ok(json!({"op": "warp", "level": BLOOD_MOOR}));
         assert_eq!(number(&warped, "level"), BLOOD_MOOR, "the warp reaches the Blood Moor");
-        let rogue = host.ok(json!({"op": "spawn-monster", "name": "Alpha", "class": ROGUE_HIRELING, "dx": 3}));
-        let zombie = host.ok(json!({"op": "spawn-monster", "name": "Alpha", "class": ZOMBIE1, "dy": 3}));
+        let rogue = host.ok(json!({"op": "spawn-monster", "class": ROGUE_HIRELING, "dx": 3}));
+        let zombie = host.ok(json!({"op": "spawn-monster", "class": ZOMBIE1, "dy": 3}));
         assert_eq!(number(&rogue, "class"), ROGUE_HIRELING);
         assert_eq!(number(&zombie, "class"), ZOMBIE1);
         assert_eq!(number(&rogue, "level"), rogue_level, "the hireling class reads the first column: {rogue}");
@@ -2413,15 +2377,14 @@ mod debug_commands {
         alpha.leave();
         alpha.expect_save("the leave save", SOCKET_TIMEOUT);
         alpha.expect_closed("the closed connection");
-        host.expect("host-ended", |event| event["event"] == "host-ended");
-        host.finish();
+        host.server.finished();
     }
 
     #[test]
     #[ignore = "requires an installed Legacy Diablo II directory in D2_SERVER_TEST_DATA"]
     fn spawn_corpse_places_selectable_dead_corpses_around_player() {
-        let mut host = ControlHost::start();
-        let address = host.host(json!({"name": "CorpseGame"}));
+        let host = ControlHost::start(Some(hosted("CorpseGame", 0)));
+        let address = host.server.address;
         let mut alpha = Client::connect("alpha", address);
         alpha.join("Alpha", 0);
         alpha.expect("0x01", SOCKET_TIMEOUT, |message| matches!(message, ServerMessage::GameFlags(_)));
@@ -2432,9 +2395,10 @@ mod debug_commands {
         alpha.expect_player("Alpha");
         alpha.settle(Duration::from_secs(1));
 
-        let warped = host.ok(json!({"op": "warp", "name": "Alpha", "level": BLOOD_MOOR}));
+        let warped = host.ok(json!({"op": "warp", "level": BLOOD_MOOR}));
         assert_eq!(number(&warped, "level"), BLOOD_MOOR);
-        let spawned = host.ok(json!({"op": "spawn-corpse", "name": "Alpha", "class": ZOMBIE1, "dx": 2, "dy": 0, "count": 3}));
+        let spawned =
+            host.ok(json!({"op": "spawn-corpse", "class": ZOMBIE1, "dx": 2, "dy": 0, "count": 3}));
         assert_eq!(number(&spawned, "class"), ZOMBIE1);
         assert_eq!(number(&spawned, "mode"), MONSTER_MODE_DEAD);
         assert_eq!(number(&spawned, "life"), 0);
@@ -2460,8 +2424,7 @@ mod debug_commands {
         alpha.leave();
         alpha.expect_save("the leave save", SOCKET_TIMEOUT);
         alpha.expect_closed("the closed connection");
-        host.expect("host-ended", |event| event["event"] == "host-ended");
-        host.finish();
+        host.server.finished();
     }
 }
 

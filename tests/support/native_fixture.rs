@@ -92,7 +92,7 @@ pub(super) fn native_tables(path: &Path) -> (d2r::Profile, NativeTables) {
     let mut source = DataSource::open_native_d2r(path).unwrap();
     let build = source.data_build().unwrap().unwrap();
     let profile = d2r::Profile::new(build, d2r::ALL_CAPABILITIES);
-    assert_eq!((profile.layout, profile.capabilities), (2, 0x9f));
+    assert_eq!((profile.layout, profile.capabilities), (2, 0x39f));
     profile.validate().unwrap();
     eprintln!("native D2R build {build} in {}", path.display());
     (profile, NativeTables::read(&mut source).unwrap())

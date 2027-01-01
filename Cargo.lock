@@ -611,6 +611,7 @@ dependencies = [
  "rustls",
  "same-file",
  "serde",
+ "serde_json",
  "stormlib-rs",
  "tempfile",
 ]

@@ -119,7 +119,7 @@ Usage:
   d2-server serve-control [--d2r] [--shared-stash] [--data-dir PATH] [--data legacy|d2r] [--mod-dir PATH]
       [--realm-proof-cert PATH --realm-proof-key PATH [--realm-proof-bans PATH] [--realm-proof-ttl SECONDS]
        [--realm-proof-login-limit N]]
-      [--d2r-unverified-build] [--debug-commands]
+      [--d2r-unverified-build]
 
 --data-dir selects the classic MPQ directory, a D2R installation (.build.info) or a complete
 extraction (data/global/dataversionbuild.txt). --data explicitly selects the layout. With no
@@ -346,9 +346,6 @@ goes to standard error. It reports ready once the data is read. Commands:
 With --d2r the game object also accepts \"terror_zones\" (true or false, defaults to true for each host)
 and an optional \"creator\" character name for the eligibility check.
 Events: ready, listening, game, player (joined, left), save, host-ended, status, error and bye.
---debug-commands also accepts {\"cmd\":\"debug\",\"id\":ID,\"op\":OP,\"name\":NAME,...}, answered by a
-debug event: OP is spawn-monster (class, dx, dy), spawn-item (code, quality, level), warp (level),
-player or monster (guid), run for the named player in the hosted game's next frame.
 One game runs at a time. shutdown, the end of standard input, Ctrl-C, closing the console window
 on Windows and an event output that can no longer be written end a running game as serve-tcpip
 does (every player gets its save), then bye follows. Exit status: 0 after bye, 1 when the data
@@ -1317,7 +1314,7 @@ fn serve_tcpip(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error
 
 fn serve_control(args: impl Iterator<Item = OsString>) -> ExitCode {
     use d2_server::control;
-    let (data_root, debug_commands, shared_stash, realm_proof_opts) =
+    let (data_root, shared_stash, realm_proof_opts) =
         match parse_control_config(args) {
             Ok(config) => config,
             Err(error) => {
@@ -1348,7 +1345,6 @@ fn serve_control(args: impl Iterator<Item = OsString>) -> ExitCode {
     let control = control::Control {
         data_root,
         server: env!("D2_SERVER_REVISION").to_owned(),
-        debug_commands,
     };
     let input = Box::new(io::BufReader::new(io::stdin()));
     ExitCode::from(control::run_with_options(
@@ -1426,23 +1422,21 @@ impl TcpipDataOptions {
 
 fn parse_control_config(
     mut args: impl Iterator<Item = OsString>,
-) -> Result<(DataRoot, bool, bool, RealmProofCliOptions), Box<dyn Error>> {
+) -> Result<(DataRoot, bool, RealmProofCliOptions), Box<dyn Error>> {
     let mut data = TcpipDataOptions::default();
     let mut realm_proof = RealmProofCliOptions::default();
     let mut unverified_build = false;
-    let mut debug_commands = false;
     while let Some(arg) = args.next() {
         if data.parse_option(&arg, &mut args)? || realm_proof.parse_option(&arg, &mut args, false)? {
             continue;
         }
         match arg.to_str() {
             Some("--d2r-unverified-build") => unverified_build = true,
-            Some("--debug-commands") => debug_commands = true,
             _ => return Err(format!("invalid serve-control option {arg:?}").into()),
         }
     }
     let shared_stash = data.shared_stash;
-    Ok((data.resolve(unverified_build)?, debug_commands, shared_stash, realm_proof))
+    Ok((data.resolve(unverified_build)?, shared_stash, realm_proof))
 }
 
 /// The event lines of serve-control get standard output to themselves: the process keeps a
@@ -1896,7 +1890,7 @@ mod tests {
         std::fs::create_dir(&base).unwrap();
         std::fs::write(base.join(".build.info"), "").unwrap();
         let path = base.as_os_str();
-        let (control, _, _, _) = super::parse_control_config(
+        let (control, _, _) = super::parse_control_config(
             ["--config-dir".into(), "tables".into(), "--data-dir".into(), path.to_owned()].into_iter(),
         ).unwrap();
         assert_eq!(control.kind, super::DataKind::D2r);

@@ -7,7 +7,6 @@ use crate::seed::Seed;
 /// Argument counts for min, max, rand, skill, miss, stat and sklvl.
 pub(crate) const CALC_METHOD_ARGS: [u8; 7] = [2, 2, 2, 2, 2, 2, 3];
 const STAT_PART_BASE: i32 = 1;
-const STAT_PART_MOD: i32 = 2;
 
 /// The `tohit` parameter reads attack rate.
 const STAT_TOHIT: i32 = 19;
@@ -231,8 +230,6 @@ impl<U: SkillUnit + ?Sized> CalcHost for Frame<'_, '_, U> {
                     self.calc.unit.attack_rate()
                 } else if b == STAT_PART_BASE {
                     self.calc.unit.base_stat(a as u32)
-                } else if b == STAT_PART_MOD {
-                    self.calc.unit.stat(a as u32).wrapping_sub(self.calc.unit.base_stat(a as u32))
                 } else {
                     self.calc.unit.stat(a as u32)
                 }
@@ -588,9 +585,9 @@ mod stat_part_tests {
     }
 
     #[test]
-    fn stat_part_selectors_read_total_base_and_added_values() {
+    fn stat_part_selectors_read_base_only_for_selector_one() {
         let rows = [SkillRow { native: true, ..Default::default() }];
-        for (label, mode, value) in [("accr", 0u8, 130), ("base", 1, 100), ("mod", 2, 30)] {
+        for (label, mode, value) in [("accr", 0u8, 130), ("base", 1, 100), ("mod", 2, 130)] {
             let code = [7, 0, 7, mode, 1, 5, 0];
             let mut unit = PartUnit(Seed::from_words(1, 2));
             assert_eq!(SkillCalc::new(&rows, &code, &mut unit).calc(0, 0, 1), value, "{label}");

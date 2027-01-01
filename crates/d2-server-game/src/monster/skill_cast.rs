@@ -942,7 +942,8 @@ impl Ctx<'_> {
             11..=14 => self.sorc_start(player, skill_id, level),
             29 | 31 | 35 | 36 | 37 => self.pal_start(player, skill_id, level),
             56..=58 => self.druid_start(player, skill_id, level),
-            32..=34 | 38..=41 | 67 => self.bar_start(player, skill_id, level),
+            32..=34 | 38..=41 => self.bar_start(player, skill_id, level),
+            67 if self.st.rules.native_d2r => self.bar_start(player, skill_id, level),
             68 if self.native_double_swing(&row) => self.bar_start(player, skill_id, level),
             22..=28 => self.ass_start(player, skill_id, level),
             15..=21 => self.nec_start(player, skill_id, level),
@@ -1112,7 +1113,8 @@ impl Ctx<'_> {
             11..=14 => self.sorc_start(unit, skill_id, level),
             29 | 31 | 35 | 36 | 37 => self.pal_start(unit, skill_id, level),
             56..=58 => self.druid_start(unit, skill_id, level),
-            32..=34 | 38..=41 | 67 => self.bar_start(unit, skill_id, level),
+            32..=34 | 38..=41 => self.bar_start(unit, skill_id, level),
+            67 if self.st.rules.native_d2r => self.bar_start(unit, skill_id, level),
             68 if self.native_double_swing(&row) => self.bar_start(unit, skill_id, level),
             22..=28 => self.ass_start(unit, skill_id, level),
             15..=21 => self.nec_start(unit, skill_id, level),
@@ -2331,7 +2333,7 @@ mod start_slot_tests {
     const MANA: i32 = 100 << 8;
 
     #[test]
-    fn frenzy_start_slot_67_is_table_driven_under_classic_rules() {
+    fn frenzy_start_slot_67_only_dispatches_under_native_rules() {
         let frenzy = SkillRow {
             native: true, flags: 0x400, srvstfunc: 67, srvdofunc: 9,
             srvmissile: [-1; 4], delay: -1, global_delay: -1, mana: 4, minmana: 4, ..Default::default()
@@ -2346,6 +2348,12 @@ mod start_slot_tests {
             area.st.combat.rules = Some(CombatRules { skills: skills.into(), ..Default::default() });
             area.st.units[PLAYER as usize].set(cstat::MANA, MANA);
             area.with_ctx(|ctx| {
+                if !native_d2r {
+                    // Unknown starts follow the classic fallback without a current-skill check.
+                    assert!(ctx.srv_start_skill(PLAYER, 50));
+                    assert!(ctx.start_item_effect_skill(PLAYER, 50, 1));
+                    return;
+                }
                 assert!(!ctx.srv_start_skill(PLAYER, 50), "native_d2r={native_d2r}: not the current skill");
                 assert_eq!(ctx.u(PLAYER).stat(cstat::MANA), MANA, "native_d2r={native_d2r}: a refused start is free");
                 ctx.st.combat.current_skill.insert(PLAYER, 50);
@@ -2353,7 +2361,7 @@ mod start_slot_tests {
                 assert_eq!(MANA - ctx.u(PLAYER).stat(cstat::MANA), 4 * 256, "native_d2r={native_d2r}");
                 assert!(ctx.start_item_effect_skill(PLAYER, 50, 1), "native_d2r={native_d2r}");
             });
-            assert_eq!(area.st.events.iter().filter(|e| matches!(e, Event::Unported { .. })).count(), 0, "native_d2r={native_d2r}");
+            assert_eq!(area.st.events.iter().filter(|e| matches!(e, Event::Unported { .. })).count(), usize::from(!native_d2r));
         }
     }
 }
