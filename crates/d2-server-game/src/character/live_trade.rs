@@ -761,7 +761,9 @@ fn live_stash_gold_checks_native_range_and_requires_town_to_close() {
             continue;
         }
         let tables = NativeTables::read(&mut source).unwrap();
-        let save = initialized_warlock();
+        let mut save = initialized_warlock();
+        // Leave space for deposits. The stock fixture starts with a full bank.
+        save.stats.stats.iter_mut().find(|stat| stat.id == super::STAT_GOLDBANK as u16).unwrap().value = Some(1_000);
         let name = save.name();
         let game = UploadGameSpec { char_name: &name, expansion: true, hardcore: true, difficulty: 0, ladder: false, is_bnet: false };
         let bytes = save.encode_native(tables.save_tables()).unwrap();
@@ -796,6 +798,7 @@ fn live_stash_gold_checks_native_range_and_requires_town_to_close() {
         };
         let carried = |w: &mut LiveWorld| w.area.st.loot.as_mut().unwrap().inventory(0).gold;
         let start_bank = bank(&world);
+        assert_eq!(start_bank, 1_000);
 
         // Within range in the stash's town room: deposit and withdraw succeed.
         {
