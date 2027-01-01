@@ -4,7 +4,7 @@ use d2_save::layout::{
     char_stats::{self, CharStat, CharStats},
     d2r_item_lists::Demon,
 };
-use d2_tables::{BaseColumns, DataProfile, SaveTables, StatColumns};
+use d2_tables::{BaseColumns, SaveTables, StatColumns};
 
 use super::skill_bind::BIND;
 use super::summon::{montype, uflag};
@@ -16,6 +16,7 @@ pub(crate) const DEMON_TYPE_STANDARD: u16 = 1;
 pub(crate) const DEMON_TYPE_SUPER_UNIQUE: u16 = 2;
 pub(crate) const DEMON_RECORD_LEN: usize = 90;
 const DEMON_NUM_STATS: u16 = 16;
+const STAT_END: u16 = 0x1ff;
 
 struct DemonTables<'a>(&'a dyn SaveTables);
 
@@ -26,10 +27,6 @@ impl SaveTables for DemonTables<'_> {
 
     fn stat(&self, id: u16) -> Option<StatColumns> {
         Some(StatColumns { csv_bits: 32, ..self.0.stat(id)? })
-    }
-
-    fn data_profile(&self) -> DataProfile {
-        self.0.data_profile()
     }
 }
 
@@ -73,6 +70,34 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
+fn scale_hp(hp: i32, from_max: i32, to_max: i32) -> i32 {
+    let from_max = from_max.max(1);
+    let to_max = to_max.max(1);
+    let hp = hp.clamp(1, from_max);
+    if from_max == to_max {
+        return hp;
+    }
+    if hp == from_max {
+        return to_max;
+    }
+    let scaled = (i64::from(hp) * i64::from(to_max) + i64::from(from_max) / 2) / i64::from(from_max);
+    (scaled as i32).clamp(1, to_max)
+}
+
+fn sanitize_umods(ids: impl IntoIterator<Item = u8>, rules: Option<&umod::UmodRules>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    for id in ids {
+        let valid = rules.map_or((1..=umod::MAX_UMOD_ID).contains(&id), |r| r.is_valid(id));
+        if valid && !out.contains(&id) {
+            out.push(id);
+            if out.len() == 9 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 impl BoundDemonSave {
     pub(crate) fn from_d2s(demon: &Demon, tables: &dyn SaveTables) -> Option<Self> {
         let rec = &demon.record;
@@ -90,7 +115,7 @@ impl BoundDemonSave {
         components.copy_from_slice(&rec[62..78]);
         let mut mon_umod = [0u8; 9];
         mon_umod.copy_from_slice(&rec[78..87]);
-        let stat_end = tables.data_profile().stat_id_terminator();
+        let stat_end = STAT_END;
         let decoded = CharStats::decode(&demon.stats, &char_stats::Params {}, &DemonTables(tables)).ok()?;
         let stats = decoded
             .stats
@@ -158,7 +183,7 @@ impl BoundDemonSave {
         record.extend_from_slice(&[0u8; 3]);
         debug_assert_eq!(record.len(), DEMON_RECORD_LEN);
 
-        let stat_end = tables.data_profile().stat_id_terminator();
+        let stat_end = STAT_END;
         let mut rows = Vec::with_capacity(self.stats.len() + 1);
         for &(id, param, value) in &self.stats {
             if id >= stat_end {
@@ -213,7 +238,8 @@ impl Area {
         let name_seed = self.st.combat.monskill.name_seed.get(&unit.id).copied().unwrap_or(0);
         let mut mon_umod = [0u8; 9];
         if let Some(umods) = summon.umods.get(&unit.id) {
-            for (dst, &src) in mon_umod.iter_mut().zip(umods.iter().filter(|&&u| u != 0)) {
+            let umod_rules = self.st.combat.rules.as_ref().map(|r| &r.monskill.umod);
+            for (dst, src) in mon_umod.iter_mut().zip(sanitize_umods(umods.iter().copied(), umod_rules)) {
                 *dst = src;
             }
         }
@@ -235,8 +261,9 @@ impl Area {
             player_count_difficulty: 0,
             player_count: unit.stat(stat::MONSTER_PLAYERCOUNT).max(1),
         });
-        let max_hp = unit.stat(stat::MAXHP).max(1);
-        let hp = unit.stat(stat::HITPOINTS).clamp(1, max_hp);
+        let effective_max_hp = unit.stat(stat::MAXHP).max(1);
+        let max_hp = unit.base_stats().get(&stat::MAXHP).copied().filter(|&v| v > 0).unwrap_or(effective_max_hp);
+        let hp = scale_hp(unit.stat(stat::HITPOINTS), effective_max_hp, max_hp);
         let level = unit.stat(stat::LEVEL).max(1);
         let exp = unit.stat(stat::EXPERIENCE);
         let bind_level = self
@@ -268,15 +295,22 @@ impl Area {
     }
 
     pub(crate) fn can_respawn_bound_demon(&self, saved: &BoundDemonSave) -> Option<(i32, Option<i16>)> {
-        let bind_row = self.st.combat.rules.as_ref()?.skills.get(BIND as usize)?;
-        if !self.st.rules.runs_d2r_added_content() || (bind_row.pettype as u8 as i32) <= 0 {
+        let combat_rules = self.st.combat.rules.as_ref()?;
+        let bind_row = combat_rules.skills.get(BIND as usize)?;
+        if !self.st.rules.native_d2r || (bind_row.pettype as u8 as i32) <= 0 {
             return None;
         }
         let resolved = match saved.demon_type {
-            DEMON_TYPE_STANDARD => Some((i32::from(saved.class_id), None)),
-            DEMON_TYPE_SUPER_UNIQUE => self
-                .super_unique_class_id(usize::from(saved.class_id))
-                .map(|class| (class, Some(saved.class_id as i16))),
+            DEMON_TYPE_STANDARD => {
+                if saved.mon_flags & montype::SUPERUNIQUE != 0 {
+                    eprintln!("live world: skipping saved standard bound demon with superunique flag");
+                    return None;
+                }
+                Some((i32::from(saved.class_id), None))
+            }
+            DEMON_TYPE_SUPER_UNIQUE => i16::try_from(saved.class_id)
+                .ok()
+                .and_then(|boss| self.super_unique_class_id(usize::from(saved.class_id)).map(|class| (class, Some(boss)))),
             other => {
                 eprintln!("live world: skipping saved bound demon with unknown demon_type {other}");
                 return None;
@@ -291,11 +325,13 @@ impl Area {
                 || !self.has_monstats_table()
                     && (self.st.rules.class.id == class_id
                         || self.st.classes.iter().any(|r| r.class.id == class_id)
-                        || self.st.combat.rules.as_ref().is_some_and(|r| {
-                            r.summon.classes.is_some() && class_id < r.summon.monstats_count
-                        })));
+                        || combat_rules.summon.classes.is_some() && class_id < combat_rules.summon.monstats_count));
         if !valid_class {
             eprintln!("live world: skipping saved bound demon with unknown monster class {class_id}");
+            return None;
+        }
+        if !combat_rules.summon.bind.allows(class_id, boss_no) {
+            eprintln!("live world: skipping saved bound demon class {class_id} (boss {boss_no:?}) not allowlisted by Bind Demon");
             return None;
         }
         Some((class_id, boss_no))
@@ -347,15 +383,13 @@ impl Ctx<'_> {
         let monster = push_monster_without_room(self.st, &spec);
         let unit = self.finish_monster_init(monster);
         let counts = self.st.class_rules(unit).class.components.counts;
-        if saved.components.iter().any(|&c| c != 0) {
-            let mut comps = [0u8; 16];
-            for (slot, (&raw, &limit)) in saved.components.iter().zip(counts.iter()).enumerate() {
-                if limit > 0 && raw < limit {
-                    comps[slot] = raw;
-                }
+        let mut comps = [0u8; 16];
+        for (slot, (&raw, &limit)) in saved.components.iter().zip(counts.iter()).enumerate() {
+            if limit > 0 && raw < limit {
+                comps[slot] = raw;
             }
-            self.um(unit).components = comps;
         }
+        self.um(unit).components = comps;
         if saved.origin.level_id != 0 {
             self.um(unit).level = Some(saved.origin.level_id as i32);
         }
@@ -408,7 +442,8 @@ impl Ctx<'_> {
 
         self.apply_summon_buffs(owner, unit, BIND, bind_level, 0);
         self.apply_summon_resist_passive(owner, unit);
-        let saved_umods: Vec<u8> = saved.mon_umod.iter().copied().filter(|&id| id != 0).collect();
+        let umod_rules = self.st.combat.rules.as_ref().map(|r| &r.monskill.umod);
+        let saved_umods = sanitize_umods(saved.mon_umod, umod_rules);
         for &umod in &saved_umods {
             if !self.st.combat.summon.umods.get(&unit).is_some_and(|ids| ids.contains(&umod)) {
                 self.init_umods(unit, umod, true);
@@ -435,7 +470,8 @@ impl Ctx<'_> {
         if let Some(exp) = saved.stat(stat::EXPERIENCE as u16) {
             self.um(unit).set(stat::EXPERIENCE, exp);
         }
-        if let Some(max_hp) = saved.stat(stat::MAXHP as u16).filter(|&v| v > 0) {
+        let saved_base_max = saved.stat(stat::MAXHP as u16).filter(|&v| v > 0);
+        if let Some(max_hp) = saved_base_max {
             self.um(unit).set(stat::MAXHP, max_hp);
         }
         match self.skill_calc_value(owner, row.calc[6], BIND, bind_level) {
@@ -447,8 +483,14 @@ impl Ctx<'_> {
             }
             _ => {}
         }
-        let max_hp = self.u(unit).stat(stat::MAXHP).max(1);
-        let hp = saved.stat(stat::HITPOINTS as u16).filter(|&v| v > 0).map_or(max_hp, |v| v.min(max_hp));
+        let effective_max_hp = self.u(unit).stat(stat::MAXHP).max(1);
+        let base_max_hp = saved_base_max
+            .or_else(|| self.u(unit).base_stats().get(&stat::MAXHP).copied().filter(|&v| v > 0))
+            .unwrap_or(effective_max_hp);
+        let hp = saved
+            .stat(stat::HITPOINTS as u16)
+            .filter(|&v| v > 0)
+            .map_or(effective_max_hp, |v| scale_hp(v, base_max_hp, effective_max_hp));
         self.um(unit).set(stat::HITPOINTS, hp);
 
         self.st.combat.summon.bound_origin.insert(unit, saved.origin);
@@ -471,7 +513,7 @@ mod tests {
     use crate::monster::live_tests::kill_award_area;
     use d2_gs::d2gs_messages::ServerMessage;
 
-    struct DemonTestTables(DataProfile);
+    struct DemonTestTables;
 
     impl SaveTables for DemonTestTables {
         fn base(&self, _: [u8; 4]) -> Option<BaseColumns> {
@@ -481,15 +523,11 @@ mod tests {
         fn stat(&self, id: u16) -> Option<StatColumns> {
             matches!(id, 6 | 7 | 12 | 13 | 351).then_some(StatColumns::default())
         }
-
-        fn data_profile(&self) -> DataProfile {
-            self.0
-        }
     }
 
     fn bind_area() -> Area {
         let mut area = kill_award_area();
-        area.st.rules.runtime_profile = crate::RuntimeProfile::d2r34_vanilla();
+        area.st.rules.native_d2r = true;
         let mut rows = vec![SkillRow::default(); BIND as usize + 1];
         let row = &mut rows[BIND as usize];
         row.native = true;
@@ -500,6 +538,7 @@ mod tests {
         let mut rules = CombatRules { skills: rows.into(), ..Default::default() };
         rules.summon.pet_types = vec![summon::PetTypeRow { basemax: 1, ..Default::default() }; 22];
         rules.summon.monstats_count = area.st.rules.class.id + 1;
+        rules.summon.bind = skill_bind::BindRules::allow_for_test([area.st.rules.class.id], []).into();
         area.st.combat.rules = Some(rules);
         area.st.combat.set_player_skill(0, BIND, 12);
         area
@@ -536,14 +575,12 @@ mod tests {
         assert_eq!(saved.stat(stat::LEVEL as u16), Some(37));
         assert_eq!(saved.stat(aura::MODIFIERLIST_LEVEL as u16), Some(12));
 
-        for profile in [DataProfile::D2r34Vanilla, DataProfile::D2r34Extended] {
-            let tables = DemonTestTables(profile);
-            let encoded = saved.to_d2s(&tables).unwrap();
-            assert_eq!(encoded.record.len(), DEMON_RECORD_LEN);
-            assert_eq!(usize::from(encoded.stats_size), encoded.stats.len());
-            let decoded = BoundDemonSave::from_d2s(&encoded, &tables).unwrap();
-            assert_eq!(decoded, saved, "{profile:?}");
-        }
+        let tables = DemonTestTables;
+        let encoded = saved.to_d2s(&tables).unwrap();
+        assert_eq!(encoded.record.len(), DEMON_RECORD_LEN);
+        assert_eq!(usize::from(encoded.stats_size), encoded.stats.len());
+        let decoded = BoundDemonSave::from_d2s(&encoded, &tables).unwrap();
+        assert_eq!(decoded, saved);
 
         let mut fresh = bind_area();
         let before_direct = fresh.st.combat.direct.len();
@@ -588,7 +625,181 @@ mod tests {
             assert_eq!(area.respawn_bound_demon(0, &bad, 888, (1, 2), (102, 100), 0), None);
         }
         let zero_class = Demon { stats_size: 4, record: vec![0; DEMON_RECORD_LEN], stats: vec![b'g', b'f', 0xff, 0x01] };
-        let parsed = BoundDemonSave::from_d2s(&zero_class, &DemonTestTables(DataProfile::D2r34Vanilla)).unwrap();
+        let parsed = BoundDemonSave::from_d2s(&zero_class, &DemonTestTables).unwrap();
         assert_eq!(area.can_respawn_bound_demon(&parsed), None);
+    }
+
+    #[test]
+    fn non_allowlisted_saved_demon_is_refused_without_panic() {
+        let mut area = bind_area();
+        let allowed_class = area.st.rules.class.id;
+        let unlisted_class = allowed_class + 1;
+        let mut unlisted_rules = area.st.rules.clone();
+        unlisted_rules.class.id = unlisted_class;
+        area.st.classes.push(unlisted_rules);
+        let mut su_bin = Vec::with_capacity(4 + 3 * 0x34);
+        su_bin.extend_from_slice(&3u32.to_le_bytes());
+        for (hc_idx, class) in [(0i32, unlisted_class), (1, allowed_class), (2, allowed_class)] {
+            let mut row = [0u8; 0x34];
+            row[4..8].copy_from_slice(&class.to_le_bytes());
+            row[8..12].copy_from_slice(&hc_idx.to_le_bytes());
+            su_bin.extend_from_slice(&row);
+        }
+        area.set_super_uniques(&su_bin);
+        let rules = area.st.combat.rules.as_mut().unwrap();
+        rules.summon.monstats_count = unlisted_class + 1;
+        rules.summon.bind = skill_bind::BindRules::allow_for_test([allowed_class], [(1, allowed_class)]).into();
+
+        // Standard unlisted class, unlisted superunique, mismatched superunique class, and unnumbered superunique are all refused.
+        for refused in [
+            BoundDemonSave { demon_type: DEMON_TYPE_STANDARD, class_id: unlisted_class as u16, ..Default::default() },
+            BoundDemonSave { demon_type: DEMON_TYPE_SUPER_UNIQUE, class_id: 0, mon_flags: montype::SUPERUNIQUE, ..Default::default() },
+            BoundDemonSave { demon_type: DEMON_TYPE_SUPER_UNIQUE, class_id: 2, mon_flags: montype::SUPERUNIQUE, ..Default::default() },
+            BoundDemonSave {
+                demon_type: DEMON_TYPE_STANDARD,
+                class_id: allowed_class as u16,
+                mon_flags: montype::SUPERUNIQUE,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(area.can_respawn_bound_demon(&refused), None);
+            assert_eq!(area.respawn_bound_demon(0, &refused, 889, (1, 2), (102, 100), 0), None);
+        }
+        let allowed_su = BoundDemonSave {
+            demon_type: DEMON_TYPE_SUPER_UNIQUE,
+            class_id: 1,
+            mon_flags: montype::SUPERUNIQUE | montype::UNIQUE,
+            ..Default::default()
+        };
+        assert_eq!(area.can_respawn_bound_demon(&allowed_su), Some((allowed_class, Some(1))));
+    }
+
+    #[test]
+    fn multi_rejoin_hp_is_stable_with_aura_and_temporary_max_life_buffs() {
+        use crate::monster::states::StatList;
+
+        let make_area = || {
+            let mut area = bind_area();
+            let rules = area.st.combat.rules.as_mut().unwrap();
+            let mut code = Vec::new();
+            let aura_calc = code.len() as i32;
+            code.extend([7, 50, 0]);
+            let skills = std::sync::Arc::make_mut(&mut rules.skills);
+            let row = &mut skills[BIND as usize];
+            row.calc = [-1; 10];
+            row.aurastat = [-1; 6];
+            row.aurastat[0] = stat::ITEM_MAXHP_PERCENT as i32;
+            row.aurastatcalc[0] = aura_calc;
+            rules.skill_code = code.into();
+            rules.summon.stat_events.resize(stat::ITEM_MAXHP_PERCENT as usize + 1, [0; 4]);
+            area
+        };
+
+        let mut area = make_area();
+        let class_id = area.st.rules.class.id;
+        let (base_max, aura_eff_max) = area.with_ctx(|ctx| {
+            let pet = 2;
+            ctx.um(pet).set(stat::MAXHP, 400 << 8);
+            ctx.assign_minion_owner(pet, Some(0), false, false);
+            ctx.set_owner_guid_and_type(pet, 0);
+            ctx.store_owner(pet, Some(0));
+            ctx.resummon_pet(0, Some(pet), 21, 1);
+            ctx.apply_summon_buffs(0, pet, BIND, 12, 0);
+            let post_base = ctx.u(pet).base_stats().get(&stat::MAXHP).copied().unwrap();
+            let post_eff = ctx.u(pet).stat(stat::MAXHP);
+            assert_eq!(post_eff, post_base + post_base / 2);
+            // Attach a temporary Battle Orders +50% max-life state on top of the +50% Bind Demon aura.
+            let mut bo = StatList::new(0, 0, UNIT_MONSTER, ctx.u(pet).guid);
+            bo.state = 32;
+            bo.set_stat(stat::ITEM_MAXHP_PERCENT, 50, 0);
+            ctx.um(pet).states.attach(bo);
+            ctx.set_state(pet, 32, true);
+            assert_eq!(ctx.u(pet).base_stats().get(&stat::MAXHP).copied(), Some(post_base));
+            assert_eq!(ctx.u(pet).stat(stat::MAXHP), post_base * 2);
+            ctx.um(pet).set(stat::HITPOINTS, post_base);
+            ctx.register_warlock_minion(pet, BIND, 12);
+            (post_base, post_eff)
+        });
+
+        let first_save = area.bound_demon_save_data(0).expect("bound demon saved");
+        assert_eq!(first_save.class_id, class_id as u16);
+        assert_eq!(first_save.stat(stat::MAXHP as u16), Some(base_max));
+        assert_eq!(first_save.stat(stat::HITPOINTS as u16), Some(base_max / 2));
+
+        let mut current_save = first_save.clone();
+        for cycle in 0..3 {
+            let mut rejoined = make_area();
+            let restored = rejoined
+                .respawn_bound_demon(0, &current_save, 700 + cycle, (5, 6), (102, 100), 0)
+                .expect("respawned");
+            let u = &rejoined.st.units[restored as usize];
+            assert_eq!(u.base_stats().get(&stat::MAXHP).copied(), Some(base_max), "cycle {cycle}");
+            assert_eq!(u.stat(stat::MAXHP), aura_eff_max, "cycle {cycle}");
+            assert_eq!(u.stat(stat::HITPOINTS), aura_eff_max / 2, "cycle {cycle}");
+            current_save = rejoined.bound_demon_save_data(0).expect("re-saved");
+            assert_eq!(current_save.stat(stat::MAXHP as u16), Some(base_max), "cycle {cycle}");
+            assert_eq!(current_save.stat(stat::HITPOINTS as u16), Some(base_max / 2), "cycle {cycle}");
+        }
+    }
+
+    #[test]
+    fn invalid_and_duplicate_umods_are_stripped_and_deduplicated() {
+        let mut area = bind_area();
+        let class_id = area.st.rules.class.id;
+        area.st.combat.rules.as_mut().unwrap().monskill.umod.constants = vec![0; 43];
+        let saved = BoundDemonSave {
+            demon_type: DEMON_TYPE_STANDARD,
+            class_id: class_id as u16,
+            mon_flags: montype::UNIQUE,
+            mon_umod: [0, 5, 99, 6, 5, 43, 27, 6, 255],
+            stats: vec![(stat::HITPOINTS as u16, 0, 100 << 8), (stat::MAXHP as u16, 0, 200 << 8)],
+            ..Default::default()
+        };
+        let restored = area
+            .respawn_bound_demon(0, &saved, 778, (11, 22), (102, 100), 0)
+            .expect("respawned with sanitized umods");
+        assert_eq!(area.st.combat.summon.umods.get(&restored).map(Vec::as_slice), Some(&[5u8, 6, 27][..]));
+        let resaved = area.bound_demon_save_data(0).expect("resaved");
+        assert_eq!(resaved.mon_umod, [5, 6, 27, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn all_zero_components_are_faithfully_restored_and_invalid_slots_clamped() {
+        let mut area = bind_area();
+        let class_id = area.st.rules.class.id;
+        area.st.rules.class.components.counts = [4; 16];
+        let seed = (11, 22);
+        let rolled = {
+            let probe = push_monster_without_room(
+                &mut area.st,
+                &SpawnSpec { guid: 770, x: 102, y: 100, seed, room: 0, class: Some(class_id), creation_level: None },
+            );
+            area.st.units[probe.id as usize].components
+        };
+        assert!(rolled.iter().any(|&c| c != 0), "fresh spawn should roll nonzero components for this seed");
+
+        let zero_saved = BoundDemonSave {
+            demon_type: DEMON_TYPE_STANDARD,
+            class_id: class_id as u16,
+            components: [0; 16],
+            stats: vec![(stat::HITPOINTS as u16, 0, 100 << 8), (stat::MAXHP as u16, 0, 100 << 8)],
+            ..Default::default()
+        };
+        let restored = area
+            .respawn_bound_demon(0, &zero_saved, 779, seed, (102, 100), 0)
+            .expect("respawned with all-zero components");
+        assert_eq!(area.st.units[restored as usize].components, [0; 16]);
+
+        let mixed_saved = BoundDemonSave {
+            demon_type: DEMON_TYPE_STANDARD,
+            class_id: class_id as u16,
+            components: [0, 3, 4, 255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            stats: vec![(stat::HITPOINTS as u16, 0, 100 << 8), (stat::MAXHP as u16, 0, 100 << 8)],
+            ..Default::default()
+        };
+        let restored_mixed = area
+            .respawn_bound_demon(0, &mixed_saved, 780, seed, (102, 100), 0)
+            .expect("respawned with mixed components");
+        assert_eq!(area.st.units[restored_mixed as usize].components, [0, 3, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
 }

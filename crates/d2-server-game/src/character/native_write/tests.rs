@@ -368,7 +368,7 @@ fn bound_demon_write_updates_clears_and_preserves_across_editions() {
     assert_eq!((cleared_sec.section_version, cleared_sec.present, &cleared_sec.demon), (1, 0, &None));
 
     // Non-Warlock / Edition-2 saves remain untouched on Some(None) and refuse Some(Some(_)).
-    let mut ed2 = unencoded_baseline();
+    let mut ed2 = baseline();
     ed2.head.header.class = 1;
     ed2.head.header.ladder = HeaderLadder::LadderV104(LadderV104 {
         save_times: vec![13; 6],

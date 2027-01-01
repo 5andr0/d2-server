@@ -192,6 +192,7 @@ dependencies = [
 [[package]]
 name = "casc-reader"
 version = "0.1.0"
+source = "git+https://github.com/5andr0/casc-reader-rs?rev=a8a694f8b15a308418768e1fab620c038dc3fa04#a8a694f8b15a308418768e1fab620c038dc3fa04"
 dependencies = [
  "flate2",
  "md-5",
@@ -455,10 +456,12 @@ dependencies = [
 [[package]]
 name = "d2-bits"
 version = "0.1.0"
+source = "git+https://github.com/5andr0/d2-proto?rev=dafc5b624252d76d9c900bddbc7b21590e0dc463#dafc5b624252d76d9c900bddbc7b21590e0dc463"
 
 [[package]]
 name = "d2-bnet"
 version = "0.1.0"
+source = "git+https://github.com/5andr0/d2-proto?rev=dafc5b624252d76d9c900bddbc7b21590e0dc463#dafc5b624252d76d9c900bddbc7b21590e0dc463"
 dependencies = [
  "d2-bits",
 ]
@@ -466,10 +469,12 @@ dependencies = [
 [[package]]
 name = "d2-compat"
 version = "0.1.0"
+source = "git+https://github.com/5andr0/d2-proto?rev=dafc5b624252d76d9c900bddbc7b21590e0dc463#dafc5b624252d76d9c900bddbc7b21590e0dc463"
 
 [[package]]
 name = "d2-gs"
 version = "0.1.0"
+source = "git+https://github.com/5andr0/d2-proto?rev=dafc5b624252d76d9c900bddbc7b21590e0dc463#dafc5b624252d76d9c900bddbc7b21590e0dc463"
 dependencies = [
  "crc32fast",
  "d2-bits",
@@ -483,6 +488,7 @@ dependencies = [
 [[package]]
 name = "d2-items"
 version = "0.1.0"
+source = "git+https://github.com/5andr0/d2-proto?rev=dafc5b624252d76d9c900bddbc7b21590e0dc463#dafc5b624252d76d9c900bddbc7b21590e0dc463"
 dependencies = [
  "d2-bits",
  "d2-tables",
@@ -491,6 +497,7 @@ dependencies = [
 [[package]]
 name = "d2-mod"
 version = "0.1.0"
+source = "git+https://github.com/5andr0/d2-proto?rev=dafc5b624252d76d9c900bddbc7b21590e0dc463#dafc5b624252d76d9c900bddbc7b21590e0dc463"
 dependencies = [
  "serde",
  "serde_json",
@@ -502,6 +509,7 @@ dependencies = [
 [[package]]
 name = "d2-mpq"
 version = "0.1.0"
+source = "git+https://github.com/5andr0/d2-proto?rev=dafc5b624252d76d9c900bddbc7b21590e0dc463#dafc5b624252d76d9c900bddbc7b21590e0dc463"
 dependencies = [
  "flate2",
 ]
@@ -509,6 +517,7 @@ dependencies = [
 [[package]]
 name = "d2-realm"
 version = "0.1.0"
+source = "git+https://github.com/5andr0/d2-proto?rev=dafc5b624252d76d9c900bddbc7b21590e0dc463#dafc5b624252d76d9c900bddbc7b21590e0dc463"
 dependencies = [
  "d2-bits",
 ]
@@ -516,6 +525,7 @@ dependencies = [
 [[package]]
 name = "d2-realm-tls"
 version = "0.1.0"
+source = "git+https://github.com/5andr0/d2-proto?rev=dafc5b624252d76d9c900bddbc7b21590e0dc463#dafc5b624252d76d9c900bddbc7b21590e0dc463"
 dependencies = [
  "d2-gs",
  "ed25519-dalek",
@@ -529,6 +539,7 @@ dependencies = [
 [[package]]
 name = "d2-save"
 version = "0.1.0"
+source = "git+https://github.com/5andr0/d2-proto?rev=dafc5b624252d76d9c900bddbc7b21590e0dc463#dafc5b624252d76d9c900bddbc7b21590e0dc463"
 dependencies = [
  "d2-bits",
  "d2-items",
@@ -618,6 +629,7 @@ dependencies = [
 [[package]]
 name = "d2-tables"
 version = "0.1.0"
+source = "git+https://github.com/5andr0/d2-proto?rev=dafc5b624252d76d9c900bddbc7b21590e0dc463#dafc5b624252d76d9c900bddbc7b21590e0dc463"
 dependencies = [
  "d2-bits",
  "d2-mpq",

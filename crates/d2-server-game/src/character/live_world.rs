@@ -2949,7 +2949,9 @@ impl LiveWorld {
                 }
             }
         }
-        if let Some(saved_demon) = player.native_items.as_ref().and_then(|native| native.demon.as_ref())
+        if self.area.st.rules.native_d2r
+            && self.game.clients[index].class == 7
+            && let Some(saved_demon) = player.native_items.as_ref().and_then(|native| native.demon.as_ref())
             && self.area.can_respawn_bound_demon(saved_demon).is_some()
         {
             let (demon_guid, seed) = self.create_monster_unit();
@@ -4749,7 +4751,7 @@ impl LiveWorld {
                     .map_err(|_| "cannot select native corpse".to_owned())
                     .and_then(|body| super::native_items::capture(&self.area, index, items, body)),
             );
-            if self.area.st.rules.runs_d2r_added_content() && self.game.clients[index].class == 7 {
+            if self.area.st.rules.native_d2r && self.game.clients[index].class == 7 {
                 save.bound_demon = Some(self.area.bound_demon_save_data(index));
             }
         } else if items_live {

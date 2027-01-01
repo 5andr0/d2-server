@@ -73,10 +73,17 @@ pub(crate) struct UmodRules {
     pub(crate) ce_damage_percent: Option<[i32; 3]>,
 }
 
+/// Highest unique-modifier ID supported by monster init and dispatch tables.
+pub(crate) const MAX_UMOD_ID: u8 = 42;
+
 impl UmodRules {
     /// Look up a modifier constant by index.
     pub(crate) fn constant(&self, id: i32) -> i32 {
         usize::try_from(id).ok().and_then(|i| self.constants.get(i)).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn is_valid(&self, id: u8) -> bool {
+        id >= 1 && id <= MAX_UMOD_ID && (self.constants.is_empty() || usize::from(id) < self.constants.len())
     }
 }
 

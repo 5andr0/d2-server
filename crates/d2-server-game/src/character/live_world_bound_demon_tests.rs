@@ -16,7 +16,7 @@ use crate::{
         live_world::{LiveData, LiveWorld},
         native_load::{NativeAdmission, NativeTables},
         native_starter,
-        native_write::{encode_save, write_native},
+        native_write::write_native,
     },
     data_source::DataRoot,
     egress::frame::STATE_IN_GAME,
@@ -68,15 +68,13 @@ impl Harness {
         bytes: &[u8],
         name: &str,
         edition: u8,
-        classic: bool,
     ) -> (NativeAdmission, crate::character::live_world::LiveSave) {
         let spec = UploadGameSpec { char_name: name, expansion: true, hardcore: false, difficulty: 0, ladder: false, is_bnet: false };
         let mut admission = NativeAdmission::from_network_save(bytes, &spec, edition, &self.tables).unwrap().unwrap();
         let uid = NonZeroU32::new(unit_id).unwrap();
         let ApplicationLoad::ReadyGrouped(load) = admission.load_for_peer(uid).unwrap() else { panic!("native load") };
         let player = admission.live_player(uid).unwrap();
-        let mut client = player.client.clone();
-        client.classic = classic;
+        let client = player.client.clone();
         world.admit(peer, client, &player, &load, admission.load_priming_at(), &queue_load_into).unwrap();
         let original = world.save_state(peer);
         (admission, original)
@@ -135,7 +133,7 @@ fn queued_peer_frames(world: &LiveWorld, peer: Peer) -> (Vec<ServerMessage>, Vec
 }
 
 #[test]
-fn bound_demon_persists_across_rejoin_for_d2r_and_classic_and_clears_on_death_or_consume() {
+fn bound_demon_persists_across_rejoin_and_clears_on_death_or_consume() {
     for root in native_roots() {
         let h = Harness::new(root);
         let tables = h.tables.save_tables();
@@ -152,11 +150,11 @@ fn bound_demon_persists_across_rejoin_for_d2r_and_classic_and_clears_on_death_or
             (BIND - 373) as usize
         };
         save.skills.ranks[bind_slot] = 14;
-        let warlock_bytes = encode_save(&save, tables).unwrap();
+        let warlock_bytes = save.encode_native(tables).unwrap();
 
         // Game 1: bind an elite Unique Fallen with affixes and partial HP, then leave and save.
         let mut world1 = h.world_for(&warlock_bytes, "Warlock", 3);
-        let (adm1, orig1) = h.admit_into(&mut world1, WARLOCK_PEER, 1, &warlock_bytes, "Warlock", 3, false);
+        let (adm1, orig1) = h.admit_into(&mut world1, WARLOCK_PEER, 1, &warlock_bytes, "Warlock", 3);
         step_until_in_game(&mut world1, 0);
         let bind_pet_type = world1.area.st.combat.rules.as_ref().unwrap().skills[BIND as usize].pettype as u8;
         assert!(bind_pet_type > 0);
@@ -205,14 +203,14 @@ fn bound_demon_persists_across_rejoin_for_d2r_and_classic_and_clears_on_death_or
         assert_eq!(decoded.stat(stat::MAXHP as u16), Some(300 << 8));
         assert_eq!(decoded.stat(351), Some(14));
 
-        // Game 2: test BOTH D2R Warlock + Classic observer AND Classic Warlock + D2R observer.
-        for (warlock_classic, observer_classic) in [(false, true), (true, false)] {
+        // Game 2: rejoin with Warlock and an Observer peer, verify respawn + replication.
+        {
             let mut world2 = h.world_for(&starter_observer, "Ally", 3);
-            let _ = h.admit_into(&mut world2, OBSERVER_PEER, 2, &starter_observer, "Ally", 3, observer_classic);
+            let _ = h.admit_into(&mut world2, OBSERVER_PEER, 2, &starter_observer, "Ally", 3);
             step_until_in_game(&mut world2, 0);
             world2.flush(OBSERVER_PEER, false);
 
-            let (adm2, orig2) = h.admit_into(&mut world2, WARLOCK_PEER, 1, &saved_with_demon, "Warlock", 3, warlock_classic);
+            let (adm2, orig2) = h.admit_into(&mut world2, WARLOCK_PEER, 1, &saved_with_demon, "Warlock", 3);
             step_until_in_game(&mut world2, 1);
 
             let owner = world2.area.st.units.iter().find(|u| u.kind == UNIT_PLAYER && u.client == Some(1)).unwrap();
@@ -229,7 +227,7 @@ fn bound_demon_persists_across_rejoin_for_d2r_and_classic_and_clears_on_death_or
             assert_eq!(world2.area.st.combat.summon.umods.get(&demon.id).map(Vec::as_slice), Some(&[5u8, 6, 27, 30][..]));
             assert_eq!(world2.area.bound_demon_save_data(1).and_then(|d| d.stat(351)), Some(14));
 
-            // Verify both Warlock and Observer (D2R and Classic) received 0x7A pet-add + 0xAC AssignNpc with umods.
+            // Verify both Warlock and Observer received 0x7A pet-add + 0xAC AssignNpc with umods.
             let demon_counts = CountsTables(world2.area.st.class_rules(demon.id).class.components.counts);
             for peer in [WARLOCK_PEER, OBSERVER_PEER] {
                 let (msgs, native) = queued_peer_frames(&world2, peer);
@@ -243,7 +241,7 @@ fn bound_demon_persists_across_rejoin_for_d2r_and_classic_and_clears_on_death_or
                                 && p.owner_id == 1
                                 && p.pet_id == demon_guid
                     )),
-                    "missing 0x7A pet-add for {peer:?} (warlock_classic={warlock_classic}, observer_classic={observer_classic})"
+                    "missing 0x7A pet-add for {peer:?}"
                 );
                 let assign = msgs
                     .iter()
@@ -289,7 +287,7 @@ fn bound_demon_persists_across_rejoin_for_d2r_and_classic_and_clears_on_death_or
             assert_eq!((dead_sec.section_version, dead_sec.present, &dead_sec.demon), (1, 0, &None));
 
             let mut world3 = h.world_for(&saved_dead, "Warlock", 3);
-            let _ = h.admit_into(&mut world3, WARLOCK_PEER, 1, &saved_dead, "Warlock", 3, warlock_classic);
+            let _ = h.admit_into(&mut world3, WARLOCK_PEER, 1, &saved_dead, "Warlock", 3);
             step_until_in_game(&mut world3, 0);
             let owner3 = world3.area.st.units.iter().find(|u| u.kind == UNIT_PLAYER && u.client == Some(0)).unwrap().id;
             assert!(world3.area.bound_demon_save_data(0).is_none());
@@ -328,9 +326,9 @@ fn bound_demon_persists_across_rejoin_for_d2r_and_classic_and_clears_on_death_or
             padding: 0,
             demon: Some(su_demon.to_d2s(tables).unwrap()),
         });
-        let su_bytes = encode_save(&su_save, tables).unwrap();
+        let su_bytes = su_save.encode_native(tables).unwrap();
         let mut su_world = h.world_for(&su_bytes, "Warlock", 3);
-        let _ = h.admit_into(&mut su_world, WARLOCK_PEER, 1, &su_bytes, "Warlock", 3, false);
+        let _ = h.admit_into(&mut su_world, WARLOCK_PEER, 1, &su_bytes, "Warlock", 3);
         step_until_in_game(&mut su_world, 0);
         let owner = su_world.area.st.units.iter().find(|u| u.kind == UNIT_PLAYER && u.client == Some(0)).unwrap();
         let su_guid = su_world.area.st.combat.summon.pets[&owner.id][usize::from(bind_pet_type)].pets[0];
@@ -349,11 +347,15 @@ fn bound_demon_persists_across_rejoin_for_d2r_and_classic_and_clears_on_death_or
         assert!(su_unique.superunique);
         assert_eq!(su_unique.superunique_id, Some(SuperUniqueId(RAKANISHU_BOSS_NO)));
 
-        // Invalid/unknown monster_id in DemonSection: login succeeds cleanly without panic or invalid spawn.
+        // Invalid, unknown, or non-allowlisted monster_id (boss/NPC/undead) in DemonSection: login succeeds without spawn.
         for bad_demon in [
             BoundDemonSave { demon_type: DEMON_TYPE_STANDARD, class_id: 50_000, ..Default::default() },
             BoundDemonSave { demon_type: DEMON_TYPE_SUPER_UNIQUE, class_id: 999, ..Default::default() },
             BoundDemonSave { demon_type: 99, class_id: 1, ..Default::default() },
+            BoundDemonSave { demon_type: DEMON_TYPE_STANDARD, class_id: 243, ..Default::default() },
+            BoundDemonSave { demon_type: DEMON_TYPE_STANDARD, class_id: 156, ..Default::default() },
+            BoundDemonSave { demon_type: DEMON_TYPE_STANDARD, class_id: 148, ..Default::default() },
+            BoundDemonSave { demon_type: DEMON_TYPE_STANDARD, class_id: 0, ..Default::default() },
         ] {
             let mut bad_save = D2rSave::parse_native(&warlock_bytes, tables).unwrap();
             bad_save.items.tail.as_mut().unwrap().demon = Some(DemonSection {
@@ -362,20 +364,70 @@ fn bound_demon_persists_across_rejoin_for_d2r_and_classic_and_clears_on_death_or
                 padding: 0,
                 demon: Some(bad_demon.to_d2s(tables).unwrap()),
             });
-            let bad_bytes = encode_save(&bad_save, tables).unwrap();
+            let bad_bytes = bad_save.encode_native(tables).unwrap();
             let mut bad_world = h.world_for(&bad_bytes, "Warlock", 3);
-            let _ = h.admit_into(&mut bad_world, WARLOCK_PEER, 1, &bad_bytes, "Warlock", 3, false);
+            let _ = h.admit_into(&mut bad_world, WARLOCK_PEER, 1, &bad_bytes, "Warlock", 3);
             step_until_in_game(&mut bad_world, 0);
             assert!(bad_world.area.bound_demon_save_data(0).is_none());
         }
 
-        // Non-Warlock Edition-3 and Edition-2 saves round-trip completely unchanged.
+        // Temporary max-life buffs (e.g. Battle Orders) do not leak into base HP across consecutive rejoins.
+        let mut bo_world = h.world_for(&saved_with_demon, "Warlock", 3);
+        let (adm_bo, orig_bo) = h.admit_into(&mut bo_world, WARLOCK_PEER, 1, &saved_with_demon, "Warlock", 3);
+        step_until_in_game(&mut bo_world, 0);
+        let bo_owner = bo_world.area.st.units.iter().find(|u| u.kind == UNIT_PLAYER && u.client == Some(0)).unwrap().id;
+        let bo_guid = bo_world.area.st.combat.summon.pets[&bo_owner][usize::from(bind_pet_type)].pets[0];
+        let (base_before_bo, eff_before_bo, hp_before_bo) = bo_world.area.with_ctx(|ctx| {
+            let id = ctx.st.units.iter().find(|u| u.kind == UNIT_MONSTER && u.guid == bo_guid).unwrap().id;
+            let base = ctx.u(id).base_stats().get(&stat::MAXHP).copied().unwrap();
+            let eff = ctx.u(id).stat(stat::MAXHP);
+            let hp = ctx.u(id).stat(stat::HITPOINTS);
+            let mut bo = crate::monster::states::StatList::new(0, 0, UNIT_MONSTER, bo_guid);
+            bo.state = 32;
+            bo.set_stat(stat::ITEM_MAXHP_PERCENT, 50, 0);
+            ctx.um(id).states.attach(bo);
+            ctx.um(id).rescale_resource(stat::HITPOINTS, stat::MAXHP, eff);
+            assert!(ctx.u(id).stat(stat::MAXHP) > eff);
+            (base, eff, hp)
+        });
+        bo_world.depart(WARLOCK_PEER, LiveDeparture::Left);
+        let mut cycle_bytes = write_native(adm_bo.save(), &orig_bo, &bo_world.save_state(WARLOCK_PEER), 0, tables).unwrap();
+        for cycle in 0..2 {
+            let mut next_world = h.world_for(&cycle_bytes, "Warlock", 3);
+            let (adm_n, orig_n) = h.admit_into(&mut next_world, WARLOCK_PEER, 1, &cycle_bytes, "Warlock", 3);
+            step_until_in_game(&mut next_world, 0);
+            let o = next_world.area.st.units.iter().find(|u| u.kind == UNIT_PLAYER && u.client == Some(0)).unwrap().id;
+            let g = next_world.area.st.combat.summon.pets[&o][usize::from(bind_pet_type)].pets[0];
+            let d = next_world.area.st.units.iter().find(|u| u.kind == UNIT_MONSTER && u.guid == g).unwrap();
+            assert_eq!(d.base_stats().get(&stat::MAXHP).copied(), Some(base_before_bo), "cycle {cycle}");
+            assert_eq!(d.stat(stat::MAXHP), eff_before_bo, "cycle {cycle}");
+            assert_eq!(d.stat(stat::HITPOINTS), hp_before_bo, "cycle {cycle}");
+            next_world.depart(WARLOCK_PEER, LiveDeparture::Left);
+            cycle_bytes = write_native(adm_n.save(), &orig_n, &next_world.save_state(WARLOCK_PEER), 0, tables).unwrap();
+        }
+
+        // Edition-3 non-Warlock carrying a populated DemonSection does not respawn a demon and preserves its section.
         let ed3_sorc = h.starter("Sorceress", 1, 3);
         let mut world_s3 = h.world_for(&ed3_sorc, "Sorceress", 3);
-        let (adm_s3, orig_s3) = h.admit_into(&mut world_s3, WARLOCK_PEER, 1, &ed3_sorc, "Sorceress", 3, false);
+        let spec_s3 = UploadGameSpec { char_name: "Sorceress", expansion: true, hardcore: false, difficulty: 0, ladder: false, is_bnet: false };
+        let mut adm_s3 = NativeAdmission::from_network_save(&ed3_sorc, &spec_s3, 3, &h.tables).unwrap().unwrap();
+        let uid_s3 = NonZeroU32::new(1).unwrap();
+        let ApplicationLoad::ReadyGrouped(load_s3) = adm_s3.load_for_peer(uid_s3).unwrap() else { panic!("native load") };
+        let mut player_s3 = adm_s3.live_player(uid_s3).unwrap();
+        player_s3.native_items.as_mut().unwrap().demon = Some(seed_demon.clone());
+        let client_s3 = player_s3.client.clone();
+        world_s3.admit(WARLOCK_PEER, client_s3, &player_s3, &load_s3, adm_s3.load_priming_at(), &queue_load_into).unwrap();
+        let orig_s3 = world_s3.save_state(WARLOCK_PEER);
         step_until_in_game(&mut world_s3, 0);
+        assert!(world_s3.area.bound_demon_save_data(0).is_none());
+        assert!(!queued_peer_frames(&world_s3, WARLOCK_PEER).0.iter().any(|m| matches!(
+            m,
+            ServerMessage::PetUpdate(p) if p.add == 1 && p.pet_type == bind_pet_type
+        )));
         world_s3.depart(WARLOCK_PEER, LiveDeparture::Left);
-        let out_s3 = write_native(adm_s3.save(), &orig_s3, &world_s3.save_state(WARLOCK_PEER), 0, tables).unwrap();
+        let live_s3 = world_s3.save_state(WARLOCK_PEER);
+        assert_eq!(live_s3.bound_demon, None);
+        let out_s3 = write_native(adm_s3.save(), &orig_s3, &live_s3, 0, tables).unwrap();
         let parsed_s3 = D2rSave::parse_native(&out_s3, tables).unwrap();
         assert_eq!(parsed_s3.items.tail.as_ref().unwrap().demon, adm_s3.save().items.tail.as_ref().unwrap().demon);
 
@@ -384,7 +436,7 @@ fn bound_demon_persists_across_rejoin_for_d2r_and_classic_and_clears_on_death_or
         let h2 = Harness::new(base_root);
         let ed2_sorc = h2.starter("Sorceress", 1, 2);
         let mut world_s2 = h2.world_for(&ed2_sorc, "Sorceress", 2);
-        let (adm_s2, orig_s2) = h2.admit_into(&mut world_s2, WARLOCK_PEER, 1, &ed2_sorc, "Sorceress", 2, false);
+        let (adm_s2, orig_s2) = h2.admit_into(&mut world_s2, WARLOCK_PEER, 1, &ed2_sorc, "Sorceress", 2);
         step_until_in_game(&mut world_s2, 0);
         world_s2.depart(WARLOCK_PEER, LiveDeparture::Left);
         let out_s2 = write_native(adm_s2.save(), &orig_s2, &world_s2.save_state(WARLOCK_PEER), 0, h2.tables.save_tables()).unwrap();
