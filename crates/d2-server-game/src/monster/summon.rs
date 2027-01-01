@@ -349,6 +349,8 @@ pub(crate) struct SummonState {
     pub(crate) telekinesis_done: Vec<(usize, u32)>,
     /// Poison applications and regeneration ticks.
     pub(crate) poison_log: Vec<super::poison::PoisonEvent>,
+    /// Original spawn metadata for restored bound demons so re-saving preserves record fields.
+    pub(crate) bound_origin: BTreeMap<UnitId, super::bound_demon::BoundDemonOrigin>,
 }
 
 impl CombatState {
@@ -764,6 +766,7 @@ impl Ctx<'_> {
         summon.flags.remove(&unit);
         summon.umods.remove(&unit);
         summon.life_sent.remove(&unit);
+        summon.bound_origin.remove(&unit);
         // In-flight effects also check this set when resolving a retained unit index.
         summon.freed.insert(unit);
         self.free_unit_nodes(unit);

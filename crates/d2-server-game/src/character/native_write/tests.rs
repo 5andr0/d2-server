@@ -320,3 +320,73 @@ fn hand_indices_exclude_the_cursor_and_skill_ids_cannot_wrap() {
         assert!(checkpoint(&save, &live).is_err());
     }
 }
+
+#[test]
+fn bound_demon_write_updates_clears_and_preserves_across_editions() {
+    use crate::monster::live::combat::bound_demon::{BoundDemonOrigin, BoundDemonSave, DEMON_TYPE_STANDARD};
+
+    struct DemonTables;
+    impl SaveTables for DemonTables {
+        fn base(&self, code: [u8; 4]) -> Option<BaseColumns> {
+            Tables.base(code)
+        }
+        fn stat(&self, id: u16) -> Option<StatColumns> {
+            match id {
+                7 | 351 => Some(StatColumns { csv_bits: 32, ..Default::default() }),
+                _ => Tables.stat(id),
+            }
+        }
+    }
+
+    let sample_demon = BoundDemonSave {
+        demon_type: DEMON_TYPE_STANDARD,
+        class_id: 20,
+        name_seed: 0x4567,
+        mon_flags: 0x08,
+        origin: BoundDemonOrigin { num_stats: 16, difficulty: 1, game_version: 3, game_type: 3, level_id: 2, monster_level: 25, player_count: 1, ..Default::default() },
+        components: [0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        mon_umod: [5, 6, 27, 30, 0, 0, 0, 0, 0],
+        stats: vec![(6, 0, 120 << 8), (7, 0, 200 << 8), (12, 0, 25), (13, 0, 5000), (351, 0, 14)],
+    };
+
+    let base = baseline();
+    let written = write_native(&base, &LiveSave::default(), &LiveSave { bound_demon: Some(Some(sample_demon.clone())), ..Default::default() }, 1, &DemonTables).unwrap();
+    let parsed = D2rSave::parse_native(&written, &DemonTables).unwrap();
+    let section = parsed.items.tail.as_ref().unwrap().demon.as_ref().unwrap();
+    assert_eq!((section.section_version, section.present), (1, 1));
+    let decoded = BoundDemonSave::from_d2s(section.demon.as_ref().unwrap(), &DemonTables).unwrap();
+    assert_eq!(decoded, sample_demon);
+
+    // Partial/offline LiveSave (bound_demon: None) preserves the saved DemonSection verbatim.
+    let kept = write_native(&parsed, &LiveSave::default(), &LiveSave { stats: vec![(4, 0)], ..Default::default() }, 1, &DemonTables).unwrap();
+    assert_eq!(kept, written);
+
+    // Authoritative empty snapshot (bound_demon: Some(None)) clears DemonSection.
+    let cleared = write_native(&parsed, &LiveSave::default(), &LiveSave { bound_demon: Some(None), ..Default::default() }, 1, &DemonTables).unwrap();
+    let parsed_cleared = D2rSave::parse_native(&cleared, &DemonTables).unwrap();
+    let cleared_sec = parsed_cleared.items.tail.as_ref().unwrap().demon.as_ref().unwrap();
+    assert_eq!((cleared_sec.section_version, cleared_sec.present, &cleared_sec.demon), (1, 0, &None));
+
+    // Non-Warlock / Edition-2 saves remain untouched on Some(None) and refuse Some(Some(_)).
+    let mut ed2 = unencoded_baseline();
+    ed2.head.header.class = 1;
+    ed2.head.header.ladder = HeaderLadder::LadderV104(LadderV104 {
+        save_times: vec![13; 6],
+        experiences: vec![37; 6],
+        game_version: 2,
+        ..Default::default()
+    });
+    ed2.items.tail.as_mut().unwrap().demon = None;
+    let ed2_bytes = ed2.encode_native(&Tables).unwrap();
+    let ed2 = D2rSave::parse_native(&ed2_bytes, &Tables).unwrap();
+    assert_eq!(
+        write_native(&ed2, &LiveSave::default(), &LiveSave { bound_demon: Some(None), ..Default::default() }, 1, &Tables).unwrap(),
+        ed2_bytes
+    );
+    assert_eq!(
+        write_native(&ed2, &LiveSave::default(), &LiveSave { bound_demon: Some(Some(sample_demon)), ..Default::default() }, 1, &Tables)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+}

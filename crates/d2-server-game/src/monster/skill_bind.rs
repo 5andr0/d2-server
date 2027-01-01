@@ -8,7 +8,7 @@ use crate::monster::states::{Expire, StatList};
 use d2_tables::table::Table;
 use summon::{montype, uflag};
 
-pub(super) const BIND: i32 = 382;
+pub(crate) const BIND: i32 = 382;
 const DEATH_MARK: i32 = 375;
 const ENEMY_IN_SIGHT: u32 = 0x8782;
 const CHANNEL_MAKER: usize = 723;

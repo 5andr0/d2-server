@@ -2,7 +2,10 @@
 
 use std::{collections::BTreeSet, io};
 
-use d2_save::{d2r::D2rSave, layout::char_stats::CharStat};
+use d2_save::{
+    d2r::{D2rSave, game_version},
+    layout::{char_stats::CharStat, d2r_item_lists::DemonSection},
+};
 use d2_tables::SaveTables;
 
 use super::{live_world::LiveSave, native_items, persistence::advance_title};
@@ -40,6 +43,7 @@ pub fn write_native(
     }
     patch_progress(&mut save, live, difficulty)?;
     native_items::apply(&mut save, original, live, tables)?;
+    patch_demon(&mut save, original, live, tables)?;
     patch_bindings(&mut save, live)?;
 
     // The native codec also checks that the encoded fields (including padding
@@ -153,6 +157,40 @@ fn patch_progress(save: &mut D2rSave, live: &LiveSave, difficulty: u8) -> io::Re
         }
         first.copy_from_slice(&banks.spoken.to_le_bytes());
         second.copy_from_slice(&banks.intro2.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn patch_demon(save: &mut D2rSave, original: &LiveSave, live: &LiveSave, tables: &dyn SaveTables) -> io::Result<()> {
+    let Some(bound) = &live.bound_demon else {
+        return Ok(());
+    };
+    if save.game_version() != game_version::WARLOCK || save.class() != 7 {
+        if bound.is_some() {
+            return Err(invalid("bound demon requires an edition 3 Warlock save"));
+        }
+        return Ok(());
+    }
+    let tail = save.items.tail.as_mut().ok_or_else(|| invalid("missing native expansion tail"))?;
+    match bound {
+        Some(demon) => {
+            if original.bound_demon.as_ref() == Some(bound)
+                && tail.demon.as_ref().is_some_and(|section| section.present == 1 && section.demon.is_some())
+            {
+                return Ok(());
+            }
+            tail.demon = Some(DemonSection {
+                section_version: 1,
+                present: 1,
+                padding: 0,
+                demon: Some(demon.to_d2s(tables)?),
+            });
+        }
+        None => {
+            if tail.demon.as_ref().is_none_or(|section| section.present != 0 || section.demon.is_some()) {
+                tail.demon = Some(DemonSection { section_version: 1, present: 0, padding: 0, demon: None });
+            }
+        }
     }
     Ok(())
 }

@@ -45,6 +45,14 @@ impl Ctx<'_> {
 }
 
 impl WarlockEvents {
+    pub(crate) fn minion_level(&self, guid: u32) -> Option<i32> {
+        self.summons.get(&guid).map(|&(_, _, level)| level)
+    }
+
+    pub(crate) fn forget_minion(&mut self, guid: u32) {
+        self.summons.remove(&guid);
+    }
+
     /// Drain alongside direct combat messages, before joining clients enter the game.
     pub(super) fn flush_successes(&mut self, game: &mut Game) {
         for (owner, rooms, packet) in self.successes.drain(..) {

@@ -320,6 +320,70 @@ fn interrupted(mut area: Area) {
     });
 }
 
+fn bound_demon_save_and_respawn_round_trip(combat: &CombatRules, superuniques: &[u8]) {
+    use crate::monster::live::combat::bound_demon::{DEMON_TYPE_STANDARD, DEMON_TYPE_SUPER_UNIQUE};
+
+    let mut area = fixture(combat);
+    area.set_super_uniques(superuniques);
+    let (pet, max_hp, partial_hp) = area.with_ctx(|ctx| {
+        ctx.st.combat.set_player_skill(OWNER, BIND, 16);
+        let enemy = fallen(ctx, 105);
+        ctx.set_monster_data_flags(enemy, montype::UNIQUE, true);
+        ctx.st.combat.monskill.name_seed.insert(enemy, 0x4242);
+        ctx.um(OWNER).seed = Seed::from_words(0, 1);
+        release(ctx, enemy);
+        assert_eq!(ctx.ai_owner(enemy), Some(OWNER));
+        let max = ctx.u(enemy).stat(stat::MAXHP);
+        let partial = (max / 2).max(256);
+        ctx.um(enemy).set(stat::HITPOINTS, partial);
+        (enemy, max, partial)
+    });
+    let saved = area.bound_demon_save_data(0).expect("standard bound demon captured");
+    assert_eq!((saved.demon_type, saved.class_id, saved.name_seed), (DEMON_TYPE_STANDARD, 20, 0x4242));
+    assert_eq!(saved.mon_flags & montype::UNIQUE, montype::UNIQUE);
+    assert_eq!(saved.stat(stat::HITPOINTS as u16), Some(partial_hp));
+    assert_eq!(saved.stat(stat::MAXHP as u16), Some(max_hp));
+    assert_eq!(saved.stat(aura::MODIFIERLIST_LEVEL as u16), Some(16));
+
+    let mut rejoined = fixture(combat);
+    rejoined.set_super_uniques(superuniques);
+    let restored = rejoined.respawn_bound_demon(0, &saved, 9001, (7, 8), (103, 100), 0).expect("standard demon respawned");
+    assert_eq!(rejoined.st.units[restored as usize].class_id, 20);
+    assert_eq!(rejoined.st.units[restored as usize].stat(stat::MAXHP), max_hp);
+    assert_eq!(rejoined.st.units[restored as usize].stat(stat::HITPOINTS), partial_hp);
+    assert_eq!(rejoined.st.combat.monskill.name_seed.get(&restored).copied(), Some(0x4242));
+    assert_eq!(rejoined.st.combat.warlock.minion_level(9001), Some(16));
+    assert_eq!(rejoined.bound_demon_save_data(0), Some(saved));
+
+    // Consuming clears the saved bound demon cleanly.
+    rejoined.with_ctx(|ctx| assert!(cast(ctx, 381, Some(restored))));
+    assert_eq!(rejoined.bound_demon_save_data(0), None);
+    let _ = pet;
+
+    // SuperUnique Rakanishu (boss_no = 3) also round-trips cleanly.
+    let mut su_area = fixture(combat);
+    su_area.set_super_uniques(superuniques);
+    su_area.with_ctx(|ctx| {
+        ctx.st.combat.set_player_skill(OWNER, BIND, 20);
+        let boss = fallen(ctx, 105);
+        ctx.set_monster_data_flags(boss, montype::SUPERUNIQUE | montype::UNIQUE, true);
+        ctx.st.combat.monskill.boss_no.insert(boss, 3);
+        ctx.st.combat.monskill.name_seed.insert(boss, 0xD089);
+        ctx.um(OWNER).seed = Seed::from_words(0, 1);
+        ctx.um(boss).set(stat::HITPOINTS, 60 << 8);
+        release(ctx, boss);
+        assert_eq!(ctx.ai_owner(boss), Some(OWNER));
+    });
+    let su_saved = su_area.bound_demon_save_data(0).expect("superunique bound demon captured");
+    assert_eq!((su_saved.demon_type, su_saved.class_id), (DEMON_TYPE_SUPER_UNIQUE, 3));
+    let mut su_rejoined = fixture(combat);
+    su_rejoined.set_super_uniques(superuniques);
+    let su_restored = su_rejoined.respawn_bound_demon(0, &su_saved, 9002, (9, 10), (103, 100), 0).expect("superunique respawned");
+    assert_eq!(su_rejoined.st.combat.monskill.boss_no.get(&su_restored).copied(), Some(3));
+    assert_eq!(su_rejoined.st.units[su_restored as usize].class_id, 20);
+    assert_eq!(su_rejoined.bound_demon_save_data(0), Some(su_saved));
+}
+
 #[test]
 #[ignore = "requires a native installation via D2_SERVER_TEST_DATA_D2R_INSTALL"]
 fn native_d2r_warlock_bind() {
@@ -327,6 +391,7 @@ fn native_d2r_warlock_bind() {
     for root in env::split_paths(&roots) {
         let mut source = crate::data_source::DataSource::open_native_d2r(&root).unwrap();
         let (combat, _) = crate::world::generated::installed_combat_rules(&mut source, 0).unwrap();
+        let superuniques = crate::preset_resources::read_table(&mut source, r"data\global\excel\superuniques.bin").unwrap().bytes;
         eligibility(fixture(&combat));
         release_threshold(fixture(&combat));
         channel_link(fixture(&combat));
@@ -336,5 +401,6 @@ fn native_d2r_warlock_bind() {
         interrupted(fixture(&combat));
         replacement(fixture(&combat));
         consume_bound(fixture(&combat));
+        bound_demon_save_and_respawn_round_trip(&combat, &superuniques);
     }
 }
