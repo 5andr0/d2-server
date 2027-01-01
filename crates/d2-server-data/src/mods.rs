@@ -494,6 +494,53 @@ pub fn dispatch_mod_net_message(
         .map_err(|err| io::Error::other(format!("mod '{mod_id}' on_net_message failed: {err}")))
 }
 
+/// A one-shot receipt bound to this runtime, package and inbound sender.
+pub struct PendingCommand {
+    runtime: Arc<ServerModRuntime>,
+    package: String,
+    player: u32,
+    request: u32,
+    pub bytes: Vec<u8>,
+}
+
+impl PendingCommand {
+    pub fn reply(self, bytes: &[u8]) -> io::Result<()> {
+        self.runtime
+            .manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dispatch_world_reply(&self.package, self.player, self.request, bytes)
+            .map_err(io::Error::other)
+    }
+}
+
+/// Dispatch under the manager lock and release it before the caller runs any game code.
+pub fn dispatch_host_message(
+    sender: u32,
+    channel: u16,
+    bytes: &[u8],
+) -> io::Result<Option<PendingCommand>> {
+    let Some(runtime) = current_runtime() else {
+        return Ok(None);
+    };
+    let Some(package) = runtime.channels.mod_for_channel(channel) else {
+        return Ok(None);
+    };
+    let (_, pending) = runtime
+        .manager
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .dispatch_with_commands(package, sender, channel, bytes, true)
+        .map_err(io::Error::other)?;
+    Ok(pending.map(|(request, bytes)| PendingCommand {
+        runtime: Arc::clone(&runtime),
+        package: package.to_owned(),
+        player: sender,
+        request,
+        bytes,
+    }))
+}
+
 /// On-demand C2S decoded packet hook. Returns `Allow` immediately in ~1 ns if no active mod
 /// subscribed to `frame[0]`.
 #[inline]

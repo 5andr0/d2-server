@@ -653,9 +653,7 @@ fn the_next_game_is_prepared_after_ready_and_after_each_game() {
     assert_eq!(host.wait(SOCKET_TIMEOUT).code(), Some(0));
 }
 
-/// Commands sent before ready wait for it; malformed and unknown commands (`debug` without
-/// `--debug-commands` among them), an occupied port and a stop without a game fail with their
-/// codes; the end of the input ends the process.
+/// Commands sent before ready wait for it. Check protocol errors and shutdown at EOF.
 #[test]
 #[ignore = "requires an installed Legacy Diablo II directory in D2_SERVER_TEST_DATA"]
 fn failed_commands_report_their_codes_and_the_input_end_ends_the_host() {
@@ -668,7 +666,6 @@ fn failed_commands_report_their_codes_and_the_input_end_ends_the_host() {
     host.send("[1, 2]");
     host.command(json!({"id": "nocmd"}));
     host.command(json!({"cmd": "fly", "id": "fly"}));
-    host.command(json!({"cmd": "debug", "id": "debug", "op": "player", "name": "Alpha"}));
     host.command(json!({"cmd": "status", "id": 7}));
     host.command(json!({"cmd": "host", "id": "badseats", "listen": "127.0.0.1:0", "seats": 9}));
     host.command(json!({"cmd": "host", "id": "badgame", "listen": "127.0.0.1:0",
@@ -689,7 +686,6 @@ fn failed_commands_report_their_codes_and_the_input_end_ends_the_host() {
     failure(Value::Null, "bad-command");
     failure(json!("nocmd"), "bad-command");
     failure(json!("fly"), "bad-command");
-    failure(json!("debug"), "bad-command");
     failure(Value::Null, "bad-command");
     failure(json!("badseats"), "bad-command");
     failure(json!("badgame"), "bad-command");
@@ -705,6 +701,10 @@ fn failed_commands_report_their_codes_and_the_input_end_ends_the_host() {
     alpha.enter(|client| client.create("EofGame", "Alpha", 0), "Alpha", 0);
     host.next("game");
     assert_eq!(host.next("player")["class"], "amazon");
+    host.command(json!({"cmd": "debug", "id": "request", "op": "player", "name": "Alpha"}));
+    let error = host.next("error");
+    assert_eq!(error["id"], "request");
+    assert_eq!(error["code"], "bad-command");
     host.close_input();
     alpha.expect_game_end("Alpha");
     host.next("save");
@@ -727,7 +727,13 @@ fn unreadable_data_and_bad_arguments_exit_with_their_status() {
     assert_eq!(host.wait(SOCKET_TIMEOUT).code(), Some(1));
     host.no_more_events(Duration::from_millis(100));
 
-    for args in [&["--bogus"][..], &[][..], &["--data-dir"][..], &["--data", "neither", "--data-dir", "x"][..]] {
+    for args in [
+        &["--bogus"][..],
+        &[][..],
+        &["--data-dir"][..],
+        &["--data", "neither", "--data-dir", "x"][..],
+        &["--debug-commands", "--data-dir", "x"][..],
+    ] {
         let mut host = Host::start(args);
         assert_eq!(host.wait(SOCKET_TIMEOUT).code(), Some(2), "{args:?}");
         host.no_more_events(Duration::from_millis(100));

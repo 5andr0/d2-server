@@ -524,7 +524,37 @@ Server-authoritative hook IDs (in addition to `d2-mod`'s `asset.read_raw`, `tabl
 | `server.skill.cast` | Start of unit skill cast | `skill_level`; cancel refuses cast |
 | `server.cube.transmute` | After Horadric Cube recipe match, before output spawn | Inspect `recipe_index` / `input_codes`; cancel blocks transmute without consuming inputs |
 
-## Test and debug
+### Game commands from a mod
+
+To let a Wasm plugin run game commands, add `permissions = ["world.command"]` at the top level
+of the server's copy of `mod.toml`. A client cannot grant this permission. Commands can change
+saved characters, so grant it only to mods you trust.
+
+Only the host of an open native game can issue commands. The server refuses guests, realm games
+and legacy 1.14d connections. The mod uses its existing negotiated `0xEC` channel.
+Use this channel for game operations. The `serve-control` process accepts hosting commands
+on standard input. Sending chat text to the server cannot invoke a mod operation.
+
+In `d2r_mod_on_net_message`, call `d2r_host.world_command(player_id, request_id, ptr, len)`.
+Pass the sender's player ID, a request ID of your choice and a buffer containing a UTF-8 JSON
+object such as `{"op":"heal"}`. The command acts on the sender. Omit the `name` field.
+
+| Return value | Meaning |
+| --- | --- |
+| `0` | The server copied and queued the request. |
+| `-1` | The buffer is invalid or its length is outside 1–16,380 bytes. |
+| `-3` | This callback already queued a command. |
+| `-5` | The call is outside the permitted callback, the mod or sender lacks permission, the player ID differs from the sender's, or the reply export is missing. |
+
+After the callback returns successfully, the server runs the queued command and calls the mod's
+`d2r_mod_on_world_reply(player_id, request_id, ptr, len)` export with the same IDs and a JSON
+result. Check `ok` for success and `error` for the reason a command failed. If the inbound
+callback fails, the server discards the queued command.
+
+Send `{"op":"commands"}` to discover the operations, their descriptions and the JSON schemas
+for their arguments. Divide `life` and `max_life` by 256 to get hit points.
+
+## Test timing
 
 Set `D2_SERVER_TIME_SCALE` (`1..=60`, default `1`) in automated tests to accelerate the virtual
 25 Hz game clock and host socket poll intervals without changing gameplay timing tables or real
@@ -537,47 +567,6 @@ If the three-node TCP/IP flush limit leaves a Pong queued, that client stays rea
 frame at the usual 42 ms spacing. Once the Pong is dispatched, the clock waits for another Ping.
 When only some clients are ready, the clock gives the others 250 ms to catch up. After two seconds
 with no clients ready, frames run freely. Leave the variable unset for the normal game clock.
-
-With `serve-control --debug-commands`, the first player admitted to the game can also issue
-chat commands. Enable this only on a trusted host. The privilege stays with the original host
-and can change saved characters. Use `/devhelp` or `/debug` to list commands. Use `/god [on|off]`
-(or `/godmode`), `/heal`, `/gold [amount]`, `/level <n>` to raise a level, `/respec` to refund
-points, or `/killall` to kill hostiles in the current level. Other players cannot run these
-commands. Realm hosts do not enable them.
-
-Enable JSON debug commands with `serve-control --debug-commands`. Without the switch, the host returns `bad-command`. Debug commands use standard input and run on the next game frame after client input.
-
-### Debug command contract
-
-Start `d2-server serve-control --data-dir PATH --debug-commands` and host a game. A command is
-
-```
-{"cmd":"debug","id":ID,"op":OP,"name":NAME, ...}
-```
-
-`NAME` is a character loaded in the hosted game (compared without case). Unknown fields are ignored.
-
-| `op` | Fields | Effect | Fields of the `debug` event |
-| --- | --- | --- | --- |
-| `spawn-monster` | `class`, `dx`, `dy` (default 0), `dead` (optional bool, default false) | places a monster of MonStats row `class` at a free spot near the player's subtile moved by (`dx`, `dy`); when `dead` is true, places it in `mode::DEAD` (12) as a corpse | `guid class mode x y level life max_life` (plus `corpse_selectable count guids` when `dead` is true) |
-| `spawn-corpse` | `class` (default 5 `zombie1`), `dx`/`dy` (default 0) or absolute `x`/`y`, `count` (1 to 64, default 1) | spawns `count` grounded dead monster corpses (`mode::DEAD` = 12, `life` = 0, full `max_life`, live collision removed) scattered around the target subtile | `guid class mode x y level life max_life corpse_selectable count guids` |
-| `spawn-item` | `code` (1 to 4 letters or digits), `quality` (`low`, `normal`, `superior`, `magic`, `set`, `rare`, `unique`, `crafted` or 1 to 8; default `normal`), `level` (default 0: the area's monster level) | drops the item at the player | `guid code x y` |
-| `warp` | `level` | moves the player to the level the way a waypoint does: the same act at once, another act at the next act change | `guid act level x y life max_life` |
-| `player` | | reports the player | `guid act level x y life max_life` |
-| `monster` | `guid` | reports a monster of the game | `guid class mode x y level life max_life` |
-
-A command that ran answers `{"event":"debug","id":ID,"ok":true, ...fields}`, with numbers as JSON numbers and
-`code` as a string. `life` and `max_life` are the hit point stats as stored (the value times 256). Failures are
-`error` events: `bad-command` for a missing or bad `op` or field, `idle` when no game is hosted, and `debug`
-when the game cannot run it (no such player, an unknown monster class, no world yet, no item created, the game
-ended before the command ran). A command for a player who has not joined is answered at once; the others wait
-for the game's next frame, which runs while a client is connected.
-
-The TCP/IP tests that drive it (the game clients over TCP/IP, the commands on standard input) need the game data:
-
-```
-D2_SERVER_TEST_DATA=... cargo test --release --locked --test tcpip_host debug_commands:: -- --ignored --test-threads=1
-```
 
 ## Realm login proof
 

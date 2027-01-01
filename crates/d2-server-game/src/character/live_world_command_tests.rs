@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use serde_json::{Value, json};
 
-use d2_gs::d2gs_messages::{FrameLen, ServerMessage, s2c_frame_len};
+use d2_gs::d2gs_messages::{FrameLen, s2c_frame_len};
 
 use super::{
     HostClock, LiveWorld, STAT_EXPERIENCE, STAT_GOLD, STAT_HITPOINTS, STAT_LEVEL, STAT_MANA,
@@ -240,7 +241,6 @@ fn synthetic_world() -> LiveWorld {
         peer_mod_outbox: BTreeMap::new(),
         packet_injections: Vec::new(),
         peer_injected_packets: BTreeMap::new(),
-        dev_chat_enabled: false,
         host_seat: None,
     };
     world.bind_host_seat(HOST_GUID);
@@ -264,31 +264,22 @@ fn drain_packets(world: &mut LiveWorld, peer: Peer) -> Vec<Vec<u8>> {
     out
 }
 
-fn system_chats(packets: &[Vec<u8>]) -> Vec<String> {
-    packets
-        .iter()
-        .filter_map(|pkt| match ServerMessage::decode(pkt).ok()? {
-            ServerMessage::Chat(c) if c.chat_type == 0x04 => String::from_utf8(c.message).ok(),
-            _ => None,
-        })
-        .collect()
+fn command_world() -> LiveWorld {
+    let mut world = synthetic_world();
+    world.set_open_host(true);
+    world.slots[0].as_mut().unwrap().native_items = true;
+    world
+}
+
+fn command(world: &mut LiveWorld, request: Value) -> Value {
+    let bytes = serde_json::to_vec(&request).unwrap();
+    let reply = world.world_command(0, HOST_PEER, &bytes);
+    serde_json::from_slice(&reply).unwrap()
 }
 
 #[test]
-fn dev_chat_commands_require_enabled_gate_and_host_seat() {
+fn public_chat_and_players_still_work() {
     let mut world = synthetic_world();
-
-    // Disabled by default: host is refused and no game state mutates.
-    world.apply(HOST_PEER, &chat_packet("/god"));
-    assert!(!world.player_god_mode(HOST_PEER));
-    assert_eq!(system_chats(&drain_packets(&mut world, HOST_PEER)), vec!["Dev commands are disabled."]);
-    assert!(drain_packets(&mut world, GUEST_PEER).is_empty());
-
-    world.apply(HOST_PEER, &chat_packet("/gold 500"));
-    assert_eq!(world.area.st.loot.as_mut().unwrap().inventory(0).gold, 0);
-    assert_eq!(system_chats(&drain_packets(&mut world, HOST_PEER)), vec!["Dev commands are disabled."]);
-
-    // Normal chat and /players still work untouched while dev commands are disabled.
     world.apply(HOST_PEER, &chat_packet("hello world"));
     let host_pkts = drain_packets(&mut world, HOST_PEER);
     let guest_pkts = drain_packets(&mut world, GUEST_PEER);
@@ -300,49 +291,25 @@ fn dev_chat_commands_require_enabled_gate_and_host_seat() {
     let _ = drain_packets(&mut world, HOST_PEER);
     let _ = drain_packets(&mut world, GUEST_PEER);
 
-    // Enabled gate: non-host guest is refused; host is allowed.
-    world.set_dev_chat_enabled(true);
-    world.apply(GUEST_PEER, &chat_packet("/god"));
-    assert!(!world.player_god_mode(GUEST_PEER));
-    assert_eq!(
-        system_chats(&drain_packets(&mut world, GUEST_PEER)),
-        vec!["Only the session host may use dev commands."]
-    );
-    assert!(drain_packets(&mut world, HOST_PEER).is_empty());
-
-    world.apply(HOST_PEER, &chat_packet("/devhelp"));
-    assert_eq!(
-        system_chats(&drain_packets(&mut world, HOST_PEER)),
-        vec!["Dev commands: /god, /gold [amount], /heal, /level <n>, /respec, /killall"]
-    );
-    world.apply(HOST_PEER, &chat_packet("/debug"));
-    assert_eq!(
-        system_chats(&drain_packets(&mut world, HOST_PEER)),
-        vec!["Dev commands: /god, /gold [amount], /heal, /level <n>, /respec, /killall"]
-    );
-
-    world.apply(HOST_PEER, &chat_packet("/god on"));
-    assert!(world.player_god_mode(HOST_PEER));
-    world.set_dev_chat_enabled(false);
+    // A public message cannot run a world operation.
+    world.apply(HOST_PEER, &chat_packet("/god"));
     assert!(!world.player_god_mode(HOST_PEER));
-    assert!(!world.game.clients[0].unit.as_ref().unwrap().god_mode);
+    assert!(drain_packets(&mut world, GUEST_PEER).iter().any(|p| p.starts_with(&[0x26, 1])));
 }
 
 #[test]
-fn dev_god_toggles_and_blocks_all_incoming_damage_until_disabled() {
-    let mut world = synthetic_world();
-    world.set_dev_chat_enabled(true);
+fn god_toggles_and_blocks_all_incoming_damage_until_disabled() {
+    let mut world = command_world();
 
     // Injure host before turning god mode ON to verify immediate full refill.
     world.area.st.units[0].set(STAT_HITPOINTS, 20 << 8);
     world.area.st.units[0].set(STAT_MANA, 5 << 8);
     world.area.st.units[0].set(cstat::STAMINA, 10 << 8);
-    world.apply(HOST_PEER, &chat_packet("/god"));
+    assert_eq!(command(&mut world, json!({"op": "god"}))["on"], true);
     assert!(world.player_god_mode(HOST_PEER));
     assert_eq!(world.area.st.units[0].stat(STAT_HITPOINTS), 100 << 8);
     assert_eq!(world.area.st.units[0].stat(STAT_MANA), 60 << 8);
     assert_eq!(world.area.st.units[0].stat(cstat::STAMINA), 80 << 8);
-    assert_eq!(system_chats(&drain_packets(&mut world, HOST_PEER)), vec!["God mode ON"]);
 
     // Lethal melee/spell damage via apply_damage_to_unit deals 0 damage.
     let mut melee = Damage { phys: 500 << 8, dmg_total: 500 << 8, result_flags: 1, ..Damage::default() };
@@ -374,10 +341,9 @@ fn dev_god_toggles_and_blocks_all_incoming_damage_until_disabled() {
     let _ = regen_hp(vitals);
     assert_eq!(vitals.hitpoints, 100 << 8);
 
-    // Toggle OFF via /godmode alias: normal damage resumes.
-    world.apply(HOST_PEER, &chat_packet("/godmode"));
+    // Toggle off to restore normal damage.
+    assert_eq!(command(&mut world, json!({"op": "god"}))["on"], false);
     assert!(!world.player_god_mode(HOST_PEER));
-    assert_eq!(system_chats(&drain_packets(&mut world, HOST_PEER)), vec!["God mode OFF"]);
 
     let mut hit = Damage { phys: 10 << 8, dmg_total: 10 << 8, result_flags: 1, ..Damage::default() };
     world.area.with_game_ctx(Some(&mut world.game), |ctx| {
@@ -390,12 +356,11 @@ fn dev_god_toggles_and_blocks_all_incoming_damage_until_disabled() {
 }
 
 #[test]
-fn dev_gold_adds_clamps_and_emits_wide_stat_sync() {
-    let mut world = synthetic_world();
-    world.set_dev_chat_enabled(true);
+fn gold_adds_clamps_and_emits_wide_stat_sync() {
+    let mut world = command_world();
 
     // Level 2 carry cap = 20_000. Adding 500 emits 0x1E (u16 wide stat for values 255..=65534).
-    world.apply(HOST_PEER, &chat_packet("/gold 500"));
+    assert_eq!(command(&mut world, json!({"op": "gold", "amount": 500}))["gold"], 500);
     assert_eq!(world.area.st.loot.as_mut().unwrap().inventory(0).gold, 500);
     assert_eq!(world.game.clients[0].unit.unwrap().gold, 500);
     let pkts = drain_packets(&mut world, HOST_PEER);
@@ -403,10 +368,9 @@ fn dev_gold_adds_clamps_and_emits_wide_stat_sync() {
         pkts.iter().any(|p| p == &[0x1E, STAT_GOLD as u8, 0xF4, 0x01]),
         "expected 0x1E gold stat packet, got {pkts:02x?}"
     );
-    assert_eq!(system_chats(&pkts), vec!["Gold: 500."]);
 
     // Adding past cap clamps cleanly to 20_000 and emits updated 0x1E.
-    world.apply(HOST_PEER, &chat_packet("/gold 50000"));
+    assert_eq!(command(&mut world, json!({"op": "gold", "amount": 50000}))["gold"], 20_000);
     assert_eq!(world.area.st.loot.as_mut().unwrap().inventory(0).gold, 20_000);
     let pkts = drain_packets(&mut world, HOST_PEER);
     let expected_cap = 20_000u16.to_le_bytes();
@@ -414,24 +378,20 @@ fn dev_gold_adds_clamps_and_emits_wide_stat_sync() {
         pkts.iter().any(|p| p == &[0x1E, STAT_GOLD as u8, expected_cap[0], expected_cap[1]]),
         "expected clamped 0x1E gold packet, got {pkts:02x?}"
     );
-    assert_eq!(system_chats(&pkts), vec!["Gold: 20000 (clamped to cap 20000)."]);
 
     // Invalid arg refused without modifying gold.
-    world.apply(HOST_PEER, &chat_packet("/gold nope"));
+    assert_eq!(command(&mut world, json!({"op": "gold", "amount": "nope"}))["ok"], false);
     assert_eq!(world.area.st.loot.as_mut().unwrap().inventory(0).gold, 20_000);
-    assert_eq!(system_chats(&drain_packets(&mut world, HOST_PEER)), vec!["Usage: /gold [amount]"]);
 
     // Omitted arg fills to level cap.
     world.area.st.loot.as_mut().unwrap().inventory(0).gold = 100;
-    world.apply(HOST_PEER, &chat_packet("/gold"));
+    assert_eq!(command(&mut world, json!({"op": "gold"}))["gold"], 20_000);
     assert_eq!(world.area.st.loot.as_mut().unwrap().inventory(0).gold, 20_000);
-    assert_eq!(system_chats(&drain_packets(&mut world, HOST_PEER)), vec!["Gold set to 20000 (max 20000)."]);
 }
 
 #[test]
-fn dev_heal_restores_vitals_and_cures_harmful_states() {
-    let mut world = synthetic_world();
-    world.set_dev_chat_enabled(true);
+fn heal_restores_vitals_and_cures_harmful_states() {
+    let mut world = command_world();
 
     world.area.st.units[0].set(STAT_HITPOINTS, 15 << 8);
     world.area.st.units[0].set(STAT_MANA, 3 << 8);
@@ -443,7 +403,7 @@ fn dev_heal_restores_vitals_and_cures_harmful_states() {
     assert!(world.area.st.units[0].state(STATE_POISON));
     assert!(world.area.st.units[0].state(STATE_BURNING));
 
-    world.apply(HOST_PEER, &chat_packet("/heal"));
+    assert_eq!(command(&mut world, json!({"op": "heal"}))["healed"], true);
     assert_eq!(world.area.st.units[0].stat(STAT_HITPOINTS), 100 << 8);
     assert_eq!(world.area.st.units[0].stat(STAT_MANA), 60 << 8);
     assert_eq!(world.area.st.units[0].stat(cstat::STAMINA), 80 << 8);
@@ -455,46 +415,35 @@ fn dev_heal_restores_vitals_and_cures_harmful_states() {
     assert!(pkts.iter().any(|p| matches!(p[0], 0x1D..=0x1F) && p[1] == STAT_HITPOINTS as u8));
     assert!(pkts.iter().any(|p| matches!(p[0], 0x1D..=0x1F) && p[1] == STAT_MANA as u8));
     assert!(pkts.iter().any(|p| matches!(p[0], 0x1D..=0x1F) && p[1] == cstat::STAMINA as u8));
-    assert_eq!(system_chats(&pkts), vec!["Full heal."]);
 }
 
 #[test]
-fn dev_level_raises_level_and_rejects_invalid_args() {
-    let mut world = synthetic_world();
-    world.set_dev_chat_enabled(true);
+fn level_raises_level_and_rejects_invalid_args() {
+    let mut world = command_world();
 
     // Out-of-range and non-increasing levels are rejected cleanly.
-    world.apply(HOST_PEER, &chat_packet("/level 0"));
+    assert_eq!(command(&mut world, json!({"op": "level", "level": 0}))["ok"], false);
     assert_eq!(world.area.st.units[0].stat(STAT_LEVEL), 2);
-    assert_eq!(system_chats(&drain_packets(&mut world, HOST_PEER)), vec!["Level must be between 1 and 4."]);
 
-    world.apply(HOST_PEER, &chat_packet("/level 99"));
+    assert_eq!(command(&mut world, json!({"op": "level", "level": 99}))["ok"], false);
     assert_eq!(world.area.st.units[0].stat(STAT_LEVEL), 2);
-    assert_eq!(system_chats(&drain_packets(&mut world, HOST_PEER)), vec!["Level must be between 1 and 4."]);
 
-    world.apply(HOST_PEER, &chat_packet("/level 2"));
+    assert_eq!(command(&mut world, json!({"op": "level", "level": 2}))["ok"], false);
     assert_eq!(world.area.st.units[0].stat(STAT_LEVEL), 2);
-    assert_eq!(
-        system_chats(&drain_packets(&mut world, HOST_PEER)),
-        vec!["Character is already level 2; target must be higher."]
-    );
 
-    world.apply(HOST_PEER, &chat_packet("/level bad"));
-    assert_eq!(system_chats(&drain_packets(&mut world, HOST_PEER)), vec!["Usage: /level <n>"]);
+    assert_eq!(command(&mut world, json!({"op": "level", "level": "bad"}))["ok"], false);
 
     // Valid target raises cleanly to level 4 and awards stat/skill points.
-    world.apply(HOST_PEER, &chat_packet("/level 4"));
+    assert_eq!(command(&mut world, json!({"op": "level", "level": 4}))["level"], 4);
     assert_eq!(world.area.st.units[0].stat(STAT_LEVEL), 4);
     assert_eq!(world.game.clients[0].level, 4);
     assert_eq!(world.area.st.units[0].stat(STAT_STATPTS), 10);
     assert_eq!(world.area.st.units[0].stat(STAT_NEWSKILLS), 2);
-    assert_eq!(system_chats(&drain_packets(&mut world, HOST_PEER)), vec!["Level set to 4."]);
 }
 
 #[test]
-fn dev_respec_refunds_stats_and_skills_without_quest_reward() {
-    let mut world = synthetic_world();
-    world.set_dev_chat_enabled(true);
+fn respec_refunds_stats_and_skills_without_quest_reward() {
+    let mut world = command_world();
 
     // Invest attributes and a class skill with Den of Evil / Akara respec quest completely untouched.
     world.area.st.units[0].set(STAT_STRENGTH, 30);
@@ -507,7 +456,7 @@ fn dev_respec_refunds_stats_and_skills_without_quest_reward() {
 
     let quest_word_before = world.area.quests().and_then(|q| q.players.first()).map(|p| p.record[usize::from(real::RESPEC)]);
 
-    world.apply(HOST_PEER, &chat_packet("/respec"));
+    assert_eq!(command(&mut world, json!({"op": "respec"}))["reset"], true);
     assert_eq!(world.area.st.units[0].stat(STAT_STRENGTH), 20);
     assert_eq!(world.area.st.units[0].stat(STAT_DEXTERITY), 25);
     assert_eq!(world.area.st.units[0].stat(STAT_ENERGY), 15);
@@ -520,16 +469,11 @@ fn dev_respec_refunds_stats_and_skills_without_quest_reward() {
     );
     let quest_word_after = world.area.quests().and_then(|q| q.players.first()).map(|p| p.record[usize::from(real::RESPEC)]);
     assert_eq!(quest_word_after, quest_word_before, "respec command must not touch Akara quest reward");
-    assert_eq!(
-        system_chats(&drain_packets(&mut world, HOST_PEER)),
-        vec!["Character stats and skills reset."]
-    );
 }
 
 #[test]
-fn dev_killall_kills_hostiles_in_level_and_spares_npcs_pets_tokens_and_other_levels() {
-    let mut world = synthetic_world();
-    world.set_dev_chat_enabled(true);
+fn killall_kills_hostiles_in_level_and_spares_npcs_pets_tokens_and_other_levels() {
+    let mut world = command_world();
 
     // Base zombie class is index 0 (KILLABLE, align 0). Add synthetic classes for NPC, pet, and controller token.
     let set_flag = |flags: &mut [u8; 4], bit: usize, on: bool| {
@@ -590,7 +534,7 @@ fn dev_killall_kills_hostiles_in_level_and_spares_npcs_pets_tokens_and_other_lev
     let hostile_other_level = spawn(&mut world, 0x105, 2, hostile_class);
 
     // Original zombie (unit 2) + hostile_same_level = 2 killable hostiles in level 2.
-    world.apply(HOST_PEER, &chat_packet("/killall"));
+    assert_eq!(command(&mut world, json!({"op": "killall"}))["killed"], 2);
     assert_eq!(world.area.st.units[2].mode, mode::DEATH);
     assert_eq!(world.area.st.units[2].stat(stat::HITPOINTS), 0);
     assert_eq!(world.area.st.units[hostile_same_level as usize].mode, mode::DEATH);
@@ -601,13 +545,11 @@ fn dev_killall_kills_hostiles_in_level_and_spares_npcs_pets_tokens_and_other_lev
     assert_ne!(world.area.st.units[controller_token as usize].mode, mode::DEATH);
     assert_ne!(world.area.st.units[player_pet as usize].mode, mode::DEATH);
     assert_ne!(world.area.st.units[hostile_other_level as usize].mode, mode::DEATH);
-    assert_eq!(system_chats(&drain_packets(&mut world, HOST_PEER)), vec!["Killed 2 monsters."]);
 }
 
 #[test]
-fn dev_heal_and_god_preserve_dead_state_and_clear_knockback() {
-    let mut world = synthetic_world();
-    world.set_dev_chat_enabled(true);
+fn heal_and_god_preserve_dead_state_and_clear_knockback() {
+    let mut world = command_world();
 
     // Put host in DEAD mode with 0 HP and dead vitals flag.
     world.area.st.units[0].mode = super::pmode::DEAD;
@@ -617,30 +559,28 @@ fn dev_heal_and_god_preserve_dead_state_and_clear_knockback() {
         vitals.dead = true;
     }
 
-    // /heal refuses while dead and leaves HP/vitals/mode untouched.
-    world.apply(HOST_PEER, &chat_packet("/heal"));
+    // Healing fails while dead and leaves HP/vitals/mode untouched.
+    assert_eq!(command(&mut world, json!({"op": "heal"}))["ok"], false);
     assert_eq!(world.area.st.units[0].mode, super::pmode::DEAD);
     assert_eq!(world.area.st.units[0].stat(STAT_HITPOINTS), 0);
     assert_eq!(world.game.clients[0].unit.as_ref().unwrap().hitpoints, 0);
     assert!(world.game.clients[0].unit.as_ref().unwrap().dead);
     let heal_pkts = drain_packets(&mut world, HOST_PEER);
-    assert_eq!(system_chats(&heal_pkts), vec!["Cannot heal while dead."]);
     assert!(
         !heal_pkts.iter().any(|p| matches!(p.first(), Some(0x1D..=0x1F))),
-        "dead /heal must not send SetAttribute HP/mana/stamina packets"
+        "healing a dead player must not send SetAttribute HP/mana/stamina packets"
     );
 
-    // /god on while dead enables god_mode for after respawn without restoring HP.
-    world.apply(HOST_PEER, &chat_packet("/god on"));
+    // Enabling god mode while dead protects the player after respawn without restoring HP.
+    assert_eq!(command(&mut world, json!({"op": "god", "on": true}))["on"], true);
     assert!(world.player_god_mode(HOST_PEER));
     assert_eq!(world.area.st.units[0].mode, super::pmode::DEAD);
     assert_eq!(world.area.st.units[0].stat(STAT_HITPOINTS), 0);
     assert_eq!(world.game.clients[0].unit.as_ref().unwrap().hitpoints, 0);
     let god_pkts = drain_packets(&mut world, HOST_PEER);
-    assert_eq!(system_chats(&god_pkts), vec!["God mode ON"]);
     assert!(
         !god_pkts.iter().any(|p| matches!(p.first(), Some(0x1D..=0x1F))),
-        "dead /god must not send SetAttribute HP/mana/stamina packets"
+        "god mode on a dead player must not send SetAttribute HP/mana/stamina packets"
     );
 
     // Living god-mode player clears hit, lethal, hit-recovery, and knockback bits (0x0F).
@@ -657,4 +597,115 @@ fn dev_heal_and_god_preserve_dead_state_and_clear_knockback() {
     assert_eq!(damage.result_flags & 0x0F, 0);
     assert_eq!(damage.phys, 0);
     assert_eq!(world.area.st.units[0].stat(STAT_HITPOINTS), 100 << 8);
+}
+
+#[test]
+#[ignore = "requires the DevTools mod directory in D2_SERVER_TEST_DEVTOOLS"]
+fn world_commands_use_the_negotiated_wasm_channel() {
+    let dir = std::path::PathBuf::from(std::env::var_os("D2_SERVER_TEST_DEVTOOLS").unwrap());
+    let install = |permitted: bool| {
+        let mut manager = d2_mod::ModManager::new(Arc::new(d2_mod::HookRegistry::new()));
+        manager.set_server_mode(true);
+        let mut manifest = d2_mod::ModManifest::load_from_file(&dir.join("mod.toml")).unwrap();
+        manifest.enabled = true;
+        if !permitted {
+            manifest.permissions.clear();
+        }
+        manager
+            .register_manifest(manifest, Some(dir.clone()))
+            .unwrap();
+        manager.enable_all().unwrap();
+        crate::mods::ServerMods::from_enabled_manager(manager).unwrap()
+    };
+    let mut world = synthetic_world();
+    for slot in world.slots.iter_mut().flatten() {
+        slot.native_items = true;
+    }
+    let send = |world: &mut LiveWorld, peer, op: Value| -> Value {
+        let channel = crate::mods::channel_for_mod("devtools").unwrap();
+        let id = 0xfe342109u32.to_le_bytes();
+        let mut data = id.to_vec();
+        data.extend(op.to_string().as_bytes());
+        world.handle_mod_message(peer, channel, &data);
+        let packets = world.take_mod_messages(peer);
+        assert_eq!(packets.len(), 1, "{op}");
+        let (actual, payload) = d2_gs::d2r::decode_mod_message(&packets[0]).unwrap();
+        assert_eq!(actual, channel);
+        assert_eq!(payload[..4], id);
+        let reply: Value = serde_json::from_slice(&payload[4..]).unwrap();
+        eprintln!("{} ok={} error={}", op["op"], reply["ok"], reply["error"]);
+        reply
+    };
+    world.set_open_host(true);
+    let disabled = install(false);
+    assert_eq!(
+        send(&mut world, HOST_PEER, json!({"op":"god"}))["ok"],
+        false
+    );
+    assert!(!world.player_god_mode(HOST_PEER));
+    drop(disabled);
+    let _active = install(true);
+    // A legacy seat cannot run a command or receive a mod-channel reply.
+    world.slots[0].as_mut().unwrap().native_items = false;
+    let channel = crate::mods::channel_for_mod("devtools").unwrap();
+    world.handle_mod_message(HOST_PEER, channel, b"\x01\0\0\0{\"op\":\"god\"}");
+    assert!(world.take_mod_messages(HOST_PEER).is_empty());
+    assert!(!world.player_god_mode(HOST_PEER));
+    world.slots[0].as_mut().unwrap().native_items = true;
+    world.set_open_host(false);
+    assert_eq!(
+        send(&mut world, HOST_PEER, json!({"op":"god"}))["ok"],
+        false
+    );
+    world.set_open_host(true);
+    assert_eq!(
+        send(&mut world, GUEST_PEER, json!({"op":"god"}))["ok"],
+        false
+    );
+    assert!(!world.player_god_mode(HOST_PEER) && !world.player_god_mode(GUEST_PEER));
+    let menu = send(&mut world, HOST_PEER, json!({"op":"commands"}));
+    assert_eq!(menu["commands"].as_array().unwrap().len(), 14);
+    for command in menu["commands"].as_array().unwrap() {
+        assert_eq!(command["args"]["type"], "object");
+    }
+    for op in ["player", "warp", "monster", "spawn-monster", "spawn-corpse"] {
+        let entry = menu["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["op"] == op)
+            .unwrap();
+        let description = entry["description"].as_str().unwrap();
+        assert!(
+            description.contains("life and max_life") && description.contains("256"),
+            "{op}"
+        );
+    }
+    // A fractional hit point must survive discovery and the reply without rounding.
+    world.area.st.units[0].set(STAT_HITPOINTS, (38 << 8) + 153);
+    let player = send(&mut world, HOST_PEER, json!({"op":"player"}));
+    assert_eq!(player["life"], (38 << 8) + 153);
+    assert_eq!(player["max_life"], 100 << 8);
+    let mut run = |op| send(&mut world, HOST_PEER, op);
+    assert_eq!(run(json!({"op":"god","name":"GuestHero"}))["ok"], false);
+    assert_eq!(run(json!({"op":"god"}))["on"], true);
+    assert_eq!(run(json!({"op":"gold","amount":7}))["gold"], 7);
+    assert_eq!(run(json!({"op":"heal"}))["healed"], true);
+    assert_eq!(run(json!({"op":"level","level":3}))["level"], 3);
+    assert_eq!(run(json!({"op":"players","count":9}))["ok"], false);
+    assert_eq!(run(json!({"op":"players","count":5}))["effective"], 5);
+    assert_eq!(run(json!({"op":"players","count":"auto"}))["effective"], 2);
+    assert_eq!(run(json!({"op":"player"}))["guid"], HOST_GUID);
+    assert_eq!(run(json!({"op":"killall"}))["ok"], true);
+    assert_eq!(run(json!({"op":"respec"}))["ok"], true);
+    assert_eq!(
+        run(json!({"op":"spawn-monster","class":99999}))["ok"],
+        false
+    );
+    assert_eq!(run(json!({"op":"spawn-corpse","count":65}))["ok"], false);
+    assert_eq!(run(json!({"op":"spawn-item","code":"?"}))["ok"], false);
+    assert_eq!(run(json!({"op":"monster","guid":99999}))["ok"], false);
+    assert_eq!(run(json!({"op":"warp","level":-1}))["ok"], false);
+    assert_eq!(run(json!({"op":"unknown"}))["ok"], false);
+    assert!(world.take_mod_messages(GUEST_PEER).is_empty());
 }

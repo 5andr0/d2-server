@@ -2167,7 +2167,6 @@ pub struct LiveWorld {
     packet_injections: Vec<d2_mod::OutboundPacketInjection>,
     /// Encoded outbound injected D2GS packet frames waiting per peer.
     peer_injected_packets: BTreeMap<Peer, Vec<Vec<u8>>>,
-    dev_chat_enabled: bool,
     host_seat: Option<u32>,
 }
 
@@ -2302,7 +2301,6 @@ impl LiveWorld {
             peer_mod_outbox: BTreeMap::new(),
             packet_injections: Vec::new(),
             peer_injected_packets: BTreeMap::new(),
-            dev_chat_enabled: false,
             host_seat: None,
         })
     }
@@ -2348,22 +2346,6 @@ impl LiveWorld {
         self.sync_multiplayer();
     }
 
-    pub fn set_dev_chat_enabled(&mut self, enabled: bool) {
-        self.dev_chat_enabled = enabled;
-        if !enabled {
-            for unit in &mut self.area.st.units {
-                unit.god_mode = false;
-            }
-            for vitals in self.game.clients.iter_mut().filter_map(|client| client.unit.as_mut()) {
-                vitals.god_mode = false;
-            }
-        }
-    }
-
-    pub const fn dev_chat_enabled(&self) -> bool {
-        self.dev_chat_enabled
-    }
-
     pub fn host_seat(&self) -> Option<u32> {
         self.host_seat
     }
@@ -2378,10 +2360,6 @@ impl LiveWorld {
         let guid = self.host_seat?;
         let index = self.game.clients.iter().position(|client| client.guid == guid)?;
         self.slots.get(index)?.as_ref().map(|_| guid)
-    }
-
-    pub(super) fn dev_chat_commands_allowed(&self) -> bool {
-        self.dev_chat_enabled
     }
 
     pub fn player_god_mode(&self, peer: Peer) -> bool {
@@ -3202,15 +3180,34 @@ impl LiveWorld {
             return;
         }
         let sender_id = self.game.clients[index].guid;
+        let allow = self.can_command_world(index);
         let mut outbox = std::mem::take(&mut self.mod_outbox);
         let mut injections = std::mem::take(&mut self.packet_injections);
         let result = self.area.with_live_world_bridge(|bridge| {
             crate::mods::with_mod_frame_io(&mut outbox, &mut injections, Some(bridge), || {
-                crate::mods::dispatch_mod_net_message(sender_id, channel_id, payload)
+                if allow {
+                    crate::mods::dispatch_host_message(sender_id, channel_id, payload)
+                } else {
+                    crate::mods::dispatch_mod_net_message(sender_id, channel_id, payload)
+                        .map(|_| None)
+                }
             })
         });
         self.mod_outbox = outbox;
         self.packet_injections = injections;
+        // The area now owns the collision map again. Game operations may emit mod hooks.
+        let result = result.and_then(|pending| {
+            if let Some(command) = pending {
+                let response = self.world_command(index, peer, &command.bytes);
+                crate::mods::with_mod_frame_io(
+                    &mut self.mod_outbox,
+                    &mut self.packet_injections,
+                    None,
+                    || command.reply(&response),
+                )?;
+            }
+            Ok(())
+        });
         if let Err(error) = result {
             eprintln!("live world: mod message error on channel {channel_id}: {error}");
         }
@@ -4893,6 +4890,8 @@ mod live_world_approach;
 mod live_world_social_cmds;
 #[path = "live_world_debug.rs"]
 mod live_world_debug;
+#[path = "world_commands.rs"]
+pub mod world_commands;
 pub use live_world_debug::{DebugCommand, DebugReply, DebugValue};
 
 #[cfg(test)]
@@ -4935,5 +4934,5 @@ mod quest_admission_tests;
 mod resistance_scroll_tests;
 
 #[cfg(test)]
-#[path = "live_world_dev_chat_tests.rs"]
-mod dev_chat_tests;
+#[path = "live_world_command_tests.rs"]
+mod command_tests;
