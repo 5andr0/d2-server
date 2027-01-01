@@ -226,6 +226,25 @@ impl InputBatch {
     }
 }
 
+/// Queues a load bootstrap on a client, with its initial vitals at the given position.
+pub type QueueLoad<'a> =
+    &'a dyn Fn(&mut crate::egress::frame::Client, &[ServerMessage], Option<usize>) -> io::Result<()>;
+
+/// Why a loaded player could not enter the world.
+#[derive(Debug)]
+pub enum AdmitError {
+    /// The player's own save cannot be placed. The application has undone the entry; only this session ends.
+    Rejected(io::Error),
+    /// The host itself failed.
+    Host(io::Error),
+}
+
+impl From<io::Error> for AdmitError {
+    fn from(error: io::Error) -> Self {
+        Self::Host(error)
+    }
+}
+
 pub trait MultiPeerApplication {
     fn input_batch(&self, _peer: Peer) -> InputBatch {
         InputBatch::Normal
@@ -521,8 +540,8 @@ pub trait MultiPeerApplication {
         _bootstrap: &[ServerMessage],
         _priming_at: Option<usize>,
         _queue_load: &dyn Fn(&mut crate::egress::frame::Client, &[ServerMessage], Option<usize>) -> io::Result<()>,
-    ) -> io::Result<()> {
-        Err(io::Error::other("the application owns no egress game"))
+    ) -> Result<(), AdmitError> {
+        Err(io::Error::other("the application owns no egress game").into())
     }
     /// A service may force a disconnect on read EOF for an admitted live client.
     fn live_eof_reason(&self, _peer: Peer) -> Option<u8> {
@@ -3294,11 +3313,15 @@ fn sync_egress_game(
         });
         match game.admit(application, session.peer, *client, &bootstrap, priming_at) {
             Ok(()) => session.egress = Some(SessionEgress::Bootstrap),
-            Err(error) => {
+            Err(AdmitError::Rejected(error)) => {
+                eprintln!("live world: peer {:?} turned away: {error}", session.peer.connection);
+                // The player never entered, so the stored save stays as it is.
+                session.loaded = false;
                 session.close(false);
-                if !application.native_save_failed(session.peer) {
-                    drain.fail(error, stop);
-                }
+            }
+            Err(AdmitError::Host(error)) => {
+                session.close(false);
+                drain.fail(error, stop);
             }
         }
     }
@@ -4211,6 +4234,7 @@ mod tests {
     mod open_flush_tests;
     mod open_leave_tests;
     mod open_stop_tests;
+    mod rejected_join_tests;
     use std::{
         io::{Read, Write},
         time::Duration,

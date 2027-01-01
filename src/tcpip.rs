@@ -993,6 +993,49 @@ fn hosted_flags(hosted: &HostedGame) -> u32 {
 }
 
 impl TcpIpApplication<'_> {
+    fn enter(
+        &mut self,
+        peer: Peer,
+        client: crate::egress::frame::Client,
+        bootstrap: &[ServerMessage],
+        priming_at: Option<usize>,
+        queue_load: multi_peer::QueueLoad<'_>,
+    ) -> Result<(), multi_peer::AdmitError> {
+        let seat = self.seat(peer)?;
+        let unit_id = seat
+            .unit_id
+            .ok_or_else(|| io::Error::other("live world admitted an unloaded character"))?;
+        let admission = seat
+            .admission
+            .as_ref()
+            .and_then(|admission| admission.as_ref().ok())
+            .ok_or_else(|| io::Error::other("live world admitted a refused character"))?;
+        let player = admission.live_player(unit_id).map_err(multi_peer::AdmitError::Rejected)?;
+        let stash = admission.stash().map(|s| s.value.clone());
+        let native = self.profile.is_some_and(|p| !p.is_extended_114d_proof());
+        let world = self.live.install(&self.next_unit_id)?;
+        world.set_open_host(true);
+        if native && let Some(game) = &self.game {
+            match &game.zones {
+                ZoneChoice::Off => world.configure_terror_zones(false, None),
+                ZoneChoice::AwaitingLogin(_) => world.configure_terror_zones(true, None),
+                ZoneChoice::Creator(id) => world.configure_terror_zones(true, Some(*id)),
+            }
+        }
+        if let Some(stash) = stash {
+            world.validate_shared_stash(&player, &stash).map_err(multi_peer::AdmitError::Rejected)?;
+        }
+        world.stage_admit(peer, client, &player, bootstrap, priming_at, queue_load)?;
+        if native {
+            let original = world.save_state(peer);
+            let admission = self.seat_mut(peer)?.admission.as_mut()
+                .and_then(|entry| entry.as_mut().ok()).ok_or_else(unknown_peer)?;
+            admission.establish_baseline(original).map_err(multi_peer::AdmitError::Rejected)?;
+        }
+        self.live.installed().expect("installed above").commit_admit(peer)?;
+        Ok(())
+    }
+
     /// Create the open game, publish its 0xB2 row and prepare its world.
     fn create_game(
         &mut self,
@@ -1297,8 +1340,8 @@ impl TcpIpApplication<'_> {
             },
         );
         if shared && let Some(Ok(hero)) = &mut seat.admission {
-            let bytes = seat.stash_upload.take().ok_or_else(|| invalid_input("missing paired account file"))?;
-            if hero.attach_stash(bytes, None).is_err() {
+            let attached = seat.stash_upload.take().is_some_and(|bytes| hero.attach_stash(bytes, None).is_ok());
+            if !attached {
                 seat.admission = Some(Err(code::BAD_CHARACTER));
             }
         }
@@ -1785,51 +1828,16 @@ impl MultiPeerApplication for TcpIpApplication<'_> {
         client: crate::egress::frame::Client,
         bootstrap: &[ServerMessage],
         priming_at: Option<usize>,
-        queue_load: &dyn Fn(
-            &mut crate::egress::frame::Client,
-            &[ServerMessage],
-            Option<usize>,
-        ) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let seat = self.seat(peer)?;
-        let unit_id = seat
-            .unit_id
-            .ok_or_else(|| io::Error::other("live world admitted an unloaded character"))?;
-        let admission = seat
-            .admission
-            .as_ref()
-            .and_then(|admission| admission.as_ref().ok())
-            .ok_or_else(|| io::Error::other("live world admitted a refused character"))?;
-        let player = admission.live_player(unit_id)?;
-        let stash = admission.stash().map(|s| s.value.clone());
-        let native = self.profile.is_some_and(|p| !p.is_extended_114d_proof());
-        let world = self.live.install(&self.next_unit_id)?;
-        world.set_open_host(true);
-        if native && let Some(game) = &self.game {
-            match &game.zones {
-                ZoneChoice::Off => world.configure_terror_zones(false, None),
-                ZoneChoice::AwaitingLogin(_) => world.configure_terror_zones(true, None),
-                ZoneChoice::Creator(id) => world.configure_terror_zones(true, Some(*id)),
+        queue_load: multi_peer::QueueLoad<'_>,
+    ) -> Result<(), multi_peer::AdmitError> {
+        let entered = self.enter(peer, client, bootstrap, priming_at, queue_load);
+        if let Err(multi_peer::AdmitError::Rejected(error)) = &entered {
+            self.seat_mut(peer)?.fail_native_save(error);
+            if let Some(world) = self.live.installed() {
+                world.turn_away(peer);
             }
         }
-        world.admit(peer, client, &player, bootstrap, priming_at, queue_load)?;
-        if let Some(stash) = stash && let Err(error) = world.validate_shared_stash(peer, &stash) {
-            self.seat_mut(peer)?.fail_native_save(&error);
-            self.live_remove(peer, multi_peer::LiveDeparture::Dropped);
-            return Err(error);
-        }
-        if native {
-            let original = world.save_state(peer);
-            let admission = self.seat_mut(peer)?.admission.as_mut()
-                .and_then(|entry| entry.as_mut().ok()).ok_or_else(unknown_peer)?;
-            if let Err(error) = admission.establish_baseline(original) {
-                self.seat_mut(peer)?.fail_native_save(&error);
-                // Placement succeeded, but the egress game has not registered this peer yet.
-                self.live_remove(peer, multi_peer::LiveDeparture::Dropped);
-                return Err(error);
-            }
-        }
-        Ok(())
+        entered
     }
 
     fn live_remove(&mut self, peer: Peer, departure: multi_peer::LiveDeparture) {

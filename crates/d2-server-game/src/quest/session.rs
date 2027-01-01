@@ -107,6 +107,20 @@ fn join_with_frames(
     JoinOutcome { player, packets, requests }
 }
 
+impl Quests {
+    /// Go back to the progress `before` a join, keeping what the world registered since.
+    pub(crate) fn take_back_join(&mut self, before: Self) {
+        let world = std::mem::replace(self, before);
+        self.attached = world.attached;
+        self.units = world.units;
+        self.regions = world.regions;
+        self.room_levels = world.room_levels;
+        self.adjacent_rooms = world.adjacent_rooms;
+        self.acts_loaded = world.acts_loaded;
+        self.staff_tomb_level = world.staff_tomb_level;
+    }
+}
+
 /// Current quest record to save.
 pub fn player_record(quests: &Quests, player: usize) -> Option<&Record> {
     quests.players.get(player).map(|player| &player.record)

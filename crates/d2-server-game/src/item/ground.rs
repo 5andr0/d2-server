@@ -640,6 +640,23 @@ impl Loot {
         Some(guid)
     }
 
+    /// Discard an item that has no room yet, so no client has to forget it.
+    pub(crate) fn discard_unplaced_item(&mut self, guid: u32) {
+        if let Some(index) = self.find(guid).filter(|&index| self.items[index].room.is_none()) {
+            self.items.remove(index).cancel_replenishment(&mut self.replenish_timers);
+        }
+    }
+
+    /// Drop everything restored for `client`: inventory, bodies and hireling equipment.
+    pub(crate) fn forget_owner(&mut self, client: usize) {
+        self.remove_hireling_inventories(|hireling| hireling.owner_client == client);
+        let bodies = self.corpses.extract_if(.., |body| body.owner_client == client).map(|body| body.inventory);
+        let carried = self.inventories.extract_if(.., |inventory| inventory.client == client);
+        for item in bodies.chain(carried).flat_map(|inventory| inventory.items) {
+            super::replenish::cancel_replenish_in_map(&mut self.replenish_timers, &item);
+        }
+    }
+
     pub(crate) fn find(&self, guid: u32) -> Option<usize> {
         self.items.iter().position(|g| g.item.guid == guid)
     }

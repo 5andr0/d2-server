@@ -304,7 +304,7 @@ impl MultiPeerApplication for SaveFault {
         _: &[ServerMessage],
         _: Option<usize>,
         _: &dyn Fn(&mut crate::egress::frame::Client, &[ServerMessage], Option<usize>) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> Result<(), AdmitError> {
         Ok(())
     }
 

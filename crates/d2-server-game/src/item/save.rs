@@ -19,6 +19,7 @@ use super::affix::{ModList, SET_STATES};
 use super::equip::Wearer;
 use super::generate::{self, Item, flag, mode, stat};
 use super::ground::Loot;
+use super::inventory_grid::Footprint;
 use super::pickup::{UNIT_PLAYER, UPDATE_EQUIPPED, UPDATE_PUT_IN_BELT, UPDATE_PUT_IN_CONTAINER, Update};
 use super::serialize::{self, action};
 use super::tables::{ItemTables, item_type};
@@ -236,7 +237,8 @@ impl Loot {
                 if grid.is_none() && (tables.inventory_grids.is_native() || inventory.class_id.is_some_and(|class| class >= 7)) {
                     return false;
                 }
-                if grid.is_some_and(|(w, h)| x < 0 || y < 0 || x > i32::from(w) - size.0 || y > i32::from(h) - size.1) {
+                let footprint = Footprint::new((x, y), size);
+                if grid.is_some_and(|grid| !footprint.fits(grid)) {
                     return false;
                 }
                 let overlaps = inventory.items.iter().any(|other| {
@@ -244,8 +246,8 @@ impl Loot {
                         return false;
                     }
                     let other_row = tables.item(other.class_id);
-                    let (w, h) = other_row.map_or((1, 1), |r| (i32::from(r.inv_width()).max(1), i32::from(r.inv_height()).max(1)));
-                    x < other.pos.0 + w && other.pos.0 < x + size.0 && y < other.pos.1 + h && other.pos.1 < y + size.1
+                    let other_size = other_row.map_or((1, 1), |r| (i32::from(r.inv_width()).max(1), i32::from(r.inv_height()).max(1)));
+                    footprint.overlaps(Footprint::new(other.pos, other_size))
                 });
                 if overlaps {
                     return false;

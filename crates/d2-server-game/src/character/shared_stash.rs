@@ -8,7 +8,7 @@ use d2_save::{
 };
 use d2_tables::TxtSaveTables;
 
-use super::{LiveWorld, Peer, STAT_GOLDBANK, UnitType, pmode};
+use super::{LivePlayer, LiveWorld, Peer, STAT_GOLDBANK, UnitType, pmode};
 use crate::{
     character::native_items::{read_record, record},
     item::{
@@ -393,17 +393,20 @@ impl LiveWorld {
         Ok((index, inv, &source.tables))
     }
 
-    /// Check account storage on admission, before the player approaches the stash.
-    pub fn validate_shared_stash(&self, peer: Peer, stash: &Stash) -> io::Result<()> {
-        let (index, inv, save) = self.stash_owner(peer)?;
-        let loot = self.area.st.loot.as_ref().expect("checked stash inventory");
-        let (backpack_bounds, personal_bounds) =
-            local_grid_bounds(&loot.data.tables, inv, self.game.clients[index].class);
+    /// Check the account storage of a player before the admission, from the saved items alone.
+    pub fn validate_shared_stash(&self, player: &LivePlayer, stash: &Stash) -> io::Result<()> {
+        let source = player.native_items.as_ref().and_then(|native| native.stash_source.as_ref().map(|(tables, _)| (native, tables)));
+        let (native, save) = source.ok_or_else(|| invalid("stash requires native build 95032"))?;
+        let data = &self.area.st.loot.as_ref().ok_or_else(|| invalid("missing native loot tables"))?.data;
+        let mut probe = Loot::new(Arc::clone(data), 1);
+        native.restore_player(&mut probe, 0, player.gold, 1)?;
+        let inv = probe.inventory(0);
+        let (backpack_bounds, personal_bounds) = local_grid_bounds(&data.tables, inv, player.client.class);
         let (backpack, personal): (Vec<_>, Vec<_>) =
-            local_items(inv, &loot.data.tables, save)?.into_iter().map(|(_, r)| r).partition(|r| r.item.stored.as_ref().is_some_and(|p| p.page == 1));
-        Grid::load(&loot.data.tables, &backpack, Tab::Backpack, backpack_bounds)?;
-        Grid::load(&loot.data.tables, &personal, Tab::Personal, personal_bounds)?;
-        validate(&loot.data.tables, save, stash)
+            local_items(inv, &data.tables, save)?.into_iter().map(|(_, r)| r).partition(|r| r.item.stored.as_ref().is_some_and(|p| p.page == 1));
+        Grid::load(&data.tables, &backpack, Tab::Backpack, backpack_bounds)?;
+        Grid::load(&data.tables, &personal, Tab::Personal, personal_bounds)?;
+        validate(&data.tables, save, stash)
     }
 
     fn stash_access(&self, index: usize, inv: &Inventory) -> Option<(i32, i32)> {
@@ -780,9 +783,9 @@ mod tests {
             set_stack_count(&mut r.item, Some(2)).unwrap();
             let mut stash = Stash::empty();
             stash.materials.items.push(r.clone());
-            world.validate_shared_stash(peer, &stash).unwrap();
+            world.validate_shared_stash(&player, &stash).unwrap();
             stash.materials.items.push(r);
-            assert!(world.validate_shared_stash(peer, &stash).is_err());
+            assert!(world.validate_shared_stash(&player, &stash).is_err());
             stash.materials.items.pop();
             let from = Slot::material(rune.class_id as u16);
             let to = Slot { tab: Tab::Personal, x: 9, y: 9 };
@@ -813,7 +816,7 @@ mod tests {
             assert_eq!(position(&next.save().items.player.items[0]).unwrap(), (9, 9));
             let mut full = stash.clone();
             set_stack_count(&mut full.materials.items[0].item, Some(100)).unwrap();
-            assert!(world.validate_shared_stash(peer, &full).is_err());
+            assert!(world.validate_shared_stash(&player, &full).is_err());
             set_stack_count(&mut full.materials.items[0].item, Some(99)).unwrap();
             let before = full.clone();
             assert!(!world.apply_shared_stash(peer, &mut full, Action::Deposit { from: to }).unwrap());
@@ -1011,7 +1014,7 @@ mod tests {
                 place(&mut rec, Tab::Shared(0), 9, 9).unwrap();
                 let mut stash = Stash::empty();
                 stash.pages[0].items.push(rec);
-                world.validate_shared_stash(peer, &stash).unwrap();
+                world.validate_shared_stash(&player, &stash).unwrap();
 
                 let shared_corner = Slot { tab: Tab::Shared(0), x: 9, y: 9 };
                 let big_corner = Slot { tab: Tab::Personal, x: 9, y: 9 };

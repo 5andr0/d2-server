@@ -28,7 +28,7 @@ use crate::{
         vitals,
         writers::EventMessage,
     },
-    multi_peer::{DISCONNECT_TIMED_OUT, LiveDeparture, Peer},
+    multi_peer::{AdmitError, DISCONNECT_TIMED_OUT, LiveDeparture, Peer, QueueLoad},
     save_transfer::{SaveTransfer, UPLOAD_TOTAL_LIMIT},
 };
 use d2_gs::{d2gs::Position, d2gs_messages::{ClientMessage, ServerMessage, s2c}, skill_casts::CastPacket};
@@ -2147,6 +2147,8 @@ pub struct LiveWorld {
     npc: live_world_npc::NpcHost,
     /// Data root and expansion mode used to load additional acts.
     data_root: DataRoot,
+    /// The player between staging and commit (`live_world_admission`).
+    joining: Option<live_world_admission::Joining>,
     expansion: bool,
     /// Per-client rate limit history for position sync (0x5F).
     sync_warp: live_world_points::SyncWarpState,
@@ -2289,6 +2291,7 @@ impl LiveWorld {
             party: live_party::PartyControl::default(),
             npc: live_world_npc::NpcHost::new(Some(npc_tables)),
             data_root: loaded_root,
+            joining: None,
             expansion,
             sync_warp: live_world_points::SyncWarpState::default(),
             save_file_requests: VecDeque::new(),
@@ -2479,25 +2482,59 @@ impl LiveWorld {
         self.slots.iter().position(|slot| slot.as_ref().is_some_and(|slot| slot.peer == peer))
     }
 
+    /// Stage a player and commit the entry at once.
+    pub fn admit(
+        &mut self,
+        peer: Peer,
+        client: Client,
+        player: &LivePlayer,
+        bootstrap: &[ServerMessage],
+        priming_at: Option<usize>,
+        queue_load: QueueLoad<'_>,
+    ) -> Result<(), AdmitError> {
+        self.stage_admit(peer, client, player, bootstrap, priming_at, queue_load)?;
+        Ok(self.commit_admit(peer)?)
+    }
+
+    /// Place a player whom nobody notices before [`Self::commit_admit`]; [`Self::turn_away`] takes them back.
+    pub fn stage_admit(
+        &mut self,
+        peer: Peer,
+        client: Client,
+        player: &LivePlayer,
+        bootstrap: &[ServerMessage],
+        priming_at: Option<usize>,
+        queue_load: QueueLoad<'_>,
+    ) -> Result<(), AdmitError> {
+        if self.index(peer).is_some() {
+            return Err(io::Error::other("live world admitted a seat twice").into());
+        }
+        if let Some(native) = &player.native_items {
+            native.preflight(&self.area, player, client.class).map_err(AdmitError::Rejected)?;
+        }
+        self.begin_joining(peer);
+        let staged = self.place_joiner(peer, client, player, bootstrap, priming_at, queue_load);
+        match &staged {
+            Ok(()) => {}
+            Err(AdmitError::Rejected(_)) => self.turn_away(peer),
+            Err(AdmitError::Host(_)) => self.joining = None,
+        }
+        staged
+    }
+
     /// Load the player with live item GUIDs and act data, then place the unit in the saved act's
     /// town.
-    pub fn admit(
+    fn place_joiner(
         &mut self,
         peer: Peer,
         mut client: Client,
         player: &LivePlayer,
         bootstrap: &[ServerMessage],
         priming_at: Option<usize>,
-        queue_load: &dyn Fn(&mut Client, &[ServerMessage], Option<usize>) -> io::Result<()>,
-    ) -> io::Result<()> {
-        if self.index(peer).is_some() {
-            return Err(io::Error::other("live world admitted a seat twice"));
-        }
+        queue_load: QueueLoad<'_>,
+    ) -> Result<(), AdmitError> {
         let index = self.game.clients.len();
         let guid = client.guid;
-        if let Some(native) = &player.native_items {
-            native.preflight(&self.area, player, client.class)?;
-        }
         // Create and link the player. The unit stays new through its first update frame.
         let created = self.rng.create_unit(UnitType::Player);
         client.new_unit = true;
@@ -2537,7 +2574,7 @@ impl LiveWorld {
         let mut oversized_item = false;
         let wearer = (!player.created).then(|| join_wearer(&client, player));
         if let Some(native) = &player.native_items {
-            item_messages = native.restore_worn(loot, index, player.gold, guid, wearer.as_ref())?;
+            item_messages = native.restore_worn(loot, index, player.gold, guid, wearer.as_ref()).map_err(AdmitError::Rejected)?;
             client.refresh_inventory = !loot.inventory(index).items.is_empty();
             items_live = true;
         } else if let Some((records, saved_list)) = &player.items {
@@ -2592,7 +2629,7 @@ impl LiveWorld {
                 let body = self.area.loaded_body_guid(guid);
                 let _ = self.rng.link_player(body);
                 let loot = self.area.st.loot.as_mut().expect("the live area has items");
-                let direct = native.restore_corpse(loot, index, body)?;
+                let direct = native.restore_corpse(loot, index, body).map_err(AdmitError::Rejected)?;
                 self.announce_loaded_body(guid, body, &mut client, direct);
                 Some(body)
             } else {
@@ -2604,6 +2641,7 @@ impl LiveWorld {
         };
         // Create the hireling and send its load packets after the player's inventory.
         let hireling = self.load_merc(guid, player, &mut client);
+        self.staged().hireling = hireling.as_ref().map(|&(_, merc_guid, _)| merc_guid);
         // In expansion games restore hireling equipment before the golem. The owner sees it in the
         // first hireling update.
         if self.area.st.rules.expansion
@@ -2611,7 +2649,7 @@ impl LiveWorld {
         {
             let loot = self.area.st.loot.as_mut().expect("the live area has items");
             if let Some(native) = &player.native_items {
-                native.restore_merc(loot, index, *merc_guid)?;
+                native.restore_merc(loot, index, *merc_guid).map_err(AdmitError::Rejected)?;
             } else if !player.hireling_items.is_empty() {
                 loot.restore_hireling_items(index, *merc_guid, &player.hireling_items, Some(self.area.st.ladder));
             }
@@ -2619,7 +2657,7 @@ impl LiveWorld {
         let loot = self.area.st.loot.as_mut().expect("the live area has items");
         // Retain the Iron Golem item GUID for placement. Only classic loads may discard a bad record.
         let golem = if let Some(native) = &player.native_items {
-            native.restore_golem(loot)?
+            native.restore_golem(loot).map_err(AdmitError::Rejected)?
         } else {
             player.golem.as_ref().filter(|_| player.expansion).and_then(|record| {
                 let guid = loot.restore_golem_item(record, (0, 0), Some(self.area.st.ladder));
@@ -2629,6 +2667,8 @@ impl LiveWorld {
                 guid
             })
         };
+        self.staged().golem = golem;
+        let loot = self.area.st.loot.as_mut().expect("the live area has items");
         let selection = |(hand, data): (u8, crate::item::skill_select::Hand)| {
             ServerMessage::SetSkill(s2c::SetSkill { unit_type: 0, unit_id: guid, hand, skill: data.skill as u16, owner_id: data.owner })
         };
@@ -2655,7 +2695,6 @@ impl LiveWorld {
         } else {
             Vec::new()
         };
-        let mut join_requests = Vec::new();
         if let Some(joined) = self.area.quests_mut().map(|quests| {
             if player.created {
                 created_player_join_game(quests, joining, &mut link)
@@ -2673,7 +2712,7 @@ impl LiveWorld {
                     other.queue_packet(&packet);
                 }
             }
-            join_requests = joined.requests;
+            self.staged().requests = joined.requests;
         }
 
         // Resolve hotkey item GUIDs against the restored inventory.
@@ -2695,6 +2734,9 @@ impl LiveWorld {
             (live_world_cmds::LiveHotkeys::default(), None)
         };
         let join_act = self.join_act_for(player.act);
+        if self.acts[usize::from(join_act)].is_none() {
+            self.staged().installed_act = Some(join_act);
+        }
         self.ensure_act(join_act)?;
         // Draw one town spawn in the joining act only.
         let (global_room, join_start) = self.join_spawn(join_act)?;
@@ -2735,7 +2777,7 @@ impl LiveWorld {
             unit.position = (0, 0);
         }
         // Prime vitals before placing the unit.
-        queue_load(&mut client, load_rest, rest_priming_at)?;
+        queue_load(&mut client, load_rest, rest_priming_at).map_err(AdmitError::Rejected)?;
         if let Some(unit) = client.unit.as_mut() {
             unit.position = (join_start[0] as u32, join_start[1] as u32);
         }
@@ -2848,7 +2890,6 @@ impl LiveWorld {
         // Queue the new player's alignment change before populating the room. Updates run newest
         // first, so newly spawned units appear before the player's 0xA8.
         frame::link_unit(&mut self.game, index);
-        crate::mod_hooks::dispatch_world_enter(level as u32, join_act, self.difficulty);
         // Restore the ranks advertised in 0x94 so the player can select those skills with 0x3C.
         for message in &bootstrap {
             if let ServerMessage::BaseSkillLevels(list) = message {
@@ -2919,6 +2960,7 @@ impl LiveWorld {
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => {
                     eprintln!("live world: the saved Iron Golem was not summoned: {:?}", self.area.st.combat.merc.log);
+                    self.area.st.loot.as_mut().expect("the live area has items").discard_unplaced_item(item);
                 }
             }
             for (to, packet) in self.area.st.combat.direct.split_off(queued) {
@@ -2945,10 +2987,8 @@ impl LiveWorld {
         if let Some(native) = &player.native_items
             && !native.pets_restored(&self.area, index)
         {
-            // Pet creation needs a placed owner. Undo the seat and refuse any partial save.
-            self.remove(peer);
-            self.departed.remove(&peer);
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "native pet placement failed"));
+            // Pet creation needs a placed owner.
+            return Err(AdmitError::Rejected(io::Error::new(io::ErrorKind::InvalidData, "native pet placement failed")));
         }
         // Restore unspent points before adding quest and level rewards.
         if let Some(unit) = self.area.st.units.iter_mut().find(|unit| unit.client == Some(index)) {
@@ -2962,34 +3002,10 @@ impl LiveWorld {
                 unit.states.attach(list);
             }
         }
-        // Other clients first see the player during the next frame's room pass, if the new unit is
-        // visible to them.
-        let applied = self.apply_quest_requests(join_requests);
-        if oversized_item {
-            self.kick(index, "a carried item of its save exceeds the item message size");
-        }
-        applied?;
-        // Wait for successful placement before a creator can unlock the game. Room
-        // population runs during the next frame, after this initial selection.
-        self.refresh_terror_zone(Some(index))?;
-        self.notify_difficulty_scaling_on_join(index);
-        // Only a new admission can reset a fight in progress. Returning to
-        // the summit through a portal or joining a finished game preserves it.
-        if self.area.st.rules.native_d2r && !self.area.st.colossal.living.is_empty()
-            && let Some(act) = self.acts[4].as_mut()
-            && self.area.with_ctx(|ctx| ctx.reset_colossal_fight())
-        {
-            act.world.reset_colossal_objects(&mut self.area, &mut self.game);
-        }
-        if let Some((tables, save)) = player.native_items.as_ref().and_then(|items| items.stash_source.as_ref()) {
-            let source = shared_stash::Source {
-                tables: Arc::clone(tables),
-                save: Arc::clone(save),
-                original: self.save_state(peer),
-            };
-            self.slots[index].as_mut().expect("admitted player").stash_source = Some(Box::new(source));
-        }
-        self.bind_host_seat(guid);
+        let joining = self.staged();
+        joining.enters = (level, join_act);
+        joining.oversized_item = oversized_item;
+        joining.stash_source = player.native_items.as_ref().and_then(|items| items.stash_source.clone());
         Ok(())
     }
 
@@ -3440,6 +3456,19 @@ impl LiveWorld {
                 self.area.sync_player_portals(&slot.world);
             }
         }
+        self.vacate(index);
+        self.peer_mod_outbox.remove(&peer);
+        self.peer_injected_packets.remove(&peer);
+        self.notify_difficulty_scaling_on_leave();
+        if let Err(error) = self.apply_quest_requests(leave_requests) {
+            eprintln!("live world: leave quest requests failed: {error}");
+        }
+    }
+
+    /// Release the rooms, unit and seat of client `index`.
+    fn vacate(&mut self, index: usize) {
+        let act = self.client_act(index);
+        let guid = self.game.clients[index].guid;
         let held: Vec<u32> = self.game.clients[index].adjacent_rooms.clone();
         // Disconnecting releases the client from each room without a map hide.
         // Even the last viewer leaves the room's monster timers running.
@@ -3471,12 +3500,6 @@ impl LiveWorld {
         self.game.update_list.retain(|&unit| unit != index);
         self.game.clients[index] = Client { client_no: index as i32 + 1, party_id: crate::egress::frame::NO_PARTY, ..Client::default() };
         self.slots[index] = None;
-        self.peer_mod_outbox.remove(&peer);
-        self.peer_injected_packets.remove(&peer);
-        self.notify_difficulty_scaling_on_leave();
-        if let Err(error) = self.apply_quest_requests(leave_requests) {
-            eprintln!("live world: leave quest requests failed: {error}");
-        }
     }
 
     /// Run quest departure callbacks for client `index`.
@@ -4850,6 +4873,8 @@ impl LiveWorld {
     }
 }
 
+#[path = "live_world_admission.rs"]
+mod live_world_admission;
 #[path = "live_party.rs"]
 mod live_party;
 #[path = "live_trade.rs"]

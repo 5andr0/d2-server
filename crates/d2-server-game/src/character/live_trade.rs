@@ -38,6 +38,8 @@ const STASH_CLASS: i32 = 0x10b;
 /// Stash cap and carried gold allowance per level.
 const STASH_GOLD_LIMIT: i32 = 2_500_000;
 const GOLD_PER_LEVEL: i32 = 10_000;
+/// Native bank transfers use size-adjusted unit distance.
+const STASH_GOLD_MAX_DISTANCE: i32 = 50;
 /// Sound played when withdrawal fails.
 const SOUND_WITHDRAW_REFUSED: u16 = 0x13;
 
@@ -327,15 +329,15 @@ impl LiveWorld {
         self.with_trade(|trade, traders, replies, items| trade.click_button_with(index, button, gold, frame, traders, replies, items));
     }
 
-    /// Require the stash (class 0x10b) and player to be in town. Button 0x12 closes, 0x13
-    /// withdraws and 0x14 deposits. A balance outside its allowed range resets to zero.
+    /// Require both the stash and the player to be in town, including on close.
+    /// Only native withdrawals and deposits also require a nearby stash.
     fn stash_gold(&mut self, index: usize, button: u16, amount: i32, guid: u32) {
         let act = self.client_act(index);
-        let (object_class, stash_in_town) = {
+        let (object_class, stash_in_town, object_room, object_pos, width) = {
             let world = &self.act_slot(act).world;
             let Some(object) = world.object(guid) else { return };
             let in_town = world.rooms.get(object.room).is_some_and(|room| room.level == world.town_level);
-            (object.class, in_town)
+            (object.class, in_town, object.room, object.position, object.shape.size[0])
         };
         if object_class != STASH_CLASS {
             return;
@@ -345,8 +347,20 @@ impl LiveWorld {
             return;
         };
         let map = &self.area.st.map;
-        if !map.room_in_town(map.room_at_near(Some(unit_room as usize), unit.pos.0, unit.pos.1)) || !stash_in_town {
+        let Some(room) = map.room_at_near(Some(unit_room as usize), unit.pos.0, unit.pos.1) else {
             return;
+        };
+        if !map.room_in_town(Some(room)) || !stash_in_town {
+            return;
+        }
+        if self.area.st.rules.native_d2r && matches!(button, 0x13 | 0x14) {
+            let world = &self.act_slot(act).world;
+            let Some(local) = world.local_room(room) else {
+                return;
+            };
+            if !stash_gold_reachable(local, &world.near(local), unit.pos, object_room, object_pos, width) {
+                return;
+            }
         }
         let level = unit.stat(stat::LEVEL);
         let bank = unit.base_stats().get(&super::STAT_GOLDBANK).copied().unwrap_or(0);
@@ -696,4 +710,182 @@ fn native_trade_reset_and_cancel_keep_skill_owners_on_rejoin() {
     let rejoined = LiveHotkeys::from_saved_image(&keys, Some(items));
     assert_eq!(rejoined.slots[0].item_guid, items[1].guid);
     assert_eq!(rejoined.slots[1].item_guid, items[0].guid);
+}
+
+fn stash_gold_reachable(
+    local_room: usize, near_rooms: &[usize], unit_pos: (i32, i32), object_room: usize, [x, y]: [i32; 2], width: i32,
+) -> bool {
+    (local_room == object_room || near_rooms.contains(&object_room))
+        && crate::monster::live::distance_between((unit_pos, super::PLAYER_SIZE), ((x, y), width)) <= STASH_GOLD_MAX_DISTANCE
+}
+
+#[test]
+fn stash_gold_reachability_enforces_room_adjacency_and_distance_50() {
+    let reachable = |room, pos, width| stash_gold_reachable(1, &[2, 3], pos, room, [100, 100], width);
+    assert!(reachable(1, (127, 100), 2));
+    assert!(!reachable(1, (128, 100), 2));
+    assert!(reachable(1, (128, 100), 4));
+    assert!(reachable(2, (119, 118), 2));
+    assert!(!reachable(2, (119, 119), 2));
+    assert!(!reachable(4, (100, 100), 2));
+}
+
+#[test]
+fn live_stash_gold_checks_native_range_and_requires_town_to_close() {
+    use crate::{
+        character::native_load::{
+            NativeAdmission, NativeTables,
+            tests::{initialized_warlock, native_paths},
+        },
+        data_source::DataRoot,
+        multi_peer::{ConnectionId, Peer, PeerIdentity},
+        save_transfer::UploadGameSpec,
+        session::{ApplicationLoad, egress_frames::queue_load_into},
+    };
+    use std::num::NonZeroU32;
+
+    let make_button = |button: u16, gold: u32| -> [u8; 7] {
+        let mut pkt = [0u8; 7];
+        pkt[0] = 0x4f;
+        pkt[1..3].copy_from_slice(&button.to_le_bytes());
+        pkt[3..5].copy_from_slice(&((gold >> 16) as u16).to_le_bytes());
+        pkt[5..7].copy_from_slice(&(gold as u16).to_le_bytes());
+        pkt
+    };
+
+    for path in native_paths() {
+        let root = DataRoot::native_d2r(path);
+        root.share_reads();
+        let mut source = root.open(true).unwrap();
+        if source.data_build().unwrap() != Some(95032) {
+            continue;
+        }
+        let tables = NativeTables::read(&mut source).unwrap();
+        let mut save = initialized_warlock();
+        // Leave space for deposits. The stock fixture starts with a full bank.
+        save.stats.stats.iter_mut().find(|stat| stat.id == super::STAT_GOLDBANK as u16).unwrap().value = Some(1_000);
+        let name = save.name();
+        let game = UploadGameSpec { char_name: &name, expansion: true, hardcore: true, difficulty: 0, ladder: false, is_bnet: false };
+        let bytes = save.encode_native(tables.save_tables()).unwrap();
+        let mut admission = NativeAdmission::from_network_save(&bytes, &game, 3, &tables).unwrap().unwrap();
+        let ApplicationLoad::ReadyGrouped(load) = admission.load_for_peer(NonZeroU32::MIN).unwrap() else { panic!("native load") };
+        let player = admission.live_player(NonZeroU32::MIN).unwrap();
+        let mut world = LiveWorld::create(&root, &player, 1).unwrap();
+        let peer = Peer { identity: PeerIdentity(1), connection: ConnectionId(1) };
+        world.admit(peer, player.client.clone(), &player, &load, admission.load_priming_at(), &queue_load_into).unwrap();
+        world.game.clients[0].connection_state = super::STATE_IN_GAME;
+        world.frame(1, Default::default()).unwrap();
+
+        let (stash_guid, stash_room, stash_pos, width, far_town_room, adj_town_room) = {
+            let act = &world.act_slot(0).world;
+            let object = act.objects.iter().find(|o| o.class == STASH_CLASS).expect("town stash");
+            let near = act.near(object.room);
+            let adj = near.iter().copied().find(|&r| r != object.room && act.rooms[r].level == act.town_level);
+            let far = act
+                .rooms
+                .iter()
+                .enumerate()
+                .find(|&(r, room)| room.level == act.town_level && r != object.room && !near.contains(&r))
+                .map(|(r, _)| r);
+            (object.guid, object.room, object.position, object.shape.size[0], far, adj)
+        };
+        let stash_global_room = world.area.st.map.room_at_near(None, stash_pos[0], stash_pos[1]).expect("stash room") as u32;
+        world.act_slot_mut(0).world.interact.resize(1, None);
+        world.act_slot_mut(0).world.interact[0] = Some(stash_guid);
+        world.area.st.loot.as_mut().unwrap().inventory(0).gold = 500;
+        let bank = |w: &LiveWorld| {
+            w.area.st.units.iter().find(|u| u.client == Some(0)).unwrap().base_stats().get(&super::STAT_GOLDBANK).copied().unwrap_or(0)
+        };
+        let carried = |w: &mut LiveWorld| w.area.st.loot.as_mut().unwrap().inventory(0).gold;
+        let start_bank = bank(&world);
+        assert_eq!(start_bank, 1_000);
+
+        // Within range in the stash's town room: deposit and withdraw succeed.
+        {
+            let unit = world.area.st.units.iter_mut().find(|u| u.client == Some(0)).unwrap();
+            unit.room = Some(stash_global_room);
+            unit.pos = (stash_pos[0] + 2, stash_pos[1]);
+        }
+        world.click_button(0, &make_button(0x14, 100));
+        assert_eq!(carried(&mut world), 400);
+        assert_eq!(bank(&world), start_bank + 100);
+        world.click_button(0, &make_button(0x13, 50));
+        assert_eq!(carried(&mut world), 450);
+        assert_eq!(bank(&world), start_bank + 50);
+
+        // Within range in an adjacent town room (if map provides one): deposit succeeds.
+        if let Some(adj_local) = adj_town_room {
+            let adj_room = &world.act_slot(0).world.rooms[adj_local];
+            let adj_pos = (adj_room.origin[0] * 5 + adj_room.size[0] * 5 / 2, adj_room.origin[1] * 5 + adj_room.size[1] * 5 / 2);
+            if let Some(adj_global) = world.area.st.map.room_at_near(None, adj_pos.0, adj_pos.1) {
+                if stash_gold_reachable(adj_local, &world.act_slot(0).world.near(adj_local), adj_pos, stash_room, stash_pos, width) {
+                    let unit = world.area.st.units.iter_mut().find(|u| u.client == Some(0)).unwrap();
+                    unit.room = Some(adj_global as u32);
+                    unit.pos = adj_pos;
+                    world.click_button(0, &make_button(0x14, 25));
+                    assert_eq!(carried(&mut world), 425);
+                    assert_eq!(bank(&world), start_bank + 75);
+                }
+            }
+        }
+
+        // Use the same town tile for both rulesets, just beyond the native distance limit.
+        let (c_before, b_before) = (carried(&mut world), bank(&world));
+        let offset = 27 + width / 2;
+        let (room, pos) = [(offset, 0), (-offset, 0), (0, offset), (0, -offset)]
+            .into_iter()
+            .find_map(|(dx, dy)| {
+                let pos = (stash_pos[0] + dx, stash_pos[1] + dy);
+                let map = &world.area.st.map;
+                let room = map.room_at_near(Some(stash_global_room as usize), pos.0, pos.1)?;
+                map.room_in_town(Some(room)).then_some((room, pos))
+            })
+            .expect("town tile outside the stash radius");
+        {
+            let unit = world.area.st.units.iter_mut().find(|u| u.client == Some(0)).unwrap();
+            unit.room = Some(room as u32);
+            unit.pos = pos;
+        }
+        for button in [0x14, 0x13] {
+            world.click_button(0, &make_button(button, 50));
+            assert_eq!((carried(&mut world), bank(&world)), (c_before, b_before));
+        }
+        world.area.st.rules.native_d2r = false;
+        world.click_button(0, &make_button(0x14, 50));
+        assert_eq!((carried(&mut world), bank(&world)), (c_before - 50, b_before + 50));
+        world.click_button(0, &make_button(0x13, 50));
+        assert_eq!((carried(&mut world), bank(&world)), (c_before, b_before));
+        world.area.st.rules.native_d2r = true;
+
+        // Non-adjacent town room: deposit and withdraw are refused without altering gold.
+        if let Some(far_local) = far_town_room {
+            let far_room = &world.act_slot(0).world.rooms[far_local];
+            let far_pos = (far_room.origin[0] * 5 + far_room.size[0] * 5 / 2, far_room.origin[1] * 5 + far_room.size[1] * 5 / 2);
+            if let Some(far_global) = world.area.st.map.room_at_near(None, far_pos.0, far_pos.1) {
+                let unit = world.area.st.units.iter_mut().find(|u| u.client == Some(0)).unwrap();
+                unit.room = Some(far_global as u32);
+                unit.pos = far_pos;
+                world.click_button(0, &make_button(0x14, 50));
+                assert_eq!((carried(&mut world), bank(&world)), (c_before, b_before));
+                world.click_button(0, &make_button(0x13, 50));
+                assert_eq!((carried(&mut world), bank(&world)), (c_before, b_before));
+            }
+        }
+
+        // A missing player room must not clear the interaction.
+        {
+            let unit = world.area.st.units.iter_mut().find(|u| u.client == Some(0)).unwrap();
+            unit.room = None;
+        }
+        world.click_button(0, &make_button(0x12, 0));
+        assert_eq!(world.act_slot(0).world.interact[0], Some(stash_guid));
+        {
+            let unit = world.area.st.units.iter_mut().find(|u| u.client == Some(0)).unwrap();
+            unit.room = Some(stash_global_room);
+            unit.pos = (stash_pos[0] + 2, stash_pos[1]);
+        }
+        assert_eq!(world.act_slot(0).world.interact[0], Some(stash_guid));
+        world.click_button(0, &make_button(0x12, 0));
+        assert_eq!(world.act_slot(0).world.interact[0], None);
+    }
 }

@@ -5526,7 +5526,10 @@ impl CharacterSlot {
         if self.save.status & NEW_CHARACTER_STATUS != 0 && self.save.bytes.len() == HEADER_LEN {
             self.create_new_character(validation, difficulty, ordinary_act.as_deref_mut())?;
         } else {
-            self.normalize_loaded_save(validation)?;
+            if let Err(error) = self.normalize_loaded_save(validation) {
+                eprintln!("character load refused: {error}");
+                return Ok(ApplicationLoad::Refused(s2c::SystemError { error_code: 4 }));
+            }
         }
         let retain_door_cursor = paired_backpack
             .as_ref()

@@ -25,7 +25,7 @@ use crate::{
     session::egress_frames::queue_load_into,
 };
 
-use super::{ConnectionId, LiveDeparture, MultiPeerApplication, Peer};
+use super::{AdmitError, ConnectionId, LiveDeparture, MultiPeerApplication, Peer};
 
 pub(super) struct RoomOutput {
     pub messages: Vec<ServerMessage>,
@@ -101,7 +101,7 @@ impl EgressGame {
         mut client: Client,
         bootstrap: &[ServerMessage],
         priming_at: Option<usize>,
-    ) -> io::Result<()> {
+    ) -> Result<(), AdmitError> {
         let id = peer.connection;
         if self.live {
             let registration = client.registration;
@@ -112,7 +112,7 @@ impl EgressGame {
             self.peers.insert(id, (peer, registration));
             return Ok(());
         }
-        queue_load_into(&mut client, bootstrap, priming_at)?;
+        queue_load_into(&mut client, bootstrap, priming_at).map_err(AdmitError::Rejected)?;
         client.connection_state = STATE_JOINING;
         let room = client.room.take();
         let adjacent = std::mem::take(&mut client.adjacent_rooms);

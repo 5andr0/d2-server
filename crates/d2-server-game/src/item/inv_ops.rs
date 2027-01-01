@@ -5,9 +5,10 @@ use super::belt_use::sort_belt_column;
 use super::body::has_socketed;
 use super::generate::{Item, PAGE_NONE, flag, mode, stat};
 use super::ground::Loot;
+use super::inventory_grid::Footprint;
 use super::pickup::{
     BELT_CELLS, InteractTarget, PAGE_INVENTORY, Status, UNIT_PLAYER, UPDATE_PUT_IN_BELT, UPDATE_PUT_IN_CONTAINER, Update,
-    find_grid_position, page_cells,
+    find_grid_position, item_footprint, page_cells,
 };
 use super::serialize::{self, action};
 use super::stack::{current, item_has_durability, max_stack, stackables_equal, update_item_stats};
@@ -460,18 +461,15 @@ impl Loot {
             return Status::BadParams;
         };
         let (cw, ch) = (i32::from(cursor_row.inv_width()), i32::from(cursor_row.inv_height()));
-        if cw <= 0 || ch <= 0 || x < 0 || y < 0 || x + cw > i32::from(width) || y + ch > i32::from(height) {
+        let footprint = Footprint::new((x, y), (cw, ch));
+        if !footprint.fits((width, height)) {
             return Status::BadParams;
         }
         let collides = inv
             .items
             .iter()
             .filter(|i| i.mode == mode::CONTAINER && i.page == page && i.guid != grid_guid && i.guid != cursor_guid)
-            .any(|other| {
-                let Some(r) = tables.item(other.class_id) else { return false };
-                let (ow, oh) = (i32::from(r.inv_width()), i32::from(r.inv_height()));
-                x < other.pos.0 + ow && other.pos.0 < x + cw && y < other.pos.1 + oh && other.pos.1 < y + ch
-            });
+            .any(|other| item_footprint(tables, other.class_id).is_some_and(|size| footprint.overlaps(Footprint::new(other.pos, size))));
         if collides {
             return Status::BadParams;
         }

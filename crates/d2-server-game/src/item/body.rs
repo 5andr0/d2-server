@@ -10,7 +10,8 @@ use d2_gs::d2gs_messages::{ServerMessage, s2c};
 use super::equip::{Wearer, body, check_equip_requirements, equip_action, find_best_body_loc};
 use super::generate::{Item, PAGE_NONE, flag, mode};
 use super::ground::Loot;
-use super::pickup::{InteractTarget, Inventory, PAGE_INVENTORY, Status, UNIT_PLAYER, UPDATE_EQUIPPED, UPDATE_PUT_IN_CONTAINER, Update, find_grid_position, page_cells};
+use super::inventory_grid::Footprint;
+use super::pickup::{InteractTarget, Inventory, PAGE_INVENTORY, Status, UNIT_PLAYER, UPDATE_EQUIPPED, UPDATE_PUT_IN_CONTAINER, Update, find_grid_position, item_footprint, page_cells};
 use super::serialize::{self, action};
 use super::skill_use::Gear;
 use super::stack::current;
@@ -172,16 +173,14 @@ impl Inventory {
     }
 
     /// The entire footprint must fit in empty cells on the item's page.
-    pub(crate) fn grid_fits(&self, tables: &ItemTables, grid: (usize, usize), item: &Item, at: (i32, i32)) -> bool {
-        let Some(row) = tables.item(item.class_id) else { return false };
-        let (w, h) = (i32::from(row.inv_width()), i32::from(row.inv_height()));
-        if w <= 0 || h <= 0 || at.0 < 0 || at.1 < 0 || at.0 + w > grid.0 as i32 || at.1 + h > grid.1 as i32 {
+    pub(crate) fn grid_fits(&self, tables: &ItemTables, grid: (u8, u8), item: &Item, at: (i32, i32)) -> bool {
+        let Some(size) = item_footprint(tables, item.class_id) else { return false };
+        let footprint = Footprint::new(at, size);
+        if !footprint.fits(grid) {
             return false;
         }
         !self.items.iter().filter(|i| i.mode == mode::CONTAINER && i.page == item.page && i.guid != item.guid).any(|other| {
-            let Some(r) = tables.item(other.class_id) else { return false };
-            let (ow, oh) = (i32::from(r.inv_width()), i32::from(r.inv_height()));
-            at.0 < other.pos.0 + ow && other.pos.0 < at.0 + w && at.1 < other.pos.1 + oh && other.pos.1 < at.1 + h
+            item_footprint(tables, other.class_id).is_some_and(|size| footprint.overlaps(Footprint::new(other.pos, size)))
         })
     }
 }
@@ -537,7 +536,7 @@ impl Loot {
         let at = (x.max(0), y.max(0));
         let mut item = inventory.items.remove(index);
         item.page = page;
-        if !inventory.grid_fits(tables, (usize::from(width), usize::from(height)), &item, at) {
+        if !inventory.grid_fits(tables, (width, height), &item, at) {
             item.page = PAGE_NONE;
             inventory.items.insert(index, item);
             return Status::BadParams;

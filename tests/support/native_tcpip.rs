@@ -2,6 +2,8 @@
 
 #[path = "native_tcpip/colossal_summit.rs"]
 mod colossal_summit;
+#[path = "native_tcpip/rejected_join.rs"]
+mod rejected_join;
 #[path = "native_tcpip/shared_stash.rs"]
 mod shared_stash;
 #[path = "native_tcpip/zone_and_status.rs"]

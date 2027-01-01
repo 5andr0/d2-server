@@ -36,7 +36,7 @@ impl MultiPeerApplication for Joining {
         _: &[ServerMessage],
         _: Option<usize>,
         _: &dyn Fn(&mut Client, &[ServerMessage], Option<usize>) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> Result<(), AdmitError> {
         client.connection_state = STATE_JOINING;
         client.near_rooms_active = true;
         client.unit = Some(Default::default());
@@ -272,7 +272,7 @@ fn failed_flush_notifies_only_unvisited_survivors_in_the_same_pass() {
             _: &[ServerMessage],
             _: Option<usize>,
             _: &dyn Fn(&mut Client, &[ServerMessage], Option<usize>) -> io::Result<()>,
-        ) -> io::Result<()> {
+        ) -> Result<(), AdmitError> {
             frame::insert_client_at_head(&mut self.0, client);
             Ok(())
         }
