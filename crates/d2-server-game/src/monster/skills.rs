@@ -4,6 +4,7 @@ use super::tables::level_breakpoints;
 use super::{SkillRow, cstat};
 use crate::monster::hit::apply_percent;
 use crate::seed::Seed;
+
 /// Argument counts for min, max, rand, skill, miss, stat and sklvl.
 pub(crate) const CALC_METHOD_ARGS: [u8; 7] = [2, 2, 2, 2, 2, 2, 3];
 const STAT_PART_BASE: i32 = 1;
@@ -591,6 +592,8 @@ mod stat_part_tests {
             let code = [7, 0, 7, mode, 1, 5, 0];
             let mut unit = PartUnit(Seed::from_words(1, 2));
             assert_eq!(SkillCalc::new(&rows, &code, &mut unit).calc(0, 0, 1), value, "{label}");
+            let attack = [7, STAT_TOHIT as u8, 7, mode, 1, 5, 0];
+            assert_eq!(SkillCalc::new(&rows, &attack, &mut unit).calc(0, 0, 1), 5, "{label}");
         }
     }
 }
