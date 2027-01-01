@@ -298,7 +298,7 @@ fn native_d2r_warlock_large_save_skill_and_rejoin() {
 mod warlock_events;
 
 /// A real native peer discovers the channel, runs the installed guest and receives
-/// the result on its own connection. No privileged stdin interface is enabled.
+/// the result on its own connection.
 #[test]
 #[ignore = "requires D2_SERVER_TEST_DATA_D2R and D2_SERVER_TEST_DEVTOOLS"]
 fn devtools_commands_over_tcp() {

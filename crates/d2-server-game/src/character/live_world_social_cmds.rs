@@ -183,9 +183,7 @@ impl LiveWorld {
             .unwrap_or_else(|| i32::from(self.game.clients[index].level)) as u8;
 
         let is_whisper = (1..=15).contains(&target.len());
-        if !is_whisper
-            && (self.try_players_chat_command(index, message) || self.try_dev_chat_command(index, message))
-        {
+        if !is_whisper && self.try_players_chat_command(index, message) {
             return Status::Ok;
         }
         let msg_type = if is_whisper { CHAT_WHISPER } else { CHAT_PUBLIC };
@@ -357,99 +355,6 @@ impl LiveWorld {
         true
     }
 
-    fn try_dev_chat_command(&mut self, index: usize, raw: &[u8]) -> bool {
-        enum DevCmd {
-            God,
-            Gold,
-            Heal,
-            Level,
-            Respec,
-            KillAll,
-            Help,
-        }
-        let Ok(text) = std::str::from_utf8(raw) else {
-            return false;
-        };
-        let trimmed = text.trim();
-        if !trimmed.starts_with('/') {
-            return false;
-        }
-        let (cmd, rest) = match trimmed.find(|c: char| c.is_ascii_whitespace()) {
-            Some(pos) => (&trimmed[..pos], trimmed[pos..].trim()),
-            None => (trimmed, ""),
-        };
-        let parsed = if cmd.eq_ignore_ascii_case("/god") || cmd.eq_ignore_ascii_case("/godmode") {
-            DevCmd::God
-        } else if cmd.eq_ignore_ascii_case("/gold") {
-            DevCmd::Gold
-        } else if cmd.eq_ignore_ascii_case("/heal") {
-            DevCmd::Heal
-        } else if cmd.eq_ignore_ascii_case("/level") {
-            DevCmd::Level
-        } else if cmd.eq_ignore_ascii_case("/respec") {
-            DevCmd::Respec
-        } else if cmd.eq_ignore_ascii_case("/killall") {
-            DevCmd::KillAll
-        } else if cmd.eq_ignore_ascii_case("/devhelp") || cmd.eq_ignore_ascii_case("/debug") {
-            DevCmd::Help
-        } else {
-            return false;
-        };
-        if !self.dev_chat_commands_allowed() {
-            self.send_system_chat(Some(index), b"Dev commands are disabled.");
-            return true;
-        }
-        let sender_guid = self.game.clients.get(index).map(|c| c.guid);
-        if sender_guid.is_none() || self.seated_host() != sender_guid {
-            self.send_system_chat(Some(index), b"Only the session host may use dev commands.");
-            return true;
-        }
-        let message = match parsed {
-            DevCmd::God => {
-                let on = if rest.is_empty() {
-                    None
-                } else if rest.eq_ignore_ascii_case("on") {
-                    Some(true)
-                } else if rest.eq_ignore_ascii_case("off") {
-                    Some(false)
-                } else {
-                    self.send_system_chat(Some(index), b"Usage: /god [on|off]");
-                    return true;
-                };
-                self.set_player_god(index, on)
-                    .map(|on| if on { "God mode ON" } else { "God mode OFF" }.to_owned())
-            }
-            DevCmd::Gold => {
-                let amount = if rest.is_empty() {
-                    None
-                } else {
-                    Some(rest.parse::<i64>().unwrap_or(0))
-                };
-                self.add_player_gold(index, amount).map(|(_, text)| text)
-            }
-            DevCmd::Heal if !rest.is_empty() => Err("Usage: /heal".into()),
-            DevCmd::Heal if self.full_heal_player(index) => Ok("Full heal.".into()),
-            DevCmd::Heal => Err("Cannot heal while dead.".into()),
-            DevCmd::Level => rest
-                .parse()
-                .map_err(|_| "Usage: /level <n>".to_owned())
-                .and_then(|target| self.raise_player_level(index, target))
-                .map(|actual| format!("Level set to {actual}.")),
-            DevCmd::Respec if !rest.is_empty() => Err("Usage: /respec".into()),
-            DevCmd::Respec => self
-                .reset_player(index)
-                .map(|_| "Character stats and skills reset.".into()),
-            DevCmd::KillAll if !rest.is_empty() => Err("Usage: /killall".into()),
-            DevCmd::KillAll => Ok(format!("Killed {} monsters.", self.kill_hostiles(index))),
-            DevCmd::Help => Ok(
-                "Dev commands: /god, /gold [amount], /heal, /level <n>, /respec, /killall".into(),
-            ),
-        }
-        .unwrap_or_else(|err| err);
-        self.send_system_chat(Some(index), message.as_bytes());
-        true
-    }
-
     pub(super) fn full_heal_player(&mut self, index: usize) -> bool {
         let Some(unit_id) = self.player_unit_id(index) else {
             return false;
@@ -517,7 +422,7 @@ impl LiveWorld {
         &mut self,
         index: usize,
         amount: Option<i64>,
-    ) -> Result<(i32, String), String> {
+    ) -> Result<i32, String> {
         const GOLD_PER_LEVEL: i32 = 10_000;
         let unit_id = self.player_unit_id(index).ok_or("missing player")?;
         let level = self.area.st.units[unit_id as usize].stat(STAT_LEVEL).max(1);
@@ -531,21 +436,10 @@ impl LiveWorld {
             .inventory(index)
             .gold
             .clamp(0, cap);
-        let (new_gold, notice) = if let Some(amount) = amount {
-            if amount <= 0 {
-                return Err("Usage: /gold [amount]".into());
-            }
-            let requested = i64::from(current).saturating_add(amount);
-            let clamped = requested > i64::from(cap);
-            let new_gold = requested.min(i64::from(cap)) as i32;
-            let notice = if clamped {
-                format!("Gold: {new_gold} (clamped to cap {cap}).")
-            } else {
-                format!("Gold: {new_gold}.")
-            };
-            (new_gold, notice)
-        } else {
-            (cap, format!("Gold set to {cap} (max {cap})."))
+        let new_gold = match amount {
+            Some(amount) if amount <= 0 => return Err("amount must be positive".into()),
+            Some(amount) => i64::from(current).saturating_add(amount).min(i64::from(cap)) as i32,
+            None => cap,
         };
         if let Some(loot) = self.area.st.loot.as_mut() {
             loot.inventory(index).gold = new_gold;
@@ -557,7 +451,7 @@ impl LiveWorld {
                 client.queue_packet(&pkt);
             }
         }
-        Ok((new_gold, notice))
+        Ok(new_gold)
     }
 
     pub(super) fn raise_player_level(&mut self, index: usize, target: i32) -> Result<i32, String> {

@@ -2165,7 +2165,6 @@ pub struct LiveWorld {
     packet_injections: Vec<d2_mod::OutboundPacketInjection>,
     /// Encoded outbound injected D2GS packet frames waiting per peer.
     peer_injected_packets: BTreeMap<Peer, Vec<Vec<u8>>>,
-    dev_chat_enabled: bool,
     host_seat: Option<u32>,
 }
 
@@ -2299,7 +2298,6 @@ impl LiveWorld {
             peer_mod_outbox: BTreeMap::new(),
             packet_injections: Vec::new(),
             peer_injected_packets: BTreeMap::new(),
-            dev_chat_enabled: false,
             host_seat: None,
         })
     }
@@ -2345,22 +2343,6 @@ impl LiveWorld {
         self.sync_multiplayer();
     }
 
-    pub fn set_dev_chat_enabled(&mut self, enabled: bool) {
-        self.dev_chat_enabled = enabled;
-        if !enabled {
-            for unit in &mut self.area.st.units {
-                unit.god_mode = false;
-            }
-            for vitals in self.game.clients.iter_mut().filter_map(|client| client.unit.as_mut()) {
-                vitals.god_mode = false;
-            }
-        }
-    }
-
-    pub const fn dev_chat_enabled(&self) -> bool {
-        self.dev_chat_enabled
-    }
-
     pub fn host_seat(&self) -> Option<u32> {
         self.host_seat
     }
@@ -2375,10 +2357,6 @@ impl LiveWorld {
         let guid = self.host_seat?;
         let index = self.game.clients.iter().position(|client| client.guid == guid)?;
         self.slots.get(index)?.as_ref().map(|_| guid)
-    }
-
-    pub(super) fn dev_chat_commands_allowed(&self) -> bool {
-        self.dev_chat_enabled
     }
 
     pub fn player_god_mode(&self, peer: Peer) -> bool {
@@ -4931,5 +4909,5 @@ mod quest_admission_tests;
 mod resistance_scroll_tests;
 
 #[cfg(test)]
-#[path = "live_world_dev_chat_tests.rs"]
-mod dev_chat_tests;
+#[path = "live_world_command_tests.rs"]
+mod command_tests;

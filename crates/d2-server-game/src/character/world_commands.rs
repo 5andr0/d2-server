@@ -1,4 +1,4 @@
-//! World command arguments shared by the local control and mod transports.
+//! World operations for the mod channel and in-process session tests.
 use super::{DebugCommand, DebugReply, DebugValue, LiveWorld};
 use crate::multi_peer::Peer;
 use serde_json::{Map, Value, json};
@@ -12,12 +12,12 @@ const CODE_BYTES: usize = 4;
 const DEFAULT_CORPSE_CLASS: i32 = 5;
 const MAX_CORPSE_SPAWN_COUNT: u32 = 64;
 
-/// Parse the operations shared with the local debug interface.
+/// Parse the arguments for a player, monster or item operation.
 pub fn parse(command: &Map<String, Value>) -> Result<DebugCommand, String> {
     let op = command
         .get("op")
         .and_then(Value::as_str)
-        .ok_or("debug requires op")?;
+        .ok_or("missing op")?;
     let whole = |key: &str, default: Option<i32>| -> Result<i32, String> {
         match command.get(key) {
             None | Some(Value::Null) => default.ok_or_else(|| format!("{op} requires {key}")),
@@ -86,7 +86,7 @@ pub fn parse(command: &Map<String, Value>) -> Result<DebugCommand, String> {
                 .and_then(|guid| u32::try_from(guid).ok())
                 .ok_or("monster requires guid: a unit id")?,
         },
-        other => return Err(format!("unknown debug op {other:?}")),
+        other => return Err(format!("unknown op {other:?}")),
     };
     Ok(operation)
 }
@@ -122,7 +122,7 @@ fn quality(quality: Option<&Value>) -> Result<u8, String> {
     }
 }
 
-/// The fields a `debug` event carries for a command's result.
+/// Encode the named values from a game operation.
 pub fn fields(reply: DebugReply) -> Map<String, Value> {
     reply
         .into_iter()
@@ -247,7 +247,7 @@ impl LiveWorld {
             }
             Operation::Gold => {
                 let amount = args.get("amount").map(|_| number("amount")).transpose()?;
-                json!({"gold":self.add_player_gold(index,amount)?.0})
+                json!({"gold":self.add_player_gold(index,amount)?})
             }
             Operation::Heal => {
                 if !self.full_heal_player(index) {
@@ -293,5 +293,139 @@ impl LiveWorld {
                 Value::Object(fields(self.debug_command(peer, &parse(&args)?)?))
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op(line: &str) -> Result<DebugCommand, String> {
+        match serde_json::from_str::<Value>(line).unwrap() {
+            Value::Object(command) => parse(&command),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn parse_operation_arguments() {
+        assert_eq!(
+            op(r#"{"op":"spawn-monster","class":392,"dx":2,"dy":-1}"#),
+            Ok(DebugCommand::SpawnMonster {
+                class: 392,
+                offset: [2, -1],
+                dead: false,
+            })
+        );
+        assert_eq!(
+            op(r#"{"op":"spawn-monster","class":271,"dy":null,"dead":true}"#),
+            Ok(DebugCommand::SpawnMonster {
+                class: 271,
+                offset: [0, 0],
+                dead: true,
+            })
+        );
+        assert_eq!(
+            op(r#"{"op":"spawn-corpse"}"#),
+            Ok(DebugCommand::SpawnCorpse {
+                class: DEFAULT_CORPSE_CLASS,
+                offset: [0, 0],
+                position: None,
+                count: 1,
+            })
+        );
+        assert_eq!(
+            op(r#"{"op":"spawn-corpse","class":19,"dx":2,"dy":-3,"count":6}"#),
+            Ok(DebugCommand::SpawnCorpse {
+                class: 19,
+                offset: [2, -3],
+                position: None,
+                count: 6,
+            })
+        );
+        assert_eq!(
+            op(r#"{"op":"spawn-corpse","class":5,"x":5100,"y":5200,"count":3}"#),
+            Ok(DebugCommand::SpawnCorpse {
+                class: 5,
+                offset: [0, 0],
+                position: Some([5100, 5200]),
+                count: 3,
+            })
+        );
+        assert_eq!(
+            op(r#"{"op":"spawn-item","code":"hax","quality":"Unique","level":12}"#),
+            Ok(DebugCommand::SpawnItem {
+                code: *b"hax ",
+                quality: 7,
+                level: 12
+            })
+        );
+        assert_eq!(
+            op(r#"{"op":"spawn-item","code":"gld","quality":4}"#),
+            Ok(DebugCommand::SpawnItem {
+                code: *b"gld ",
+                quality: 4,
+                level: 0
+            })
+        );
+        assert_eq!(
+            op(r#"{"op":"spawn-item","code":"hp1"}"#),
+            Ok(DebugCommand::SpawnItem {
+                code: *b"hp1 ",
+                quality: NORMAL_QUALITY,
+                level: 0
+            })
+        );
+        assert_eq!(
+            op(r#"{"op":"warp","level":20}"#),
+            Ok(DebugCommand::Warp { level: 20 })
+        );
+        assert_eq!(
+            op(r#"{"op":"player","extra":1}"#),
+            Ok(DebugCommand::Player)
+        );
+        assert_eq!(
+            op(r#"{"op":"monster","guid":7}"#),
+            Ok(DebugCommand::Monster { guid: 7 })
+        );
+        for bad in [
+            r#"{}"#,
+            r#"{"op":"fly"}"#,
+            r#"{"op":"warp"}"#,
+            r#"{"op":"warp","level":"x"}"#,
+            r#"{"op":"warp","level":-1}"#,
+            r#"{"op":"warp","level":4294967296}"#,
+            r#"{"op":"spawn-monster"}"#,
+            r#"{"op":"spawn-monster","class":1,"dx":1.5}"#,
+            r#"{"op":"spawn-monster","class":1,"dead":"yes"}"#,
+            r#"{"op":"spawn-corpse","class":-1}"#,
+            r#"{"op":"spawn-corpse","count":0}"#,
+            r#"{"op":"spawn-corpse","count":65}"#,
+            r#"{"op":"spawn-corpse","x":5000}"#,
+            r#"{"op":"spawn-corpse","y":5000}"#,
+            r#"{"op":"spawn-item"}"#,
+            r#"{"op":"spawn-item","code":"toolong"}"#,
+            r#"{"op":"spawn-item","code":"h p"}"#,
+            r#"{"op":"spawn-item","code":"hax","quality":9}"#,
+            r#"{"op":"spawn-item","code":"hax","quality":"shiny"}"#,
+            r#"{"op":"monster"}"#,
+            r#"{"op":"monster","guid":-1}"#,
+        ] {
+            assert!(op(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn results_become_reply_fields() {
+        let fields = fields(vec![
+            ("guid", DebugValue::Number(5)),
+            ("code", DebugValue::Text("hp1".into())),
+            ("x", DebugValue::Number(-10)),
+            ("guids", DebugValue::Numbers(vec![5, 6])),
+        ]);
+        assert_eq!(
+            Value::Object(fields),
+            serde_json::json!({"guid": 5, "code": "hp1", "x": -10, "guids": [5, 6]})
+        );
     }
 }
